@@ -807,7 +807,7 @@ impl crate::App {
             }
         }
         if !matches!(self.screen, crate::Screen::Mom) {
-            crate::momui::leave();
+            crate::momui::leave(matches!(self.screen, crate::Screen::Settings));
         }
         match &self.screen {
             crate::Screen::Mom => self.draw_mom(ctx),
@@ -2373,8 +2373,12 @@ impl crate::App {
 
     pub fn draw_settings(&mut self, ctx: &egui::Context) {
         use crate::{kit, pageshell};
-        shell_frame(self, ctx, true, |app, ui| {
-          {
+        #[cfg(not(target_arch = "wasm32"))]
+        let show_sidebar = !crate::momui::browser_workspace_full();
+        #[cfg(target_arch = "wasm32")]
+        let show_sidebar = true;
+        shell_frame(self, ctx, show_sidebar, |app, ui| {
+          crate::momui::settings_workspace(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 // Wider than the other pages' 980: at 980 the page left a dead strip of grid right of
                 // its column on a desktop window.
@@ -2391,7 +2395,7 @@ impl crate::App {
                 // The section that can unblock the core job first; the optional sharing account last.
                 let items = [
                     pageshell::NavItem { icon: crate::handicons::SPARKLE, label: "AI" },
-                    pageshell::NavItem { icon: egui_phosphor::regular::KEY, label: "MyOpenMath login" },
+                    pageshell::NavItem { icon: egui_phosphor::regular::KEY, label: if cfg!(target_arch = "wasm32") { "MyOpenMath" } else { "Password manager" } },
                     // A shelf, not the download tray Import and Share use: one icon, one meaning.
                     pageshell::NavItem { icon: crate::handicons::BANKS, label: "My Questions" },
                     pageshell::NavItem { icon: crate::handicons::HELP, label: "Help & community" },
@@ -2462,15 +2466,7 @@ impl crate::App {
                     crate::share::shared_ui::account_reasons_inline(ui, if narrow_window { 3.0 } else { 20.0 });
                 });
                 }
-                SETTINGS_MOM => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    crate::momui::connection_settings(ui);
-                    #[cfg(target_arch = "wasm32")]
-                    pageshell::card(ui, |ui| {
-                        pageshell::heading(ui, "MyOpenMath login");
-                        ui.label(theme::muted("In the browser, D.A.D adds questions through the MyOpenMath helper on the Add to MyOpenMath step, signed in as you already are."));
-                    });
-                }
+                SETTINGS_MOM => crate::momui::connection_settings(ui),
                 SETTINGS_STORAGE => {
                 pageshell::card(ui, |ui| {
                     pageshell::heading(ui, "My Questions storage");
@@ -2688,7 +2684,7 @@ impl crate::App {
                     },
                 );
             });
-          }
+          });
         });
     }
 

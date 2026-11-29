@@ -1,0 +1,9 @@
+Nod
+Copyright 2026 n8n GmbH
+
+This product includes software developed at n8n GmbH (https://n8n.io/).
+
+D.A.D. adapts browser pointer tracking and release from
+src/web/components/browser-handoff.tsx at Nod revision
+4178ac0f7e712dd3c1e392e0161aec81af8beb64.
+The adapted portion is marked in src/mom/browserpanel.js.

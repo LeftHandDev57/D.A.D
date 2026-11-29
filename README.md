@@ -36,6 +36,20 @@ screen directly (for screenshot/test harnesses).
 - **Light & dark**: warm dark palette in the same hue family; the sun/moon switch at the
   bottom of the sidebar persists in `settings.json` (`"dark": true`). The exam page preview
   and figure sheets stay paper-white in dark mode (they preview the printed sheet).
+## MyOpenMath transfer on the web
+
+For a hosted setup, run the desktop binary in browser-helper mode with
+`DAD_BROWSER_SERVER` set to its listen address and `DAD_BROWSER_TOKENS` set
+to the teachers’ access codes. The helper machine needs Chromium. Put the
+helper behind a reverse proxy that supports secure WebSockets, and build the
+web app with `DAD_WEB_BROWSER_HELPER_URL` set to the public `wss://` address
+of that proxy. Include the base address only. The web app appends `/browser`.
+
+Give each teacher an access code. They enter it in **Add to MyOpenMath** and
+choose **Connect to MyOpenMath**. The web app remembers the code on that device.
+The helper keeps each code’s MyOpenMath browser session separately. Teachers
+sign in through the panel when MyOpenMath asks.
+
 ## Building on Linux
 
 Install the [`mold`](https://github.com/rui314/mold) linker first (`sudo dnf install mold`, `sudo apt install mold`):

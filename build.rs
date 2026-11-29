@@ -6,11 +6,20 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VERSHION_POOL_URL");
     println!("cargo:rerun-if-env-changed=VERSHION_LEGAL_URL");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DAD_WEB_BROWSER_HELPER_URL");
+    let debug = std::env::var("PROFILE").is_ok_and(|p| p == "debug");
+    if let Ok(raw) = std::env::var("DAD_WEB_BROWSER_HELPER_URL") {
+        if !raw.is_empty() {
+            let address = raw.strip_prefix("wss://").map(|host| format!("https://{host}"))
+                .or_else(|| raw.strip_prefix("ws://").map(|host| format!("http://{host}")));
+            assert!(address.is_some_and(|url| check(&url, debug).is_ok()),
+                "DAD_WEB_BROWSER_HELPER_URL must be a wss:// URL, or a local ws:// URL in debug builds, without credentials, query, or fragment.");
+        }
+    }
     let Ok(raw) = std::env::var("VERSHION_POOL_URL") else { return };
     if raw.is_empty() {
         return;
     }
-    let debug = std::env::var("PROFILE").is_ok_and(|p| p == "debug");
     if let Err(why) = check(&raw, debug) {
         panic!(
             "\n\nVERSHION_POOL_URL={raw:?} is not a usable pool server address: {why}.\n\

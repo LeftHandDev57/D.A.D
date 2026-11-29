@@ -26,6 +26,10 @@ pub trait Page {
     fn eval(&mut self, js: &str) -> Result<Value, String>;
     fn wait_for(&mut self, cond: &str, limit: Duration) -> Result<bool, String>;
     fn url(&mut self) -> String;
+    fn click_save(&mut self, js: &str, stop: &std::sync::atomic::AtomicBool) -> Result<Option<Value>, String> {
+        if stop.swap(false, std::sync::atomic::Ordering::AcqRel) { return Ok(None); }
+        self.eval(js).map(Some)
+    }
 }
 
 impl Page for Tab {
@@ -111,6 +115,7 @@ fn held_for_stop(hold: Duration, stop: &std::sync::atomic::AtomicBool, log: &mut
 /// Keep the state on disk before each remote change so a retry can reconcile the same question.
 pub fn publish_question(
     p: &mut impl Page, cid: u64, aid: u64, q: &MomQuestion, key: &str, log: &mut impl FnMut(&str),
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Added, String> {
     let receipt_path = crate::store::store_dir().join(key);
     let lock_path = receipt_path.with_extension("lock");
@@ -123,7 +128,7 @@ pub fn publish_question(
 
     let record = |state| crate::store::save_json(key, &state)
         .map_err(|e| format!("Could not record publication status: {e}"));
-    let save = |p: &mut _, log: &mut _| add_question_gated(p, cid, aid, q, true, log, &record, SAVE_HOLD, &STOP_BEFORE_SAVE);
+    let save = |p: &mut _, log: &mut _| add_question_gated(p, cid, aid, q, true, log, &record, SAVE_HOLD, stop);
     let result = match std::fs::read(&receipt_path) {
         Ok(bytes) => match serde_json::from_slice::<PublishState>(&bytes) {
             Ok(PublishState::Attached(publication)) if publication.course == cid && publication.assessment == aid => {
@@ -144,12 +149,12 @@ pub fn publish_question(
     Ok(result)
 }
 
-const SIGNED_IN: &str = "!!document.querySelector('a[href*=\"action=logout\"]')";
+const SIGNED_IN: &str = r#"location.origin === "https://www.myopenmath.com" && !!document.querySelector('a[href*="action=logout"]')"#;
 
 /// Whether this browser is signed in to MyOpenMath (opens the home page).
 pub fn signed_in(p: &mut impl Page) -> Result<bool, String> {
     p.navigate(&format!("{MOM}/index.php"))?;
-    Ok(p.eval(SIGNED_IN)? == Value::Bool(true))
+    session_ready(p)
 }
 
 /// Waits, without leaving the page, until the teacher has signed in in the window.
@@ -157,18 +162,45 @@ pub fn wait_signed_in(p: &mut impl Page, limit: Duration) -> Result<bool, String
     p.wait_for(SIGNED_IN, limit)
 }
 
+pub fn session_ready(p: &mut impl Page) -> Result<bool, String> {
+    Ok(p.eval(SIGNED_IN)? == Value::Bool(true))
+}
+
+/// Ends the session through MyOpenMath's own logout link on the home page.
+pub fn sign_out(p: &mut impl Page) -> Result<(), String> {
+    if signed_in(p)? {
+        let link = p.eval(r#"document.querySelector('a[href*="action=logout"]')?.href"#)?;
+        let url = link.as_str().and_then(|href| url::Url::parse(href).ok()).filter(|url| {
+            url.origin().ascii_serialization() == MOM
+                && url.query_pairs().any(|(key, value)| key == "action" && value == "logout")
+        }).ok_or("MyOpenMath’s sign-out link could not be verified.")?;
+        p.navigate(url.as_str())?;
+        p.navigate(&format!("{MOM}/index.php"))?;
+    }
+    let signed_out = format!(
+        r#"location.origin === '{MOM}' && !!document.querySelector('form input[autocomplete="current-password"]')"#
+    );
+    if p.eval(&signed_out)? != Value::Bool(true) {
+        return Err("Could not confirm sign-out. Check the MyOpenMath page.".into());
+    }
+    Ok(())
+}
+
 /// Types the saved username and password into MyOpenMath's sign-in form and submits it; true when
 /// that signed in. The values are passed as JSON strings into the page and never logged.
 pub fn sign_in_with(p: &mut impl Page, username: &str, password: &str) -> Result<bool, String> {
     p.navigate(&format!("{MOM}/index.php"))?;
     let js = format!(
-        "(() => {{ const u = document.querySelector('input[name=username], #username'); \
-           const w = document.querySelector('input[type=password]'); if (!u || !w) return false; \
+        "(() => {{ if (location.origin !== '{MOM}') return false; const u = document.querySelector('input[name=username], #username'); \
+           const w = document.querySelector('input[type=password]'); const f = w?.form; \
+           if (!u || !f || u.form !== f || new URL(f.action).origin !== '{MOM}') return false; \
+           const b = f.querySelector('input[type=submit], button[type=submit]'); \
+           if (b?.hasAttribute('formaction') && new URL(b.formAction).origin !== '{MOM}') return false; \
            const set = (el, v) => {{ el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{bubbles: true}})); }}; \
-           set(u, {}); set(w, {}); const f = w.form; \
-           const b = f && f.querySelector('input[type=submit], button[type=submit]'); if (b) b.click(); else if (f) f.submit(); return true; }})()",
+           set(u, {}); set(w, {}); \
+           if (new URL(f.action).origin !== '{MOM}' || (b?.hasAttribute('formaction') && new URL(b.formAction).origin !== '{MOM}')) return false; \n           if (b) b.click(); else f.submit(); return true; }})()",
         json!(username), json!(password));
-    if p.eval(&js)? != Value::Bool(true) {
+    if p.eval(&js).map_err(|_| "Could not enter the saved MyOpenMath login.")? != Value::Bool(true) {
         return Ok(false);
     }
     p.wait_for(SIGNED_IN, Duration::from_secs(20))
@@ -308,9 +340,13 @@ pub fn add_question_gated(
     }
     log("Saving to the MyOpenMath question set…");
     record(PublishState::AwaitingConfirmation)?;
-    let clicked = p.eval(&format!(
+    let clicked = p.click_save(&format!(
         "(() => {{ const url = new URL(location.href); if (url.origin !== '{MOM}' || url.pathname !== '/course/moddataset.php' || url.searchParams.get('cid') !== '{cid}' || url.searchParams.get('aid') !== '{aid}') return false; const b = {button}; if (b) b.click(); return !!b; }})()"
-    ))?;
+    ), stop)?;
+    let Some(clicked) = clicked else {
+        record(PublishState::ReadyToSave)?;
+        return Err("Stopped before saving. Nothing was added to MyOpenMath.".into());
+    };
     if clicked == Value::Bool(false) {
         record(PublishState::ReadyToSave)?;
         return Err("Save was not clicked. You can try publishing again.".into());
@@ -560,6 +596,26 @@ mod tests {
         let r = add_question_gated(&mut p, 1, 2, &q(), true, &mut |_| {}, |_| Ok(()), SAVE_HOLD, &stop);
         assert!(r.unwrap_err().starts_with("Stopped before saving"));
         assert!(!clicked_save(&p));
+    }
+
+    #[test]
+    fn a_stop_after_the_receipt_is_written_still_prevents_save() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut page = ready_to_save();
+        let stop = AtomicBool::new(false);
+        let mut states = Vec::new();
+        let result = add_question_gated(&mut page, 7, 11, &q(), true, &mut |_| {}, |state| {
+            if state == PublishState::AwaitingConfirmation {
+                stop.store(true, Ordering::Release);
+            }
+            states.push(state);
+            Ok(())
+        }, Duration::ZERO, &stop);
+
+        assert!(result.unwrap_err().starts_with("Stopped before saving"));
+        assert!(!clicked_save(&page));
+        assert_eq!(states, vec![PublishState::AwaitingConfirmation, PublishState::ReadyToSave]);
     }
 
     #[test]

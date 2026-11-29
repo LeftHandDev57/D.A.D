@@ -890,6 +890,8 @@ struct State {
     #[cfg(not(target_arch = "wasm32"))]
     browser: crate::mom::desktop_browser::Panel,
     #[cfg(not(target_arch = "wasm32"))]
+    settings_browser: Option<Arc<Mutex<Option<Result<&'static str, String>>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     focus_student_review: bool,
     #[cfg(not(target_arch = "wasm32"))]
     student_text_mode: bool,
@@ -937,16 +939,28 @@ pub(crate) fn browser_workspace_open() -> bool {
     { false }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn browser_workspace_full() -> bool {
+    use crate::mom::desktop_browser::Layout;
+    ST.with(|state| {
+        let state = state.borrow();
+        state.browser.surface().is_some() && state.browser.layout() == Layout::Full
+    })
+}
+
 /// Called every frame from the screen router; hides the browser build's preview when another
 /// screen is showing.
-pub fn leave() {
+pub fn leave(_settings: bool) {
     #[cfg(target_arch = "wasm32")]
     overlay::hide();
     ST.with(|state| {
         let mut state = state.borrow_mut();
         if state.inited { collect(&mut state); }
         #[cfg(not(target_arch = "wasm32"))]
-        if state.browser.surface().is_some() { state.browser.close(); }
+        if state.browser.surface().is_some() && !(_settings && state.settings_browser.is_some()) {
+            state.browser.close();
+            state.settings_browser = None;
+        }
     });
 }
 
@@ -1118,53 +1132,27 @@ impl crate::App {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let browser_open = st.browser.surface().is_some();
+        if st.browser.surface().is_none() && crate::mom::desktop_browser::manual_sign_in() {
+            st.browser.open(crate::mom::desktop_browser::Surface::Transfer);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let browser_full = st.browser.surface().is_some()
+            && st.browser.layout() == crate::mom::desktop_browser::Layout::Full;
         #[cfg(target_arch = "wasm32")]
-        let browser_open = false;
-        crate::screens::shell_frame(self, ctx, !browser_open, |_app, ui| {
+        let browser_full = false;
+        crate::screens::shell_frame(self, ctx, !browser_full, |_app, ui| {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(surface) = st.browser.surface() {
-                browser_workspace(ui, &mut st, surface);
+                browser_layout(ui, st.browser.layout(), |ui, browser| {
+                    if browser {
+                        if st.browser.surface() == Some(surface) { browser_workspace(ui, &mut st, surface); }
+                    } else {
+                        question_workspace(ui, ctx, &mut st, &cfg, chosen);
+                    }
+                });
                 return;
             }
-            // Taken now, never saved for later: a press replayed after a job ends would replace
-            // what the job just made. Import and Share open while a job runs (it keeps going);
-            // Convert waits, and the writing card says so.
-            {
-                let requested = ctx.data_mut(|data| {
-                    let id = egui::Id::new("dad_destination_request");
-                    let result = data.get_temp::<Destination>(id);
-                    data.remove::<Destination>(id);
-                    result
-                });
-                // Only jobs a page swap would break hold Convert back; a quick check lets it through.
-                // A worksheet job lives on Convert, so Convert always opens to it.
-                let working = busy(&st) && st.job.lock().map(|j| matches!(j.what, "Writing" | "Revising" | "MyOpenMath")).unwrap_or(false);
-                match requested {
-                    Some(Destination::Import | Destination::Share) => st.tool_page = requested,
-                    Some(Destination::Convert) if working => {
-                        st.tool_page = None;
-                        st.wait_note = Some("Convert is free once this is done. Press Stop to go now.".into());
-                    }
-                    Some(Destination::Convert) => {
-                        st.tool_page = None;
-                        st.worksheet_mode = true;
-                        st.step = Step::Describe;
-                        st.scroll_to_question = true;
-                    }
-                    Some(Destination::Questions) => {
-                        st.tool_page = None;
-                        if st.step == Step::Describe { st.worksheet_mode = false; }
-                    }
-                    None => {}
-                }
-            }
-            match st.tool_page {
-                Some(Destination::Import) => { import_questions(ui, &mut st); return; }
-                Some(Destination::Share) => { share_questions(ui, &mut st); return; }
-                _ => {}
-            }
-            page(ui, ctx, &mut st, &cfg, chosen);
+            question_workspace(ui, ctx, &mut st, &cfg, chosen);
         });
         if let Some(p) = st.ai_pick.take() {
             self.settings.ai_provider = p.provider.to_string();
@@ -1187,6 +1175,47 @@ impl crate::App {
         JOB_LABEL.with(|l| l.set(None));
         ST.with(|s| *s.borrow_mut() = st);
     }
+}
+
+fn question_workspace(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg, chosen: bool) {
+    // Taken now, never saved for later: a press replayed after a job ends would replace
+    // what the job just made. Import and Share open while a job runs (it keeps going);
+    // Convert waits, and the writing card says so.
+    {
+        let requested = ctx.data_mut(|data| {
+            let id = egui::Id::new("dad_destination_request");
+            let result = data.get_temp::<Destination>(id);
+            data.remove::<Destination>(id);
+            result
+        });
+        // Only jobs a page swap would break hold Convert back; a quick check lets it through.
+        // A worksheet job lives on Convert, so Convert always opens to it.
+        let working = busy(st) && st.job.lock().map(|j| matches!(j.what, "Writing" | "Revising" | "MyOpenMath")).unwrap_or(false);
+        match requested {
+            Some(Destination::Import | Destination::Share) => st.tool_page = requested,
+            Some(Destination::Convert) if working => {
+                st.tool_page = None;
+                st.wait_note = Some("Convert is free once this is done. Press Stop to go now.".into());
+            }
+            Some(Destination::Convert) => {
+                st.tool_page = None;
+                st.worksheet_mode = true;
+                st.step = Step::Describe;
+                st.scroll_to_question = true;
+            }
+            Some(Destination::Questions) => {
+                st.tool_page = None;
+                if st.step == Step::Describe { st.worksheet_mode = false; }
+            }
+            None => {}
+        }
+    }
+    match st.tool_page {
+        Some(Destination::Import) => { import_questions(ui, st); return; }
+        Some(Destination::Share) => { share_questions(ui, st); return; }
+        _ => {}
+    }
+    page(ui, ctx, st, cfg, chosen);
 }
 
 /// Take a finished job's result into the screen state.
@@ -1960,7 +1989,7 @@ fn main(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg
     st.failed_unseen = false;
     let what = st.job.lock().map(|j| j.what).unwrap_or("");
     if busy(st) && matches!(what, "Writing" | "Revising") {
-        leave();
+        leave(false);
         // Stopping a revision keeps the question as it was; stopping a write goes back to its description.
         if writing(ui, st) {
             stop_job(st);
@@ -1973,12 +2002,12 @@ fn main(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg
     } else {
         match st.step {
             Step::Describe => {
-                leave();
+                leave(false);
                 if std::mem::take(&mut st.scroll_to_question) { ui.scroll_to_cursor(Some(egui::Align::Min)); }
                 if st.worksheet_mode { worksheet_form(ui, ctx, st, cfg); } else { describe(ui, ctx, st, cfg); }
             }
             Step::Try => try_it(ui, ctx, st, cfg),
-            Step::Copy => { leave(); copy_step(ui, ctx, st) }
+            Step::Copy => { leave(false); copy_step(ui, ctx, st) }
         }
     }
     advanced(ui, ctx, st, cfg);
@@ -3755,6 +3784,89 @@ fn current_original(st: &State) -> Option<&worksheet::OriginalPage> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn browser_layout(ui: &mut Ui, layout: crate::mom::desktop_browser::Layout, mut draw: impl FnMut(&mut Ui, bool)) {
+    use crate::mom::desktop_browser::Layout;
+    let bounds = ui.available_rect_before_wrap();
+    match layout {
+        Layout::Full => draw(ui, true),
+        Layout::Floating => {
+            draw(ui, false);
+            let size = egui::vec2((bounds.width() * 0.65).clamp(320.0, 620.0), (bounds.height() * 0.72).clamp(240.0, 500.0))
+                .min((bounds.size() - egui::vec2(24.0, 65.0)).max(egui::vec2(1.0, 1.0)));
+            egui::Window::new("Embedded browser")
+                .id(egui::Id::new("dad_floating_browser"))
+                .default_pos(bounds.right_bottom() - size - egui::vec2(18.0, 54.0))
+                .constrain_to(bounds)
+                .fixed_size(size)
+                .collapsible(false)
+                .show(ui.ctx(), |ui| draw(ui, true));
+        }
+        Layout::Split => {
+            let axis = usize::from(bounds.width() < 760.0);
+            let id = ui.id().with("browser_split");
+            let mut fraction = ui.ctx().data(|data| data.get_temp::<f32>(id)).unwrap_or(0.48);
+            let split = bounds.min[axis] + bounds.size()[axis] * fraction;
+            let mut gutter = bounds;
+            gutter.min[axis] = split - 5.0;
+            gutter.max[axis] = split + 5.0;
+            let divider = ui.interact(gutter, id, egui::Sense::drag()).on_hover_cursor(
+                if axis == 0 { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical }
+            );
+            if divider.dragged() && bounds.size()[axis] > 0.0 {
+                fraction = (fraction + divider.drag_delta()[axis] / bounds.size()[axis]).clamp(0.25, 0.75);
+                ui.ctx().data_mut(|data| data.insert_temp(id, fraction));
+            }
+            let mut left = bounds;
+            let mut right = bounds;
+            left.max[axis] = gutter.min[axis].max(bounds.min[axis]);
+            right.min[axis] = gutter.max[axis].min(bounds.max[axis]);
+            ui.painter().rect_filled(gutter.shrink(4.0), 1.0, theme::border());
+            for (pane, browser) in [(left, false), (right, true)] {
+                ui.scope_builder(egui::UiBuilder::new().id_salt(("browser_pane", browser)).max_rect(pane), |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(pane));
+                    draw(ui, browser);
+                });
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn browser_layout_keeps_both_panes_visible_in_split_view() {
+    use crate::mom::desktop_browser::Layout;
+    for (width, axis) in [(1200.0, 0), (600.0, 1)] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 760.0))),
+            ..Default::default()
+        };
+        let mut panes = [None; 2];
+        let mut output = egui::Context::default().run_ui(input, |ui| {
+            browser_layout(ui, Layout::Split, |pane, browser| panes[usize::from(browser)] = Some(pane.max_rect()));
+        });
+        output.textures_delta.clear();
+        let [Some(workspace), Some(browser)] = panes else { panic!("both panes must be drawn") };
+        assert!(workspace.max[axis] < browser.min[axis]);
+        assert!(workspace.is_positive() && browser.is_positive());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn browser_layout_buttons(ui: &mut Ui, browser: &mut crate::mom::desktop_browser::Panel) {
+    use crate::mom::desktop_browser::Layout;
+    for (mode, label, hint) in [
+        (Layout::Floating, "PiP", "Float the browser over your workspace"),
+        (Layout::Split, "Split", "Show the browser beside your workspace"),
+        (Layout::Full, "Full", "Fill the workspace with the browser"),
+    ] {
+        if ui.selectable_label(browser.layout() == mode, label).on_hover_text(hint).clicked() {
+            browser.set_layout(mode);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_browser::Surface) {
     use crate::mom::desktop_browser::Surface;
     let student = surface == Surface::Student;
@@ -3769,12 +3881,13 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
     let player_visible = !disconnected && if st.student_text_mode { st.student_text.is_some() } else { st.browser.has_page() };
     let can_approve = student && !working && player_visible && st.error.is_none()
         && st.current.as_ref().is_some_and(|c| c.preview_opened && c.passed == Some(true));
-    let escape = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    let approve_key = can_approve && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+    let keys = st.browser.keyboard_active(ui.ctx());
+    let escape = keys && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let approve_key = keys && can_approve && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
     let mut back = false;
     let mut approved = false;
     let mut reload = false;
-    let mut toggle_view = student && st.student_url.is_some() && !working
+    let mut toggle_view = keys && student && st.student_url.is_some() && !working
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::T));
     ui.horizontal_wrapped(|ui| {
         let adding = !student && working && st.job.lock().map(|j| j.what == "MyOpenMath").unwrap_or(false);
@@ -3784,6 +3897,12 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
         // A real stop: the add pauses just before Save and checks this through the pause.
         if back && adding { crate::mom::poster::STOP_BEFORE_SAVE.store(true, std::sync::atomic::Ordering::SeqCst); }
         ui.label(theme::serif(surface.title()).size(22.0));
+        browser_layout_buttons(ui, &mut st.browser);
+        if adding && crate::mom::desktop_browser::manual_sign_in()
+            && pageshell::primary(ui, "Continue transfer").clicked()
+        {
+            crate::mom::desktop_browser::continue_transfer();
+        }
         if adding {
             // The pause before Save says so in plain sight, next to the button that cancels it.
             match st.log.last().filter(|l| crate::mom::poster::is_save_hold(l)) {
@@ -4007,7 +4126,7 @@ fn copy_step(ui: &mut Ui, ctx: &egui::Context, st: &mut State) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        webhelper::card(ui, st);
+        webhelper::card(ui, st.current.as_ref().map(|current| &current.q));
         ui.add_space(12.0);
     }
     let Some(c) = st.current.as_ref() else { return };
@@ -4964,6 +5083,10 @@ mod autoadd {
         user: String,
         pass: String,
         has_login: Option<bool>,
+        offer_login: bool,
+        editing_login: bool,
+        saved_username: Option<String>,
+        login_message: Option<Result<&'static str, String>>,
     }
 
     impl Poster {
@@ -5012,7 +5135,9 @@ mod autoadd {
         ctx.request_repaint();
     }
 
-    /// Signed in, by the saved password or by the teacher in the window (waits up to 10 minutes).
+    static OFFER_SAVE_LOGIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Reuses the session, tries a saved login, or waits for the teacher to return control.
     fn ensure_signed_in(t: &mut LiveTab, job: &Arc<Mutex<Job>>, ctx: &egui::Context) -> Result<(), String> {
         log(job, ctx, "Opening MyOpenMath…");
         if poster::signed_in(t)? { return Ok(()); }
@@ -5022,22 +5147,51 @@ mod autoadd {
             log(job, ctx, "The saved login didn't work.");
         }
         desktop_browser::set_manual_sign_in(true);
-        log(job, ctx, "Sign in to MyOpenMath in the browser panel. D.A.D continues when you are signed in.");
+        log(job, ctx, "Sign in to MyOpenMath in the browser panel, then choose Continue transfer.");
         let result = (|| {
             let started = std::time::Instant::now();
-            while desktop_browser::transfer_open() && desktop_browser::manual_sign_in()
+            let mut popup: Option<LiveTab> = None;
+            let mut previous_origin = None;
+            while desktop_browser::manual_sign_in()
                 && started.elapsed() < Duration::from_secs(600)
             {
-                if poster::wait_signed_in(t, Duration::from_secs(1))? {
-                    return if desktop_browser::manual_sign_in() { Ok(()) } else { Err("Sign-in canceled.".into()) };
+                if !t.alive() { return Err("The browser closed during sign-in.".into()); }
+                let current_popup = t.login_popup(popup.as_ref());
+                if let Some(page) = current_popup.as_ref() {
+                    if popup.as_ref().is_none_or(|old| !old.same_connection(page)) {
+                        desktop_browser::start_screencast(page, f64::from(ctx.pixels_per_point()));
+                    }
                 }
+                popup = current_popup;
+                desktop_browser::set_login_popup(popup.clone());
+                let origin = popup.as_ref().unwrap_or(t).origin();
+                if previous_origin != origin {
+                    if let Some(site) = origin.as_deref() {
+                        log(job, ctx, &format!("Sign in at {site}, then choose Continue transfer."));
+                    }
+                    previous_origin = origin;
+                }
+                if desktop_browser::continue_requested() {
+                    match popup.as_ref().unwrap_or(t).flush_input().and_then(|()| poster::session_ready(t)) {
+                        Ok(true) if desktop_browser::manual_sign_in() => {
+                            OFFER_SAVE_LOGIN.store(true, std::sync::atomic::Ordering::Release);
+                            return Ok(());
+                        }
+                        Ok(true) => return Err("Sign-in canceled.".into()),
+                        Ok(false) => log(job, ctx, "MyOpenMath sign-in is incomplete. Finish signing in, then choose Continue transfer."),
+                        Err(error) => log(job, ctx, &error),
+                    }
+                    desktop_browser::clear_continue_request();
+                }
+                std::thread::sleep(Duration::from_millis(250));
             }
-            if desktop_browser::transfer_open() && desktop_browser::manual_sign_in() {
+            if desktop_browser::manual_sign_in() {
                 Err("Sign-in timed out. Connect to MyOpenMath to try again.".into())
             } else {
                 Err("Sign-in canceled.".into())
             }
         })();
+        desktop_browser::set_login_popup(None);
         desktop_browser::set_manual_sign_in(false);
         result
     }
@@ -5061,7 +5215,7 @@ mod autoadd {
         let ctx = ctx.clone();
         run_bg(async move {
             log(&job, &ctx, "Reading the assessments…");
-            let r = tab(&ctx).and_then(|mut t| poster::assessments(&mut t, cid));
+            let r = tab(&ctx).and_then(|mut t| { ensure_signed_in(&mut t, &job, &ctx)?; poster::assessments(&mut t, cid) });
             finish(&job, &ctx, Outcome::Assessments(cid, r));
         });
     }
@@ -5084,7 +5238,7 @@ mod autoadd {
                 let (j, c) = (job.clone(), ctx.clone());
                 let mut progress = |l: &str| log(&j, &c, l);
                 if let Some(path) = path.as_deref().filter(|_| publish) {
-                    poster::publish_question(&mut t, cid, aid, &q, path, &mut progress)
+                    poster::publish_question(&mut t, cid, aid, &q, path, &mut progress, &poster::STOP_BEFORE_SAVE)
                 } else {
                     poster::preview_question(&mut t, cid, aid, &q, &mut progress)
                 }
@@ -5120,6 +5274,7 @@ mod autoadd {
     }
 
     pub fn assessments_in(st: &mut State, cid: u64, r: Result<Vec<Assessment>, String>) {
+        st.browser.close();
         if st.poster.prefs.course != Some(cid) { return; }
         match r {
             Ok(a) => { st.poster.assessments = a; st.poster.assessments_for = Some(cid); }
@@ -5289,16 +5444,104 @@ mod autoadd {
                 None => {}
             }
             ui.add_space(8.0);
-            login_box(ui, st, false);
+            let offer = OFFER_SAVE_LOGIN.swap(false, std::sync::atomic::Ordering::AcqRel);
+            if offer && poster::saved_login().is_none() {
+                st.poster.offer_login = true;
+            }
+            if st.poster.offer_login {
+                ui.label("Save your MyOpenMath login for future transfers.");
+                login_box(ui, st, true);
+                if st.poster.has_login == Some(true) || ui.link("Skip for now").clicked() {
+                    st.poster.pass.clear();
+                    st.poster.offer_login = false;
+                }
+            } else {
+                login_box(ui, st, false);
+            }
         });
     }
 
     pub(super) fn connection(ui: &mut Ui, st: &mut State) {
         pageshell::card(ui, |ui| {
-            pageshell::heading(ui, "MyOpenMath connection");
-            ui.add(egui::Label::new(theme::muted("Save your instructor login here, or sign in through the browser panel when adding a question.").size(13.0)).wrap());
-            // The Settings section exists for this one control: open, not one more click away.
-            login_box(ui, st, true);
+            pageshell::heading(ui, "Password manager");
+            ui.label(theme::muted("Save a direct MyOpenMath login in this computer’s keychain for automatic sign-in."));
+            let p = &mut st.poster;
+            if p.has_login.is_none() || (p.has_login == Some(true) && p.saved_username.is_none()) {
+                p.saved_username = poster::saved_login().map(|(user, _)| user);
+                p.has_login = Some(p.saved_username.is_some());
+            }
+            ui.add_space(12.0);
+            pageshell::heading(ui, "MyOpenMath");
+            ui.label(theme::muted(crate::mom::poster::MOM));
+            if let Some(username) = &p.saved_username {
+                ui.label(format!("Saved login · {username}"));
+            } else {
+                ui.label("No password saved");
+            }
+            if p.editing_login {
+                login_form(ui, p);
+                if pageshell::outline(ui, "Cancel").clicked() {
+                    p.user.clear();
+                    p.pass.clear();
+                    p.editing_login = false;
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let label = if p.saved_username.is_some() { "Update saved login" } else { "Add login" };
+                    if pageshell::primary(ui, label).clicked() {
+                        p.user = p.saved_username.clone().unwrap_or_default();
+                        p.pass.clear();
+                        p.login_message = None;
+                        p.editing_login = true;
+                    }
+                    if p.saved_username.is_some() && pageshell::outline(ui, "Remove saved login").clicked() {
+                        forget_login(p);
+                    }
+                });
+            }
+            if let Some(message) = &p.login_message {
+                match message {
+                    Ok(message) => { ui.label(theme::muted(*message)); }
+                    Err(error) => { ui.colored_label(theme::red(), error); }
+                }
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            pageshell::heading(ui, "Browser session");
+            ui.add_enabled_ui(!busy(st), |ui| ui.horizontal_wrapped(|ui| {
+                let open = pageshell::outline(ui, "Open MyOpenMath browser").clicked();
+                let sign_out = pageshell::outline(ui, "Sign out of MyOpenMath").clicked();
+                let test = pageshell::primary_on(ui, "Test saved login", st.poster.has_login == Some(true)).clicked();
+                if open || sign_out || test {
+                    let ctx = ui.ctx().clone();
+                    st.browser.open(Surface::Transfer);
+                    let status = Arc::new(Mutex::new(None));
+                    st.settings_browser = Some(status.clone());
+                    run_bg(async move {
+                        let result = tab(&ctx).and_then(|mut page| {
+                            if sign_out {
+                                poster::sign_out(&mut page)?;
+                                return Ok("This browser is signed out. Your saved login is still in the keychain.");
+                            }
+                            let signed_in = poster::signed_in(&mut page)?;
+                            if !test {
+                                return Ok("Use Log Out on the MyOpenMath page to end this browser session.");
+                            }
+                            if signed_in {
+                                return Ok("This browser is already signed in. Log out on the page, then run the test again.");
+                            }
+                            let (user, password) = poster::saved_login().ok_or("No MyOpenMath login is saved.")?;
+                            if poster::sign_in_with(&mut page, &user, &password)? {
+                                Ok("Signed in successfully with your saved MyOpenMath login.")
+                            } else {
+                                Err("MyOpenMath did not accept the saved login. Check it or sign in on the page.".into())
+                            }
+                        });
+                        *status.lock().unwrap() = Some(result);
+                        ctx.request_repaint();
+                    });
+                }
+            }));
         });
     }
 
@@ -5311,30 +5554,44 @@ mod autoadd {
             if p.has_login == Some(true) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("✔ A MyOpenMath login is saved.").color(theme::green()));
-                    if ui.link("Forget it").clicked() {
-                        p.result = Some(poster::store_login(None).map(|_| "Forgotten.".to_string()));
-                        p.has_login = Some(false);
-                    }
+                    if ui.link("Forget it").clicked() { forget_login(p); }
                 });
-                return;
+            } else {
+                login_form(ui, p);
             }
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut p.user).desired_width(180.0).hint_text("Username"));
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "MyOpenMath username"));
-                // Enter in the username goes on to the password, as sign-in forms do.
-                let next = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let r = ui.add(egui::TextEdit::singleline(&mut p.pass).password(true).desired_width(180.0).hint_text("Password"));
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "MyOpenMath password"));
-                if next { r.request_focus(); }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let ok = !p.user.trim().is_empty() && !p.pass.is_empty();
-                if (pageshell::primary_on(ui, "Save Login", ok).clicked() || enter) && ok {
-                    let r = poster::store_login(Some((p.user.trim(), &p.pass)));
-                    p.pass.clear();
-                    p.has_login = Some(r.is_ok());
-                    p.result = Some(r.map(|_| "Login saved in the keychain.".to_string()));
+            if let Some(Err(error)) = &p.login_message { ui.colored_label(theme::red(), error); }
+        });
+    }
+
+    fn forget_login(p: &mut Poster) {
+        let result = poster::store_login(None);
+        if result.is_ok() {
+            p.has_login = Some(false);
+            p.saved_username = None;
+        }
+        p.login_message = Some(result.map(|_| "Saved login removed."));
+    }
+
+    fn login_form(ui: &mut Ui, p: &mut Poster) {
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut p.user).desired_width(180.0).hint_text("Username"));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "MyOpenMath username"));
+            let next = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let r = ui.add(egui::TextEdit::singleline(&mut p.pass).password(true).desired_width(180.0).hint_text("Password"));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "MyOpenMath password"));
+            if next { r.request_focus(); }
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ok = !p.user.trim().is_empty() && !p.pass.is_empty();
+            if (pageshell::primary_on(ui, "Save login", ok).clicked() || enter) && ok {
+                let result = poster::store_login(Some((p.user.trim(), &p.pass)));
+                p.pass.clear();
+                if result.is_ok() {
+                    p.has_login = Some(true);
+                    p.saved_username = Some(p.user.trim().to_owned());
+                    p.editing_login = false;
                 }
-            });
+                p.login_message = Some(result.map(|_| "Login saved in the keychain."));
+            }
         });
     }
 }
@@ -5342,6 +5599,61 @@ mod autoadd {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connection_settings(ui: &mut Ui) {
     ST.with(|state| autoadd::connection(ui, &mut state.borrow_mut()));
+}
+
+pub(crate) fn settings_workspace(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let layout = ST.with(|state| {
+            let state = state.borrow();
+            state.settings_browser.as_ref().map(|_| state.browser.layout())
+        });
+        if let Some(layout) = layout {
+            let mut draw = Some(draw);
+            browser_layout(ui, layout, |ui, browser| {
+                if browser { settings_browser(ui); }
+                else if let Some(draw) = draw.take() { draw(ui); }
+            });
+            return;
+        }
+    }
+    draw(ui);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn settings_browser(ui: &mut Ui) {
+    use crate::mom::desktop_browser::Surface;
+
+    ST.with(|state| {
+        let mut st = state.borrow_mut();
+        let status = st.settings_browser.as_ref().and_then(|result| {
+            result.lock().ok()?.clone()
+        });
+        let working = status.is_none();
+        let back = ui.horizontal_wrapped(|ui| {
+            let back = ui.add_enabled_ui(!working, |ui| pageshell::outline(ui, "Back to settings")).inner.clicked();
+            ui.label(theme::serif(Surface::Transfer.title()).size(22.0));
+            browser_layout_buttons(ui, &mut st.browser);
+            back
+        }).inner;
+        if !working && (back || (st.browser.keyboard_active(ui.ctx())
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))) {
+            st.browser.close();
+            st.settings_browser = None;
+            return;
+        }
+        let message = match &status {
+            Some(Ok(message)) => *message,
+            Some(Err(error)) => error.as_str(),
+            None => "Opening MyOpenMath…",
+        };
+        st.browser.show(ui, working, Some(message));
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn connection_settings(ui: &mut Ui) {
+    webhelper::card(ui, None);
 }
 
 /// "Add it to MyOpenMath for me" in the web app: the helper server's browser (src/mom/browserd.rs),
@@ -5353,13 +5665,29 @@ mod webhelper {
     use wasm_bindgen::JsValue;
 
     const PREFS: &str = "mom/helper.json";
+    const HOSTED_HELPER: &str = match option_env!("DAD_WEB_BROWSER_HELPER_URL") {
+        Some(url) => url,
+        None => "",
+    };
+
+    fn helper_address(custom: &str) -> &str {
+        if custom.trim().is_empty() { HOSTED_HELPER } else { custom.trim() }
+    }
+
+    fn valid_address(address: &str) -> bool {
+        let Ok(url) = url::Url::parse(address) else { return false };
+        url.has_host() && url.username().is_empty() && url.password().is_none()
+            && url.query().is_none() && url.fragment().is_none()
+            && (url.scheme() == "wss" || (url.scheme() == "ws"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+    }
 
     #[derive(Serialize, Deserialize, Clone)]
     #[serde(default)]
     pub struct Prefs { server: String, token: String, course: Option<u64>, assessment: Option<u64> }
 
     impl Default for Prefs {
-        fn default() -> Prefs { Prefs { server: "ws://127.0.0.1:8793".into(), token: String::new(), course: None, assessment: None } }
+        fn default() -> Prefs { Prefs { server: String::new(), token: String::new(), course: None, assessment: None } }
     }
 
     thread_local! { static PREFS_NOW: RefCell<Option<Prefs>> = const { RefCell::new(None) }; }
@@ -5377,7 +5705,7 @@ mod webhelper {
         });
     }
 
-    fn open(src: &str, name: &str) -> Result<(), JsValue> {
+    fn open(question: Option<&crate::mom::MomQuestion>) -> Result<(), JsValue> {
         let w = web_sys::window().ok_or("no window")?;
         if js_sys::Reflect::get(&w, &"dadBrowser".into())?.is_undefined() {
             js_sys::eval(include_str!("mom/browserpanel.js"))?;
@@ -5385,52 +5713,75 @@ mod webhelper {
         let p = prefs();
         let o = js_sys::Object::new();
         let set = |k: &str, v: JsValue| js_sys::Reflect::set(&o, &k.into(), &v);
-        set("server", p.server.clone().into())?;
+        set("server", helper_address(&p.server).into())?;
         set("token", p.token.clone().into())?;
-        set("question", src.into())?;
-        set("name", name.into())?;
-        if let Some(c) = p.course { set("course", (c as f64).into())?; }
-        if let Some(a) = p.assessment { set("assessment", (a as f64).into())?; }
-        set("onTarget", Closure::<dyn FnMut(f64, f64)>::new(|c: f64, a: f64| update(|p| {
-            p.course = Some(c as u64);
-            if a > 0.0 { p.assessment = Some(a as u64); }
-        })).into_js_value())?;
+        if let Some(question) = question {
+            set("question", question.emit().into())?;
+            set("name", question.name.as_str().into())?;
+            if let Some(c) = p.course { set("course", (c as f64).into())?; }
+            if let Some(a) = p.assessment { set("assessment", (a as f64).into())?; }
+            set("onTarget", Closure::<dyn FnMut(f64, f64)>::new(|c: f64, a: f64| update(|p| {
+                p.course = Some(c as u64);
+                p.assessment = (a > 0.0).then_some(a as u64);
+            })).into_js_value())?;
+        }
         let helper = js_sys::Reflect::get(&w, &"dadBrowser".into())?;
         let f: js_sys::Function = js_sys::Reflect::get(&helper, &"open".into())?.into();
         f.call1(&helper, &o)?;
         Ok(())
     }
 
-    pub fn card(ui: &mut Ui, st: &mut State) {
+    pub(super) fn card(ui: &mut Ui, question: Option<&crate::mom::MomQuestion>) {
         let mut p = prefs();
         pageshell::card(ui, |ui| {
-            pageshell::heading(ui, "Add it to MyOpenMath for me");
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(theme::muted("The MyOpenMath helper opens MyOpenMath in a window here and puts the question into the assessment you pick. You can watch it work and take over at any time; the first time, you sign in to MyOpenMath in that window.").size(13.0)).wrap());
-            ui.add_space(8.0);
-            let ready = !p.server.trim().is_empty() && p.token.trim().len() >= 8;
-            if pageshell::primary_on(ui, "Open the MyOpenMath Helper", ready).clicked() && ready {
-                if let Some(c) = st.current.as_ref() {
-                    if let Err(e) = open(&c.q.emit(), &c.q.name) {
-                        st.note = Some(format!("The helper could not open: {e:?}"));
-                    }
+            pageshell::heading(ui, if question.is_some() { "Add to MyOpenMath" } else { "MyOpenMath connection" });
+            ui.add_space(6.0);
+            if !valid_address(helper_address(&p.server)) && p.server.trim().is_empty() {
+                ui.label(theme::muted("MyOpenMath transfer needs to be set up first. Ask the person who runs D.A.D. for the connection details."));
+            } else if question.is_some() {
+                ui.label(theme::muted("Choose where to add your question. If MyOpenMath asks you to sign in, do it here and choose Continue transfer."));
+            } else {
+                ui.label(theme::muted("Connect to MyOpenMath to sign in. D.A.D. remembers the browser session for future transfers."));
+            }
+            let configured = p.token.trim().len() >= 8;
+            let code_id = ui.make_persistent_id("mom_helper_access_code");
+            if !configured || ui.memory(|memory| memory.has_focus(code_id)) {
+                ui.add_space(8.0);
+                field_label(ui, "MyOpenMath access code");
+                let input = ui.add(egui::TextEdit::singleline(&mut p.token).id(code_id).password(true)
+                    .desired_width(260.0).hint_text("Code from your D.A.D. administrator"));
+                input.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "MyOpenMath access code"));
+                if input.changed() {
+                    update(|prefs| prefs.token = p.token.trim().to_owned());
                 }
             }
-            if !ready { crate::kit::gated_reason(ui, "Enter the helper's access code below first."); }
+
+            let ready = valid_address(helper_address(&p.server)) && p.token.trim().len() >= 8;
+            ui.add_space(8.0);
+            let error_id = ui.make_persistent_id("mom_helper_open_error");
+            if pageshell::primary_on(ui, "Connect to MyOpenMath", ready).clicked() {
+                let message = open(question).err().map(|e| format!("Could not open MyOpenMath: {e:?}"));
+                ui.data_mut(|data| data.insert_temp(error_id, message));
+            }
+            if let Some(message) = ui.data(|data| data.get_temp::<Option<String>>(error_id).flatten()) {
+                ui.colored_label(theme::red(), message);
+            }
+            if configured && ui.link("Change access code").clicked() {
+                update(|prefs| prefs.token.clear());
+            }
+
             ui.add_space(6.0);
-            egui::CollapsingHeader::new(theme::muted("Helper settings").size(13.0)).id_salt("mom_helper_cfg").default_open(!ready).show(ui, |ui| {
-                field_label(ui, "Access code");
-                let r = ui.add(egui::TextEdit::singleline(&mut p.token).password(true).desired_width(260.0).hint_text("From whoever runs your helper"));
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Helper access code"));
-                let changed_token = r.changed();
-                field_label(ui, "Helper address");
-                let r = ui.add(egui::TextEdit::singleline(&mut p.server).desired_width(260.0));
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Helper address"));
-                if changed_token || r.changed() {
-                    let (server, token) = (p.server.clone(), p.token.clone());
-                    update(|q| { q.server = server; q.token = token; });
-                }
-            });
+            egui::CollapsingHeader::new(theme::muted("Advanced connection settings"))
+                .id_salt("mom_helper_cfg").show(ui, |ui| {
+                    field_label(ui, "Helper address");
+                    let input = ui.add(egui::TextEdit::singleline(&mut p.server).desired_width(300.0)
+                        .hint_text(if HOSTED_HELPER.is_empty() { "wss://…" } else { "Use the default connection" }));
+                    input.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Helper address"));
+                    if input.changed() { update(|prefs| prefs.server = p.server.clone()); }
+                    if !p.server.trim().is_empty() && !valid_address(helper_address(&p.server)) {
+                        ui.label(theme::muted("Use a secure wss:// address, or ws:// for a helper on this computer."));
+                    }
+                });
         });
     }
 }

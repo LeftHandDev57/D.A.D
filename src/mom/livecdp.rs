@@ -1,5 +1,5 @@
 //! A DevTools connection to one Chrome tab that can do three things at once: answer commands, stream
-//! the page as JPEG frames (`Page.startScreencast`), and take a person's mouse and keyboard input.
+//! the page as image frames (`Page.startScreencast`), and take a person's mouse and keyboard input.
 //! [`super::chrome::Tab`] is the simple request/response client the desktop uses; this one has a
 //! thread that owns the socket, so frames keep flowing while a command waits.
 //!
@@ -7,11 +7,11 @@
 //! once and kept as "latest frame", which the server sends to the viewer when the viewer asks for
 //! the next one, so a slow connection gets fewer frames instead of a growing backlog.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -20,20 +20,29 @@ use tungstenite::{Message, WebSocket};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The newest frame: JPEG bytes and the page's size in CSS pixels.
+/// The newest frame: encoded image bytes and the page's size in CSS pixels.
 #[derive(Clone)]
 pub struct Frame {
-    pub jpeg: Vec<u8>,
+    pub bytes: Vec<u8>,
     pub width: f64,
     pub height: f64,
 }
 
+#[derive(Default)]
+struct InputState {
+    pending: HashSet<u64>,
+    failed: bool,
+}
+
 struct Shared {
     pending: Mutex<HashMap<u64, Sender<Value>>>,
-    latest: Mutex<Option<Frame>>,
+    latest: Mutex<Option<Arc<Frame>>>,
+    viewport_change: Mutex<()>,
     /// Bumped whenever a new frame arrives, so a waiting viewer can tell.
     frame_no: AtomicU64,
     alive: AtomicBool,
+    input: Mutex<InputState>,
+    input_changed: Condvar,
 }
 
 /// One tab, shared by the agent's steps and the viewer.
@@ -42,6 +51,7 @@ pub struct LiveTab {
     out: Sender<String>,
     shared: Arc<Shared>,
     next: Arc<AtomicU64>,
+    address: Arc<str>,
 }
 
 impl LiveTab {
@@ -55,10 +65,13 @@ impl LiveTab {
         let shared = Arc::new(Shared {
             pending: Mutex::new(HashMap::new()),
             latest: Mutex::new(None),
+            viewport_change: Mutex::new(()),
             frame_no: AtomicU64::new(0),
             alive: AtomicBool::new(true),
+            input: Mutex::new(InputState::default()),
+            input_changed: Condvar::new(),
         });
-        let tab = LiveTab { out: out.clone(), shared: shared.clone(), next: Arc::new(AtomicU64::new(1_000_000)) };
+        let tab = LiveTab { out: out.clone(), shared: shared.clone(), next: Arc::new(AtomicU64::new(1_000_000)), address: ws_url.into() };
         std::thread::spawn(move || pump(ws, rx, out, shared));
         tab.call("Page.enable", json!({}))?;
         tab.call("Runtime.enable", json!({}))?;
@@ -77,7 +90,10 @@ impl LiveTab {
         let (tx, rx) = channel();
         self.shared.pending.lock().map_err(|_| "lock")?.insert(id, tx);
         self.out.send(json!({"id": id, "method": method, "params": params}).to_string()).map_err(|_| "The Chrome tab is gone")?;
-        let v = rx.recv_timeout(CALL_TIMEOUT).map_err(|_| format!("Chrome didn't answer {method} in time"))?;
+        let v = rx.recv_timeout(CALL_TIMEOUT).map_err(|_| {
+            if let Ok(mut pending) = self.shared.pending.lock() { pending.remove(&id); }
+            format!("Chrome didn't answer {method} in time")
+        })?;
         if let Some(e) = v.get("error") {
             return Err(format!("{method}: {}", e["message"].as_str().unwrap_or("failed")));
         }
@@ -119,46 +135,122 @@ impl LiveTab {
         self.eval("location.href").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
     }
 
+    /// Follow only a popup opened by this tab or one of its popups.
+    pub fn login_popup(&self, current: Option<&Self>) -> Option<Self> {
+        let (base, target) = self.address.rsplit_once('/')?;
+        let result = self.call("Target.getTargets", json!({})).ok()?;
+        let targets = result["targetInfos"].as_array()?;
+        let mut opener = target;
+        while let Some(next) = targets.iter().find(|info| {
+            info["type"] == "page" && info["openerId"].as_str() == Some(opener)
+        }).and_then(|info| info["targetId"].as_str()) {
+            opener = next;
+        }
+        if opener == target { return None; }
+        let address = format!("{base}/{opener}");
+        if let Some(tab) = current.filter(|tab| tab.address.as_ref() == address && tab.alive()) {
+            return Some(tab.clone());
+        }
+        Self::connect(&address).ok()
+    }
+
+    pub fn origin(&self) -> Option<String> {
+        let url = url::Url::parse(&self.url()).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+    }
+
+    pub fn flush_input(&self) -> Result<(), String> {
+        let error = "The browser could not confirm input. Check the page before continuing.";
+        let input = self.shared.input.lock().map_err(|_| error)?;
+        let (mut input, _) = self.shared.input_changed
+            .wait_timeout_while(input, Duration::from_secs(3), |input| {
+                !input.pending.is_empty() && self.alive()
+            }).map_err(|_| error)?;
+        let failed = std::mem::take(&mut input.failed) || !input.pending.is_empty() || !self.alive();
+        if failed { Err(error.into()) } else { Ok(()) }
+    }
+
     /// Starts streaming the page at `width`×`height` CSS pixels, rendered at the viewer's pixel
     /// density (`dpr`, 2 on most laptops), so text is drawn at the screen's own resolution instead
     /// of being stretched. Moving frames are lighter JPEGs; [`LiveTab::capture`] sends the sharp
     /// still once the page settles.
     pub fn start_screencast(&self, width: u32, height: u32, dpr: f64) -> Result<(), String> {
-        let dpr = dpr.clamp(1.0, 3.0);
-        self.call("Emulation.setDeviceMetricsOverride", json!({"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": false}))?;
-        let (mw, mh) = ((width as f64 * dpr).round(), (height as f64 * dpr).round());
-        self.call("Page.startScreencast", json!({"format": "jpeg", "quality": 75, "maxWidth": mw, "maxHeight": mh, "everyNthFrame": 1}))?;
+        let _change = self.shared.viewport_change.lock().map_err(|_| "Could not resize the browser")?;
+        let (metrics, stream) = screencast_params(width, height, dpr, false);
+        self.fire("Page.stopScreencast", json!({}));
+        self.call("Emulation.setDeviceMetricsOverride", metrics)?;
+        self.call("Page.startScreencast", stream)?;
         Ok(())
     }
 
-    /// The newest frame and its number (frames come only when the page changes).
-    pub fn latest_frame(&self) -> (u64, Option<Frame>) {
-        (self.shared.frame_no.load(Ordering::Relaxed), self.shared.latest.lock().ok().and_then(|f| f.clone()))
+    /// The local viewer streams lossless frames. Resize both the page and the stream's pixel
+    /// bounds together when the panel moves between layouts or screens.
+    pub fn resize_local_screencast(&self, width: u32, height: u32, dpr: f64) -> bool {
+        let Ok(_change) = self.shared.viewport_change.try_lock() else { return false };
+        let (metrics, stream) = screencast_params(width, height, dpr, true);
+        self.fire("Page.stopScreencast", json!({}));
+        self.fire("Emulation.setDeviceMetricsOverride", metrics);
+        self.fire("Page.startScreencast", stream);
+        true
     }
 
-    /// A full screenshot, for the first frame of a page that is not changing.
-    pub fn capture(&self) -> Option<Frame> {
-        let r = self.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 92})).ok()?;
-        let jpeg = base64_decode(r["data"].as_str()?)?;
+    /// The newest frame and its number (frames come only when the page changes).
+    pub fn latest_frame(&self) -> (u64, Option<Arc<Frame>>) {
+        let Ok(frame) = self.shared.latest.lock() else { return (0, None) };
+        (self.shared.frame_no.load(Ordering::Relaxed), frame.clone())
+    }
+
+    /// A full-density still of the visible viewport. An explicit clip avoids changing the
+    /// live capture surface while Chromium takes the screenshot.
+    fn capture(&self) -> Option<Frame> {
         let m = self.eval("[innerWidth, innerHeight]").ok()?;
-        Some(Frame { jpeg, width: m[0].as_f64()?, height: m[1].as_f64()? })
+        let (width, height) = (m[0].as_f64()?, m[1].as_f64()?);
+        let r = self.call("Page.captureScreenshot", json!({
+            "format": "png", "captureBeyondViewport": true,
+            "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}
+        })).ok()?;
+        let bytes = base64_decode(r["data"].as_str()?)?;
+        Some(Frame { bytes, width, height })
+    }
+
+    /// Chromium can deliver temporary low-resolution frames during screenshot capture.
+    /// Pause the stream until the full-density frame is ready, then resume the same viewport.
+    pub fn capture_still(&self, width: u32, height: u32, dpr: f64, lossless: bool) -> Option<Frame> {
+        let _change = self.shared.viewport_change.lock().ok()?;
+        self.call("Page.stopScreencast", json!({})).ok()?;
+        let frame = self.capture();
+        let (_, stream) = screencast_params(width, height, dpr, lossless);
+        self.fire("Page.startScreencast", stream);
+        frame
     }
 
     // ---- a person's input (page CSS pixels) ----
 
+    fn input(&self, method: &str, params: Value) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let Ok(mut input) = self.shared.input.lock() else { return };
+        input.pending.insert(id);
+        if self.out.send(json!({"id": id, "method": method, "params": params}).to_string()).is_err() {
+            input.pending.remove(&id);
+            input.failed = true;
+        }
+    }
+
     pub fn mouse(&self, kind: &str, x: f64, y: f64, button: &str, clicks: u32) {
         let kind = match kind { "down" => "mousePressed", "up" => "mouseReleased", _ => "mouseMoved" };
-        let buttons = if kind == "mousePressed" { 1 } else { 0 };
-        self.fire("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" { "none" } else { button }, "buttons": buttons, "clickCount": clicks}));
+        let buttons = if kind == "mouseReleased" { 0 } else {
+            match button { "left" => 1, "right" => 2, "middle" => 4, _ => 0 }
+        };
+        self.input("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" { "none" } else { button }, "buttons": buttons, "clickCount": clicks}));
     }
 
     pub fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64) {
-        self.fire("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}));
+        self.input("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}));
     }
 
     /// Text as typed (letters, pasted text).
     pub fn text(&self, text: &str) {
-        self.fire("Input.insertText", json!({"text": text}));
+        self.input("Input.insertText", json!({"text": text}));
     }
 
     /// A key that is not text: Enter, Backspace, Tab, arrows, Escape, Delete, Home, End.
@@ -175,11 +267,24 @@ impl LiveTab {
         if !code.is_empty() { p["code"] = json!(code); }
         if down && key == "Enter" { p["text"] = json!("\r"); p["type"] = json!("keyDown"); }
         if key == "Space" { p["key"] = json!(" "); }
-        self.fire("Input.dispatchKeyEvent", p);
+        self.input("Input.dispatchKeyEvent", p);
     }
 }
 
 /// The socket thread: sends queued commands, reads answers and events.
+fn screencast_params(width: u32, height: u32, dpr: f64, lossless: bool) -> (Value, Value) {
+    let dpr = dpr.clamp(1.0, 3.0);
+    let metrics = json!({"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": false});
+    let mut stream = json!({
+        "format": if lossless { "png" } else { "jpeg" },
+        "maxWidth": (f64::from(width) * dpr).ceil() as u32,
+        "maxHeight": (f64::from(height) * dpr).ceil() as u32,
+        "everyNthFrame": 1,
+    });
+    if !lossless { stream["quality"] = json!(85); }
+    (metrics, stream)
+}
+
 fn pump(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, rx: Receiver<String>, out: Sender<String>, shared: Arc<Shared>) {
     let mut ack_id = 2_000_000_000u64;
     loop {
@@ -190,15 +295,27 @@ fn pump(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, rx: Receiver<String>, out:
             Ok(Message::Text(t)) => {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
                 if let Some(id) = v["id"].as_u64() {
+                    if let Ok(mut input) = shared.input.lock() {
+                        if input.pending.remove(&id) {
+                            input.failed |= v.get("error").is_some();
+                            shared.input_changed.notify_all();
+                        }
+                    }
                     if let Some(tx) = shared.pending.lock().ok().and_then(|mut p| p.remove(&id)) { let _ = tx.send(v); }
                 } else if v["method"] == "Page.screencastFrame" {
                     let p = &v["params"];
-                    if let Some(jpeg) = p["data"].as_str().and_then(base64_decode) {
+                    if let Some(bytes) = p["data"].as_str().and_then(base64_decode) {
                         let m = &p["metadata"];
-                        if let Ok(mut l) = shared.latest.lock() {
-                            *l = Some(Frame { jpeg, width: m["deviceWidth"].as_f64().unwrap_or(0.0), height: m["deviceHeight"].as_f64().unwrap_or(0.0) });
+                        let width = m["deviceWidth"].as_f64().unwrap_or(0.0);
+                        let height = m["deviceHeight"].as_f64().unwrap_or(0.0);
+                        // Chrome can emit an identical live frame while capturing a sharp still.
+                        // Keep the still current until the page actually changes.
+                        if let Ok(mut latest) = shared.latest.lock()
+                            && latest.as_ref().is_none_or(|frame| frame.width != width || frame.height != height || frame.bytes != bytes)
+                        {
+                            *latest = Some(Arc::new(Frame { bytes, width, height }));
+                            shared.frame_no.fetch_add(1, Ordering::Relaxed);
                         }
-                        shared.frame_no.fetch_add(1, Ordering::Relaxed);
                     }
                     ack_id += 1;
                     let _ = out.send(json!({"id": ack_id, "method": "Page.screencastFrameAck", "params": {"sessionId": p["sessionId"]}}).to_string());
@@ -215,4 +332,38 @@ fn pump(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, rx: Receiver<String>, out:
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.decode(s).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mom::chrome::Chrome;
+
+    #[test]
+    #[ignore = "requires a local Chromium installation"]
+    fn live_login_view_tracks_its_popup_and_acknowledges_input() {
+        let profile = tempfile::tempdir().unwrap();
+        let chrome = Chrome::launch(profile.path(), true).unwrap();
+        let result = (|| -> Result<(), String> {
+            let main = LiveTab::connect(&chrome.tab_url()?)?;
+            main.navigate("data:text/html,<input id='username'>")?;
+            main.eval("document.getElementById('username').focus()")?;
+            main.text("fixture account");
+            main.flush_input()?;
+            assert_eq!(main.eval("document.getElementById('username').value")?, "fixture account");
+
+            main.eval("window.open('about:blank'); true")?;
+            let until = Instant::now() + Duration::from_secs(3);
+            let popup = loop {
+                if let Some(popup) = main.login_popup(None) { break popup; }
+                if Instant::now() >= until { return Err("The login popup never appeared.".into()); }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert!(!main.same_connection(&popup));
+            assert!(popup.same_connection(&main.login_popup(Some(&popup)).unwrap()));
+            Ok(())
+        })();
+        chrome.close();
+        result.unwrap();
+    }
 }
