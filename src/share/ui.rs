@@ -625,6 +625,13 @@ fn keychain_banner(ui: &mut Ui, m: &AccountModel) {
 
 fn sign_in_page(ui: &mut Ui, m: &mut AccountModel) {
     keychain_banner(ui, m);
+    if super::rauthy::enabled() {
+        actions(ui, m.busy(), |ui| {
+            if pageshell::primary(ui, "Sign in with Rauthy").clicked() {
+                m.submit_rauthy_sign_in();
+            }
+        });
+    }
     let mut go = field(ui, "Email", &mut m.forms.email, "share_email", false, "you@school.org");
     go |= field(ui, "Password", &mut m.forms.password, "share_pw", true, "");
     actions(ui, m.busy(), |ui| {

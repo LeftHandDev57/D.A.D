@@ -1018,6 +1018,13 @@ impl Client {
         self.take_tokens(&resp, Some(email), epoch, None)
     }
 
+    pub async fn sign_in_with_rauthy(&self, code: &str, verifier: &str, nonce: &str) -> Result<(), ApiError> {
+        let epoch = self.lock().epoch;
+        let response = self.call(Method::Post, "/auth/rauthy/complete",
+            Some(json_body(json!({"code": code, "verifier": verifier, "nonce": nonce})))).await?;
+        self.take_tokens(&response, None, epoch, None)
+    }
+
     /// `POST /auth/device/enrol`: redeems the mailed code with the password; this device becomes
     /// known for the code's account (returned), so the next sign-in passes an attack lockdown.
     pub async fn enrol(&self, code: &Secret, password: &Secret) -> Result<Option<String>, ApiError> {

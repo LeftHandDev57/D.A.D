@@ -1,0 +1,24 @@
+name: dad-rauthy-local
+
+services:
+  rauthy:
+    image: ghcr.io/sebadob/rauthy:0.37.2
+    environment:
+      LOCAL_TEST: "true"
+      SMTP_URL: mailcrab
+      SMTP_PORT: "1025"
+      SMTP_TLS_MODE: danger-insecure
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - rauthy-data:/app/data
+    depends_on:
+      - mailcrab
+
+  mailcrab:
+    image: marlonb/mailcrab:latest
+    ports:
+      - "127.0.0.1:1080:1080"
+
+volumes:
+  rauthy-data:

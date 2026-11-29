@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VERSHION_POOL_URL");
     println!("cargo:rerun-if-env-changed=VERSHION_LEGAL_URL");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DAD_RAUTHY_DEV");
     println!("cargo:rerun-if-env-changed=DAD_WEB_BROWSER_HELPER_URL");
     let debug = std::env::var("PROFILE").is_ok_and(|p| p == "debug");
     if let Ok(raw) = std::env::var("DAD_WEB_BROWSER_HELPER_URL") {

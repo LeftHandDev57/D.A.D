@@ -1053,6 +1053,25 @@ impl AccountModel {
         (self.forms.password != self.forms.password2).then(|| "The two passwords are not the same.".to_string())
     }
 
+    pub fn submit_rauthy_sign_in(&mut self) {
+        if !self.ready() || !self.credentials_allowed() { return; }
+        let login = match super::rauthy::begin() {
+            Ok(login) => login,
+            Err(error) => {
+                self.notice = Some(Notice::Error(error.message(Flow::SignIn)));
+                return;
+            }
+        };
+        self.spawn(Box::new(move |client, _| Box::pin(async move {
+            let result = async {
+                let (code, verifier, nonce) = login.finish().await?;
+                client.sign_in_with_rauthy(&code, &verifier, &nonce).await?;
+                client.me().await
+            }.await;
+            Outcome::SignedIn(result)
+        })));
+    }
+
     pub fn submit_sign_in(&mut self) {
         if !self.ready() || !self.credentials_allowed() || !self.need(self.email_problem()) {
             return;

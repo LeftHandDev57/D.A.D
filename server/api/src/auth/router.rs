@@ -77,7 +77,8 @@ const POST: &str = "POST";
 fn methods_for(path: &str) -> Option<&'static [&'static str]> {
     let a = PATHS.admin;
     let p = PATHS;
-    let exact: [(&str, &'static [&'static str]); 14] = [
+    let exact: [(&str, &'static [&'static str]); 15] = [
+        ("/auth/rauthy/complete", &[POST]),
         (p.signup, &[POST]),
         (p.login, &[POST]),
         (p.refresh, &[POST]),
@@ -232,6 +233,13 @@ async fn handle(State(s): State<Arc<AuthState>>, req: Request<Body>) -> Response
         Ok(b) => b,
         Err(_) => return with_headers(error_response(&HttpError::new(413, "body_too_large")), &cors),
     };
+    if path == "/auth/rauthy/complete" && parts.method == Method::POST {
+        let result = match client_info(&parts.headers, &s.cfg.allowed_origins) {
+            Ok(client) => super::rauthy::complete(&s, &parts.headers, &client, &bytes).await,
+            Err(error) => Err(error),
+        };
+        return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
+    }
     let query = query_of(&parts.uri);
     let headers = parts.headers;
     let st = s.clone();
@@ -255,7 +263,7 @@ fn query_of(uri: &Uri) -> HashMap<String, String> {
 pub fn router(state: Arc<AuthState>) -> Router {
     let a = PATHS.admin;
     let mut r = Router::new();
-    let mut paths: Vec<String> = [PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
+    let mut paths: Vec<String> = ["/auth/rauthy/complete", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
         .iter()
         .map(|s| s.to_string())
         .collect();

@@ -238,6 +238,10 @@ fn weak_password_text(reason: Option<&str>) -> String {
 fn http_message(flow: Flow, status: u16, code: &str, field: Option<&str>, reason: Option<&str>, retry: Option<u64>) -> String {
     let link_word = if flow == Flow::Enrol { "code" } else { "link" };
     match code {
+        "rauthy_email_unverified" => "Verify your email in Rauthy before signing in to D.A.D.".into(),
+        "rauthy_account_unavailable" => "This Rauthy identity could not be linked. Use the same verified email as your active D.A.D. account.".into(),
+        "invalid_rauthy_code" => "Rauthy could not confirm this sign-in. Start again from D.A.D.".into(),
+        "rauthy_unavailable" => "The Rauthy sign-in server could not be reached. Try again.".into(),
         "invalid_credentials" => match flow {
             // The uniform login answer: unknown address, wrong password and unfinished account
             // all land here, so the text covers all three without picking one.

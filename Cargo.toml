@@ -52,6 +52,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 sha2 = "0.10"
+base64 = "0.22"
 zip = { version = "3", default-features = false, features = ["deflate"] }
 roxmltree = "0.20"  # already in the tree via resvg/usvg; DOM reader for Moodle XML, QTI and .xlsx
 equashion-math = { git = "https://github.com/shuff57/equaSHion", rev = "3d3b840c65d7b6e0e7933c6cd95e171384fdfb54" }
@@ -86,7 +87,6 @@ tempfile = "3"
 ureq = { version = "3", features = ["platform-verifier"] }
 # Driving a local Chrome over the DevTools protocol (src/mom/chrome.rs): adding questions to MyOpenMath.
 tungstenite = "0.27"
-base64 = "0.22"
 # Shared-pool refresh and device tokens live in the OS keychain (src/share/vault.rs): macOS Keychain,
 # Windows Credential Manager, or a Secret Service on Linux (GNOME Keyring, KWallet). The Linux store
 # is the pure-Rust zbus client, so building needs no libdbus headers; running needs a Secret Service.

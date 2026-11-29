@@ -19,6 +19,7 @@ pub mod mail;
 pub mod maintenance;
 pub mod notices;
 pub mod password;
+mod rauthy;
 pub mod router;
 pub mod session;
 pub mod signup;

@@ -70,6 +70,7 @@ pub mod publish_text;
 pub mod publish_ui;
 pub mod question_history;
 pub mod question_history_ui;
+mod rauthy;
 pub mod secret;
 pub mod shared;
 pub mod shared_ui;
