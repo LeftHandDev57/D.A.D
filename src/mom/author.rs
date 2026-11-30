@@ -361,6 +361,44 @@ pub async fn author_async_logged<C: AuthorChat, E: AuthorEngine>(
     author_full(request, chat, engine, &mut NoCritic, Budget::tries(max_tries), on_log).await
 }
 
+/// Check an existing worksheet draft first. If it fails, revise the same exercise with the
+/// checker's diagnostics and retain the original unless a replacement passes.
+pub async fn check_and_repair<C: AuthorChat, E: AuthorEngine>(
+    request: &str, question: MomQuestion, chat: &mut C, engine: &mut E, max_tries: usize,
+    authorize_repair: impl std::future::Future<Output = Result<(), String>>,
+    mut on_log: impl FnMut(&str),
+) -> AuthorRun {
+    let source = question.emit();
+    let mut original = AuthorRun { question: Some(question), ..Default::default() };
+    let report = match engine.selftest(&source, &DEFAULT_SEEDS).await {
+        Ok(report) => report,
+        Err(error) => {
+            original.error = Some(error);
+            return original;
+        }
+    };
+    original.passed = report.pass;
+    original.problems = report.problems();
+    original.report = Some(report);
+    if original.passed { return original; }
+
+    on_log("Repairing the draft with the checker's feedback…");
+    if let Err(error) = authorize_repair.await {
+        original.error = Some(error);
+        return original;
+    }
+    let diagnostics = original.problems.join("\n- ");
+    let repair = format!(
+        "Repair the existing MyOpenMath question below. Keep its learning goal, problem parts, answer types, and intended difficulty. \
+         Fix the errors the checker found and keep the student-facing prompt and solution consistent with the repaired code.\n\n\
+         ORIGINAL REQUEST:\n{request}\n\nCHECKER FEEDBACK:\n- {diagnostics}\n\nCURRENT QUESTION FILE:\n{source}"
+    );
+    let revised = author_async_logged(&repair, chat, engine, max_tries, on_log).await;
+    if revised.passed { return revised; }
+    original.error = revised.error;
+    original
+}
+
 /// The whole loop: conversations of up to `budget.max_tries` engine tests each, up to
 /// `budget.restarts` fresh ones after a failure, and the critic (if any) after the engine passes.
 /// Returns the best attempt: passing beats failing, accepted by the critic beats not, then fewest
@@ -637,6 +675,49 @@ mod tests {
         assert!(run.passed, "{:?}", run.log);
         assert_eq!(run.tries, 2);
         assert_eq!(run.question.unwrap().control, "$a = rand(2,9)\n$answer = $a + 1");
+    }
+
+    #[test]
+    fn an_existing_failed_draft_starts_repairs_with_its_checker_diagnostics() {
+        struct Repair(usize);
+        impl AuthorChat for Repair {
+            async fn chat(&mut self, turns: &[Turn]) -> Result<String, String> {
+                let request = &turns[1].text;
+                assert!(request.contains("Source exercise: add one"));
+                assert!(request.contains("no correct answers exposed"));
+                assert!(request.contains(&parse_reply(BAD).unwrap().emit()));
+                self.0 += 1;
+                Ok(if self.0 == 1 { BAD } else { GOOD }.to_string())
+            }
+        }
+        let run = block_on_ready(check_and_repair(
+            "Source exercise: add one", parse_reply(BAD).unwrap(), &mut Repair(0), &mut FakeEngine, 2,
+            async { Ok(()) }, |_| {},
+        ));
+        assert!(run.passed);
+        assert_eq!(run.tries, 2);
+        assert_eq!(run.question.unwrap().emit(), parse_reply(GOOD).unwrap().emit());
+    }
+
+    #[test]
+    fn an_existing_draft_is_retained_if_repair_runs_out_of_attempts() {
+        let original = parse_reply(BAD).unwrap();
+        let run = block_on_ready(check_and_repair(
+            "Add one", original.clone(), &mut Scripted(vec![BAD, BAD], 0), &mut FakeEngine, 2,
+            async { Ok(()) }, |_| {},
+        ));
+        assert!(!run.passed);
+        assert_eq!(run.question.unwrap().emit(), original.emit());
+        assert!(!run.problems.is_empty());
+    }
+
+    #[test]
+    fn a_passing_draft_needs_no_model_call_or_repair_charge() {
+        let run = block_on_ready(check_and_repair(
+            "Add one", parse_reply(GOOD).unwrap(), &mut Scripted(vec![], 0), &mut FakeEngine, 2,
+            async { panic!("a passing draft requires no repair credit") }, |_| {},
+        ));
+        assert!(run.passed);
     }
 
     #[test]

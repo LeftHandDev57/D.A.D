@@ -234,6 +234,11 @@ impl LiveTab {
         Some(Frame { bytes, width, height })
     }
 
+    pub(crate) fn screenshot(&self) -> Result<Vec<u8>, String> {
+        let _change = self.shared.viewport_change.lock().map_err(|_| "Could not lock the browser viewport.")?;
+        self.capture().map(|frame| frame.bytes).ok_or_else(|| "Could not capture the student preview.".into())
+    }
+
     /// Chromium can deliver temporary low-resolution frames during screenshot capture.
     /// Pause the stream until the full-density frame is ready, then resume the same viewport.
     pub fn capture_still(&self, width: u32, height: u32, dpr: f64, lossless: bool) -> Option<Frame> {
