@@ -93,6 +93,8 @@ enum Pick {
 #[derive(Default)]
 struct State {
     sources: Vec<Source>,
+    #[cfg(target_arch = "wasm32")]
+    pdf_jobs: Vec<(String, crate::platform::PdfJob)>,
     inited: bool,
     paste_open: bool,
     /// None = a new bank; Some = append to this bank.
@@ -344,6 +346,37 @@ impl State {
     }
 }
 
+fn labeled_pdf_pages(name: &str, pages: Vec<Vec<u8>>) -> impl Iterator<Item = (String, Vec<u8>)> {
+    let single = pages.len() == 1;
+    pages.into_iter().enumerate().map(move |(i, png)| {
+        (if single { name.to_string() } else { format!("{name} · page {}", i + 1) }, png)
+    })
+}
+
+fn add_pdf_sources(app: &mut crate::App, st: &mut State, name: &str, result: Result<Vec<Vec<u8>>, String>) {
+    match result {
+        Ok(pages) => {
+            let first = st.sources.len();
+            for (label, png) in labeled_pdf_pages(name, pages) {
+                st.push_photo(&label, "PDF page", "image/png", png);
+            }
+            if st.sources.len() > first { st.pick = Some(Pick::Source(first)); }
+        }
+        Err(error) => app.toast_err(error),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn finish_pdf_sources(app: &mut crate::App, st: &mut State) {
+    for (name, job) in std::mem::take(&mut st.pdf_jobs) {
+        if let Some(result) = job.take() {
+            add_pdf_sources(app, st, &name, result);
+        } else {
+            st.pdf_jobs.push((name, job));
+        }
+    }
+}
+
 /// Detects what `bytes` is and adds it as a source (or toasts why not).
 fn add_bytes(app: &mut crate::App, st: &mut State, name: &str, bytes: Vec<u8>, how: &'static str) {
     let before = st.sources.len();
@@ -375,16 +408,10 @@ fn add_bytes_inner(app: &mut crate::App, st: &mut State, name: &str, bytes: Vec<
                     _ => {} // not readable as questions: fall back to the pages
                 }
             }
-            match crate::platform::render_pdf_pages(&bytes) {
-                Ok(pages) => {
-                    let n = pages.len();
-                    for (i, png) in pages.into_iter().enumerate() {
-                        let label = if n == 1 { name.to_string() } else { format!("{name} · page {}", i + 1) };
-                        st.push_photo(&label, "PDF page", "image/png", png);
-                    }
-                }
-                Err(e) => app.toast_err(e),
-            }
+            #[cfg(not(target_arch = "wasm32"))]
+            add_pdf_sources(app, st, name, crate::platform::render_pdf_pages(&bytes));
+            #[cfg(target_arch = "wasm32")]
+            st.pdf_jobs.push((name.to_string(), crate::platform::PdfJob::start(bytes)));
             return;
         }
         "doc" => {
@@ -641,6 +668,8 @@ impl crate::App {
         for f in crate::platform::take_picked() {
             add_bytes(self, &mut st, &f.name, f.bytes, "file");
         }
+        #[cfg(target_arch = "wasm32")]
+        finish_pdf_sources(self, &mut st);
         intake(self, ctx, &mut st);
         if st.ai_all && !self.ai_busy {
             start_next_ai(self, &mut st, ctx);
@@ -728,6 +757,8 @@ impl crate::App {
         for f in crate::platform::take_picked() {
             add_bytes(self, &mut st, &f.name, f.bytes, "file");
         }
+        #[cfg(target_arch = "wasm32")]
+        finish_pdf_sources(self, &mut st);
         intake(self, ctx, &mut st);
         if st.ai_all && !self.ai_busy {
             start_next_ai(self, &mut st, ctx);
@@ -1177,7 +1208,12 @@ fn formats_panel(ui: &mut egui::Ui) {
     });
 }
 
-fn page(app: &mut crate::App, ui: &mut egui::Ui, ctx: &egui::Context, st: &mut State) {    fix_pick(st);
+fn page(app: &mut crate::App, ui: &mut egui::Ui, ctx: &egui::Context, st: &mut State) {
+    #[cfg(target_arch = "wasm32")]
+    if !st.pdf_jobs.is_empty() {
+        ui.horizontal(|ui| { ui.spinner(); ui.label("Opening PDF…"); });
+    }
+    fix_pick(st);
     let view_h = ui.available_height();
     // The page's bar floats and shows only under the pointer: a solid handle ran down the right
     // edge as a dark rule whenever the page was a few points taller than the window.
@@ -2770,6 +2806,8 @@ struct Resolve {
     slots: Vec<crate::bankops::PictureSlot>,
     /// Pages a picture can be cropped from (PDF pages, photos): (name, PNG/JPEG bytes).
     pages: Vec<(String, Vec<u8>)>,
+    #[cfg(target_arch = "wasm32")]
+    pdf_jobs: Vec<(String, crate::platform::PdfJob)>,
     /// Pictures found inside a dropped Word document.
     doc_images: Vec<(String, Vec<u8>)>,
     /// Slot index -> the picture chosen for it.
@@ -2862,15 +2900,15 @@ fn docx_images(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
 fn resolve_add_file(app: &mut crate::App, rs: &mut Resolve, name: &str, bytes: Vec<u8>) {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
-        "pdf" => match crate::platform::render_pdf_pages(&bytes) {
-            Ok(pages) => {
-                let n = pages.len();
-                for (i, png) in pages.into_iter().enumerate() {
-                    rs.pages.push((if n == 1 { name.to_string() } else { format!("{name} · page {}", i + 1) }, png));
-                }
+        "pdf" => {
+            #[cfg(not(target_arch = "wasm32"))]
+            match crate::platform::render_pdf_pages(&bytes) {
+                Ok(pages) => rs.pages.extend(labeled_pdf_pages(name, pages)),
+                Err(error) => app.toast_err(error),
             }
-            Err(e) => app.toast_err(e),
-        },
+            #[cfg(target_arch = "wasm32")]
+            rs.pdf_jobs.push((name.to_string(), crate::platform::PdfJob::start(bytes)));
+        }
         "docx" => {
             let imgs = docx_images(&bytes);
             if imgs.is_empty() {
@@ -2971,6 +3009,15 @@ impl crate::App {
             }
         }
         let Some(mut rs) = RESOLVE.with(|r| r.borrow_mut().take()) else { return };
+        #[cfg(target_arch = "wasm32")]
+        for (name, job) in std::mem::take(&mut rs.pdf_jobs) {
+            match job.take() {
+                Some(Ok(pages)) => rs.pages.extend(labeled_pdf_pages(&name, pages)),
+                Some(Err(error)) => self.toast_err(error),
+                None => rs.pdf_jobs.push((name, job)),
+            }
+        }
+
         // Originals chosen through the browser picker.
         #[cfg(target_arch = "wasm32")]
         for f in crate::platform::take_picked() {
@@ -3018,6 +3065,10 @@ impl crate::App {
         let modal = egui::Modal::new(egui::Id::new("qs_resolve_modal")).show(ctx, |ui| {
             ui.set_width(w);
             ui.label(theme::serif("Resolve Images").size(22.0).color(theme::ink()));
+            #[cfg(target_arch = "wasm32")]
+            if !rs.pdf_jobs.is_empty() {
+                ui.horizontal(|ui| { ui.spinner(); ui.label("Opening PDF…"); });
+            }
             ui.label(theme::muted(resolve_subtitle(ready, total)).size(12.5));
             ui.add_space(8.0);
             // Drop zone for the original document.

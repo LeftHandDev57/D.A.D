@@ -2541,6 +2541,8 @@ struct BankExportCache {
     modified: i64,
     pdf: Result<Vec<u8>, String>,
     pages: Vec<egui::TextureHandle>,
+    #[cfg(target_arch = "wasm32")]
+    preview_job: Option<crate::platform::PdfJob>,
 }
 
 thread_local! {
@@ -2576,6 +2578,16 @@ fn save_bank_text(
 /// Test Parrot's "Export Question Bank": a preview of the printable bank file (answers
 /// included), then Download PDF, the JSON file, a spreadsheet-friendly CSV, or the Aiken /
 /// Blackboard text formats.
+fn bank_pdf_textures(ctx: &egui::Context, pngs: Vec<Vec<u8>>) -> Vec<egui::TextureHandle> {
+    pngs.into_iter().enumerate().filter_map(|(i, png)| {
+        let image = image::load_from_memory(&png).ok()?.thumbnail(900, 1200).to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize], image.as_raw(),
+        );
+        Some(ctx.load_texture(format!("bank_export_page_{i}"), color, egui::TextureOptions::LINEAR))
+    }).collect()
+}
+
 fn draw_bank_export(app: &mut App, ctx: &egui::Context) {
     if let Ok(v) = crate::env_var("VERSHION_BANK_EXPORT") {
         let hid = UiId::new("qs_bank_export_hook");
@@ -2595,24 +2607,31 @@ fn draw_bank_export(app: &mut App, ctx: &egui::Context) {
     let fresh = BANK_EXPORT.with(|c| c.borrow().as_ref().is_some_and(|c| c.bank == bank_id && c.modified == bank.modified));
     if !fresh {
         let pdf = crate::bankexport::bank_pdf(&bank);
-        let mut pages = Vec::new();
-        if let Ok(bytes) = &pdf {
-            if let Ok(pngs) = crate::platform::render_pdf_pages(bytes) {
-                for (i, png) in pngs.iter().enumerate() {
-                    if let Ok(img) = image::load_from_memory(png) {
-                        let img = img.thumbnail(900, 1200).to_rgba8();
-                        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-                        pages.push(ctx.load_texture(format!("bank_export_page_{i}"), ci, egui::TextureOptions::LINEAR));
-                    }
-                }
-            }
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let pages = pdf.as_ref().ok().and_then(|bytes| crate::platform::render_pdf_pages(bytes).ok())
+            .map(|pngs| bank_pdf_textures(ctx, pngs)).unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let pages = Vec::new();
+        #[cfg(target_arch = "wasm32")]
+        let preview_job = pdf.as_ref().ok().map(|bytes| crate::platform::PdfJob::start(bytes.clone()));
         // QA hook: VERSHION_BANK_EXPORT_OUT=<file> also writes the PDF there.
         if let (Ok(out), Ok(bytes)) = (crate::env_var("VERSHION_BANK_EXPORT_OUT"), &pdf) {
             let _ = std::fs::write(out, bytes);
         }
-        BANK_EXPORT.with(|c| *c.borrow_mut() = Some(BankExportCache { bank: bank_id.clone(), modified: bank.modified, pdf, pages }));
+        BANK_EXPORT.with(|c| *c.borrow_mut() = Some(BankExportCache { bank: bank_id.clone(), modified: bank.modified, pdf, pages,
+            #[cfg(target_arch = "wasm32")]
+            preview_job,
+        }));
     }
+    #[cfg(target_arch = "wasm32")]
+    BANK_EXPORT.with(|cache| {
+        if let Some(cache) = cache.borrow_mut().as_mut()
+            && let Some(result) = cache.preview_job.as_ref().and_then(|job| job.take())
+        {
+            cache.preview_job = None;
+            if let Ok(pngs) = result { cache.pages = bank_pdf_textures(ctx, pngs); }
+        }
+    });
     let screen = crate::theme::area_or(ctx.content_rect());
     let w = 700.0_f32.min(screen.width() - 40.0);
     let mut close = false;
@@ -2633,8 +2652,12 @@ fn draw_bank_export(app: &mut App, ctx: &egui::Context) {
                 Err(e) => {
                     ui.label(RichText::new(format!("The PDF couldn't be made: {e}")).color(theme::bad()));
                 }
+                #[cfg(target_arch = "wasm32")]
+                Ok(_) if c.preview_job.is_some() => {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing PDF preview…"); });
+                }
                 Ok(_) if c.pages.is_empty() => {
-                    ui.label(theme::muted("Preview unavailable (pdftoppm is not installed); the PDF itself is ready.").size(12.5));
+                    ui.label(theme::muted("Preview unavailable. The PDF is ready to download.").size(12.5));
                 }
                 Ok(_) => {
                     Frame::new().fill(theme::field()).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {

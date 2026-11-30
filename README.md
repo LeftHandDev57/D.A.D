@@ -38,17 +38,17 @@ screen directly (for screenshot/test harnesses).
   and figure sheets stay paper-white in dark mode (they preview the printed sheet).
 ## MyOpenMath transfer on the web
 
-For a hosted setup, run the desktop binary in browser-helper mode with
-`DAD_BROWSER_SERVER` set to its listen address and `DAD_BROWSER_TOKENS` set
-to the teachers’ access codes. The helper machine needs Chromium. Put the
-helper behind a reverse proxy that supports secure WebSockets, and build the
-web app with `DAD_WEB_BROWSER_HELPER_URL` set to the public `wss://` address
-of that proxy. Include the base address only. The web app appends `/browser`.
+D.A.D. previews and scores questions locally in the web browser using its
+bundled WebAssembly runner. **Add to MyOpenMath** uses the teacher’s regular
+MyOpenMath tab and existing sign-in.
 
-Give each teacher an access code. They enter it in **Add to MyOpenMath** and
-choose **Connect to MyOpenMath**. The web app remembers the code on that device.
-The helper keeps each code’s MyOpenMath browser session separately. Teachers
-sign in through the panel when MyOpenMath asks.
+1. Choose **Open MyOpenMath** in D.A.D. and drag **Fill MyOpenMath** to your
+   bookmarks bar. Choose **Copy instead** if you add bookmarks by address.
+2. Approve the question and choose **Copy This Question**.
+3. Open **Add New Question** in MyOpenMath and click **Fill MyOpenMath**.
+   Review the populated editor and press **Save**.
+
+Use **Copy fields individually** if your browser limits bookmark scripts.
 
 ## Building on Linux
 

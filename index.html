@@ -19,7 +19,7 @@
   <link data-trunk rel="copy-dir" href="licenses" data-target-path="licenses" />
   <!-- The contact page (the shared Left Hand Dev form), served at /contact/ beside the app. -->
   <link data-trunk rel="copy-dir" href="server/web/rauthy" data-target-path="account/rauthy" />
-  <script src="account/rauthy/sign-in.js"></script>
+  <link data-trunk rel="inline" href="server/web/rauthy/sign-in.js" />
   <link data-trunk rel="copy-dir" href="server/web/contact" data-target-path="contact" />
   <!-- Faces the wasm does not compile in (src/fonts.rs, `fetch`): fetched before the app starts,
        preloaded so they download alongside the wasm. Keep in step with src/fonts.rs (a test checks). -->
@@ -40,26 +40,10 @@
   <link rel="preload" href="fonts/NotoSans-SemiBold.ttf" as="fetch" crossorigin />
   <link rel="preload" href="fonts/NotoSans-Bold.ttf" as="fetch" crossorigin />
   <link rel="preload" href="fonts/NotoSans-ExtraBold.ttf" as="fetch" crossorigin />
-  <!-- hayro's 14 standard PDF fonts (src/fonts.rs, PDF_STANDARD_FONTS), for PDF imports. -->
-  <link data-trunk rel="copy-dir" href="assets/pdf-fonts" data-target-path="pdf-fonts" />
   <!-- D.A.D: the question engine (IMathAS on PHP compiled to WebAssembly), built by engine/browser/build.sh.
        Its client defines window.dadEngine; the engine itself downloads only when first used. -->
   <link data-trunk rel="copy-dir" href="engine/browser/dist" data-target-path="engine" />
-  <script src="engine/dad-engine.js"></script>
-  <link rel="preload" href="pdf-fonts/FoxitSans.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSansBold.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSansItalic.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSansBoldItalic.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitFixed.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitFixedBold.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitFixedItalic.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitFixedBoldItalic.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSerif.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSerifBold.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSerifItalic.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSerifBoldItalic.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitDingbats.pfb" as="fetch" crossorigin />
-  <link rel="preload" href="pdf-fonts/FoxitSymbol.pfb" as="fetch" crossorigin />
+  <link data-trunk rel="inline" href="engine/browser/dist/dad-engine.js" />
   <style>
     :root {
       color-scheme: light dark;
@@ -95,20 +79,130 @@
       width: min(88vw, 390px); height: auto;
       max-height: 60vh;
     }
+    @media (prefers-reduced-motion: no-preference) {
+      #vershion_loading img { animation: dad-loading-logo 2s ease-in-out infinite; }
+    }
+    @keyframes dad-loading-logo {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.035); }
+    }
     #vershion_loading p { margin: 12px 24px; max-width: 46ch; line-height: 1.45; }
+    #vershion_loading progress:not([hidden]) {
+      display: block;
+      width: min(16rem, 70vw);
+      height: .75rem;
+      margin: 1rem auto 0;
+      accent-color: var(--dad-ink);
+    }
+    #mom-bookmark-setup {
+      width: min(25rem, calc(100vw - 4rem)); max-height: calc(100vh - 4rem);
+      padding: 1.5rem; overflow: auto; border: 1px solid var(--dad-edge);
+      border-radius: 12px; background: var(--dad-card); color: var(--dad-ink);
+    }
+    #mom-bookmark-setup::backdrop { background: #0008; }
+    #mom-bookmark-setup h2 { margin-top: 0; }
+    #mom-bookmark-setup a { color: inherit; }
+    #mom-bookmark-link {
+      display: inline-block; margin-bottom: 1rem; padding: .6rem .8rem;
+      border: 1px dashed currentColor; border-radius: 8px; cursor: grab; font-weight: 600;
+    }
+    #mom-bookmark-setup nav { display: flex; flex-wrap: wrap; align-items: center; gap: .8rem; margin-top: 1rem; }
+    #mom-bookmark-setup .continue {
+      padding: .55rem .7rem; border-radius: 8px; background: #234839;
+      color: white; font-weight: 600; text-decoration: none;
+    }
+    #mom-bookmark-address { box-sizing: border-box; width: 100%; }
   </style>
-  <!-- Umami (self-hosted, cookieless) visit counts; counts only on the live host. -->
-  <script defer src="https://dash.rashio.app/insight.js" data-website-id="12bebe62-f0c0-4d2e-8cee-8d1119f56554" data-domains="vershion.lefthanddev.com"></script>
+  <script>
+    // Keep the statistics host off the app's startup path.
+    if (location.hostname === 'vershion.lefthanddev.com') {
+      window.addEventListener('TrunkApplicationStarted', () => {
+        const analytics = document.createElement('script');
+        analytics.src = 'https://dash.rashio.app/insight.js';
+        analytics.dataset.websiteId = '12bebe62-f0c0-4d2e-8cee-8d1119f56554';
+        document.head.append(analytics);
+      }, { once: true });
+    }
+  </script>
 </head>
 <body>
   <div id="vershion_loading">
     <div>
-      <img src="dad-logo.svg" alt="Loading D.A.D · Dynamic Assessment Developer" />
+      <img src="dad-logo.svg" alt="D.A.D · Dynamic Assessment Developer" />
+      <progress id="dad-startup-progress" max="100" value="0" aria-label="D.A.D. startup"></progress>
+      <p><span id="vershion_loading_status" role="status">Downloading the browser app</span> <span id="dad-startup-percent" aria-hidden="true">0%</span></p>
+      <p id="dad-startup-detail">Getting the app code and fonts your browser needs to open D.A.D.</p>
+      <p>First load takes the longest. Your browser can reuse the downloaded files on later visits.</p>
       <noscript><p>D.A.D needs JavaScript and WebGL2.</p></noscript>
     </div>
   </div>
   <canvas id="vershion_canvas"></canvas>
+  <dialog id="mom-bookmark-setup" aria-labelledby="mom-bookmark-title">
+    <h2 id="mom-bookmark-title">Set up Fill MyOpenMath</h2>
+    <p>Drag this link to your bookmarks bar. In Chrome, show the bar with Ctrl+Shift+B on Windows or Linux, or ⌘+Shift+B on Mac.</p>
+    <a id="mom-bookmark-link" draggable="true">Fill MyOpenMath</a>
+    <details>
+      <summary>Copy instead</summary>
+      <p>Create a bookmark named Fill MyOpenMath and paste the copied link into its address field.</p>
+      <button id="mom-bookmark-copy" type="button">Copy bookmark link</button>
+      <p id="mom-bookmark-status" role="status"></p>
+      <textarea id="mom-bookmark-address" aria-label="Bookmark address" readonly hidden></textarea>
+    </details>
+    <nav aria-label="Bookmark setup actions">
+      <a id="mom-bookmark-done" class="continue" href="https://www.myopenmath.com/" target="_blank" rel="noopener noreferrer">Bookmark added · Open MyOpenMath</a>
+      <a id="mom-bookmark-skip" href="https://www.myopenmath.com/" target="_blank" rel="noopener noreferrer">Skip for now</a>
+      <button id="mom-bookmark-close" type="button">Close</button>
+    </nav>
+  </dialog>
+  <script>
+    (() => {
+      const dialog = document.getElementById('mom-bookmark-setup');
+      const link = document.getElementById('mom-bookmark-link');
+      const done = document.getElementById('mom-bookmark-done');
+      const skip = document.getElementById('mom-bookmark-skip');
+      const status = document.getElementById('mom-bookmark-status');
+      const address = document.getElementById('mom-bookmark-address');
+      const setupKey = 'dad.mom.bookmark-confirmed.v1';
+      let confirmed = false;
+      try { confirmed = localStorage.getItem(setupKey) === 'yes'; } catch {}
+
+      window.openDadMomBookmarkSetup = (bookmark, showSetup) => {
+        if (!showSetup && confirmed) {
+          window.open(skip.href, '_blank', 'noopener,noreferrer');
+          return;
+        }
+        link.setAttribute('href', bookmark);
+        address.value = bookmark;
+        address.hidden = true;
+        status.textContent = '';
+        if (!dialog.open) dialog.showModal();
+      };
+      link.addEventListener('click', event => event.preventDefault());
+      document.getElementById('mom-bookmark-copy').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(address.value);
+          status.textContent = 'Bookmark link copied.';
+        } catch {
+          address.hidden = false;
+          address.select();
+          status.textContent = 'Copy the selected address.';
+        }
+      });
+      done.addEventListener('click', () => {
+        confirmed = true;
+        try { localStorage.setItem(setupKey, 'yes'); } catch {}
+        dialog.close();
+      });
+      skip.addEventListener('click', () => dialog.close());
+      document.getElementById('mom-bookmark-close').addEventListener('click', () => dialog.close());
+    })();
+  </script>
+  <link data-trunk rel="inline" href="src/pdf_client.js" />
+  <link data-trunk rel="copy-file" href="src/pdf_worker.mjs" />
+  <link data-trunk rel="rust" data-bin="dad-pdf" data-type="worker" data-bindgen-target="web" data-wasm-opt="z"
+        data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int" data-weak-refs />
   <link data-trunk rel="rust" data-bin="vershion-web" data-wasm-opt="z"
+        data-initializer="src/web_initializer.mjs"
         data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int"
         data-weak-refs />
 </body>

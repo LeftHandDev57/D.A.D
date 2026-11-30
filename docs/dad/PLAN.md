@@ -45,6 +45,9 @@ teacher prompt
 
 ## Browser control and handoff (modelled on T3 Code)
 
+The web build now uses the bookmark below in the teacher's normal MyOpenMath tab.
+The streamed web browser described here was an earlier design.
+
 How T3 does it (read from source, `t3code` 2026-11-03):
 
 - A real Chromium runs where the server runs (Playwright). Frames come from CDP
@@ -80,12 +83,11 @@ D.A.D does the same in Rust:
 Real use needs the NAS or a bigger box. Idle sessions are closed after a few minutes and the profile
 is kept.
 
-## Posting options (all four, in this order)
+## Posting options
 
-1. Copy buttons, one per MOM editor field.
-2. Bookmarklet that fills MOM's question editor in the teacher's own tab.
-3. Streamed server browser with handoff (above).
-4. Desktop build: the same panel on a local Chrome.
+- Web: bookmark that fills the question editor in the teacher's own tab, with
+  copy buttons for individual fields.
+- Desktop: the browser panel runs on local Chrome.
 
 ## Build order
 

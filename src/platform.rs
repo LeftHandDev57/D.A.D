@@ -296,89 +296,63 @@ pub fn open_help_video(provider: &str) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "pdf_render.rs"]
+mod pdf_render;
+
 /// Rasterizes every page of a PDF to PNG with the pure-Rust hayro renderer. Native falls back to
 /// `pdftoppm` for files hayro cannot render.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn render_pdf_pages(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    match render_with_hayro(data, false) {
+    match pdf_render::render(data, false) {
         Ok(pages) if !pages.is_empty() => Ok(pages),
         hayro_result => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                match crate::screens::pdf_pages_png(data) {
-                    Ok(pages) => Ok(pages),
-                    Err(pdftoppm) => hayro_result.map_err(|e| format!("{e} (pdftoppm: {pdftoppm})")),
-                }
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                hayro_result
+            match crate::screens::pdf_pages_png(data) {
+                Ok(pages) => Ok(pages),
+                Err(pdftoppm) => hayro_result.map_err(|e| format!("{e} (pdftoppm: {pdftoppm})")),
             }
         }
     }
 }
 
 /// Worksheet conversion needs every page so it cannot silently truncate a source.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn render_worksheet_pages(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    render_with_hayro(data, true)
+    pdf_render::render(data, true)
 }
 
-fn render_with_hayro(data: &[u8], require_all: bool) -> Result<Vec<Vec<u8>>, String> {
-    use hayro::hayro_interpret::InterpreterSettings;
-    use hayro::hayro_syntax::Pdf;
-    use hayro::vello_cpu::color::palette::css::WHITE;
-    use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
-    const MAX_PDF_PAGES: usize = 30;
-    const DPI: f32 = 150.0;
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn render_pdf_in_worker(data: &[u8], require_all: bool) -> Result<Vec<Vec<u8>>, String> {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(catch, js_namespace = window, js_name = dadRenderPdf)]
+        fn render(bytes: js_sys::Uint8Array, require_all: bool) -> Result<js_sys::Promise, wasm_bindgen::JsValue>;
+    }
+    let message = |error: wasm_bindgen::JsValue| error.as_string().or_else(|| {
+        js_sys::Reflect::get(&error, &"message".into()).ok().and_then(|value| value.as_string())
+    }).unwrap_or_else(|| "The PDF renderer could not start.".into());
+    let promise = render(js_sys::Uint8Array::from(data), require_all).map_err(message)?;
+    let result = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(message)?;
+    Ok(js_sys::Array::from(&result).iter().map(|page| js_sys::Uint8Array::new(&page).to_vec()).collect())
+}
 
-    let pdf = Pdf::new(data.to_vec()).map_err(|e| format!("{e:?}"))?;
-    if require_all && pdf.pages().len() > MAX_PDF_PAGES {
-        return Err(format!("Split this PDF into files of {MAX_PDF_PAGES} pages or fewer."));
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct PdfJob(std::rc::Rc<std::cell::RefCell<Option<Result<Vec<Vec<u8>>, String>>>>);
+
+#[cfg(target_arch = "wasm32")]
+impl PdfJob {
+    pub(crate) fn start(bytes: Vec<u8>) -> Self {
+        let job = Self(Default::default());
+        let result = job.0.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            *result.borrow_mut() = Some(render_pdf_in_worker(&bytes, false).await);
+            wake();
+        });
+        job
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let interpreter = InterpreterSettings::default();
-    // The web build does not compile hayro's standard fonts in; it fetched the same files at
-    // startup (fonts::PDF_STANDARD_FONTS) and picks them the way hayro's default does. If one
-    // did not arrive, a house face of the same kind draws that text rather than none.
-    #[cfg(target_arch = "wasm32")]
-    let interpreter = {
-        use crate::fonts::Face;
-        use hayro::hayro_interpret::font::{FontData, FontQuery, StandardFont as S};
-        InterpreterSettings {
-            font_resolver: std::sync::Arc::new(|query: &FontQuery| {
-                let font = match query {
-                    FontQuery::Standard(s) => *s,
-                    FontQuery::Fallback(f) => f.pick_standard_font(),
-                };
-                let stand_in = || match font {
-                    S::Helvetica | S::HelveticaOblique => Some(Face::SansRegular.bytes()),
-                    S::HelveticaBold | S::HelveticaBoldOblique => Some(Face::SansBold.bytes()),
-                    S::TimesRoman => Some(Face::SerifRegular.bytes()),
-                    S::TimesBold => Some(Face::SerifBold.bytes()),
-                    S::TimesItalic => Some(Face::SerifItalic.bytes()),
-                    S::TimesBoldItalic => Some(Face::SerifBoldItalic.bytes()),
-                    S::Courier | S::CourierBold | S::CourierOblique | S::CourierBoldOblique => Some(Face::Mono.bytes()),
-                    S::Symbol => crate::fonts::fallback_bytes(),
-                    S::ZapfDingBats => None,
-                };
-                crate::fonts::pdf_standard_font(crate::fonts::pdf_standard_font_file(font))
-                    .or_else(stand_in)
-                    .map(|bytes| (std::sync::Arc::new(bytes) as FontData, 0))
-            }),
-            ..InterpreterSettings::default()
-        }
-    };
-    let cache = RenderCache::new();
-    let settings = RenderSettings::default();
-    let pixmap = PixmapSettings { x_scale: DPI / 72.0, y_scale: DPI / 72.0, bg_color: WHITE };
-    let mut pages = Vec::new();
-    for page in pdf.pages().iter().take(MAX_PDF_PAGES) {
-        let rendered = render(page, &cache, &interpreter, &settings, &pixmap);
-        pages.push(rendered.into_png().map_err(|e| format!("{e:?}"))?);
-    }
-    if pages.is_empty() {
-        Err("the PDF has no pages".to_string())
-    } else {
-        Ok(pages)
+
+    pub(crate) fn take(&self) -> Option<Result<Vec<Vec<u8>>, String>> {
+        self.0.borrow_mut().take()
     }
 }
 

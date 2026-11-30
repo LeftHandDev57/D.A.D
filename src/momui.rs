@@ -4113,6 +4113,7 @@ fn copy_step(ui: &mut Ui, ctx: &egui::Context, st: &mut State) {
     // wrapped inside the sentence made it hard to read.
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("✔ Approved and saved.").color(theme::green()).size(14.0));
+        #[cfg(not(target_arch = "wasm32"))]
         ui.label(theme::muted("Last step: choose where it goes.").size(14.0));
     });
     let short = name.split_once(" - ").map_or(name, |(t, _)| t.trim());
@@ -4124,11 +4125,7 @@ fn copy_step(ui: &mut Ui, ctx: &egui::Context, st: &mut State) {
         ui.add_space(12.0);
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = ctx;
-        webhelper::card(ui, st.current.as_ref().map(|current| &current.q));
-        ui.add_space(12.0);
-    }
+    let _ = ctx;
     let Some(c) = st.current.as_ref() else { return };
     let menu = form::type_menu_label(&c.q.qtype);
     let menu = if menu.is_empty() { c.q.qtype.trim().to_string() } else { menu.to_string() };
@@ -4139,43 +4136,92 @@ fn copy_step(ui: &mut Ui, ctx: &egui::Context, st: &mut State) {
         ("Detailed Solution", c.q.detailed_solution_field(), "the Detailed Solution box"),
     ];
     let mut copied: Option<String> = None;
-    // On the desktop the automatic add above is the way; copying by hand (and the bookmark that
-    // fills the boxes) is one closed fallback, not two more cards to weigh. The web build has no
-    // automatic add, so there the steps are the card.
     pageshell::card(ui, |ui| {
         if cfg!(target_arch = "wasm32") {
-            pageshell::heading(ui, "Add it to MyOpenMath");
+            pageshell::heading(ui, "Transfer to MyOpenMath");
+            ui.add_space(6.0);
+            bookmark_transfer(ui, st);
             ui.add_space(8.0);
-            manual_copy(ui, st, &fields, &menu, &mut copied);
+            egui::CollapsingHeader::new("Copy fields individually").id_salt("mom_copy_fields").show(ui, |ui| {
+                manual_copy(ui, &fields, &menu, &mut copied);
+            });
         } else {
             egui::CollapsingHeader::new(theme::strong("Can't connect? Add it by hand or with the bookmark").size(15.0)).id_salt("mom_copy_fallback").show(ui, |ui| {
-                manual_copy(ui, st, &fields, &menu, &mut copied);
+                bookmark_transfer(ui, st);
+                ui.add_space(12.0);
+                manual_copy(ui, &fields, &menu, &mut copied);
             });
+        }
+        if let Some(note) = copied.as_ref().or(st.note.as_ref()) {
+            ui.add_space(8.0);
+            ui.label(RichText::new(note).color(theme::green()).size(14.0));
         }
     });
     if let Some(n) = copied { st.note = Some(n); }
 }
 
-/// The bookmark that fills every box in one click (for the teacher who uses it each time), then
-/// the four MyOpenMath boxes by hand.
-fn manual_copy(ui: &mut Ui, st: &mut State, fields: &[(&str, String, &str)], menu: &str, copied: &mut Option<String>) {
-    ui.label(theme::strong("Fastest: fill every box with one click").size(14.0));
-    ui.add(egui::Label::new(theme::muted("Set up once: press Copy the Bookmark, make a new bookmark in your browser, and paste it as the bookmark's address (URL). Name it \"Fill MyOpenMath\".").size(13.0)).wrap());
-    ui.add_space(4.0);
-    if pageshell::outline(ui, "Copy the Bookmark").clicked() {
-        ui.ctx().copy_text(BOOKMARKLET.trim().to_string());
-        st.note = Some("Copied the bookmark. Paste it as a new bookmark's address.".into());
+fn bookmark_url() -> String {
+    BOOKMARKLET.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bookmark_setup(ui: &mut Ui) -> bool {
+    ui.add(egui::Label::new(theme::muted("Copy the bookmark, then create a browser bookmark named Fill MyOpenMath. Paste the copied text into its address field.").size(13.0)).wrap());
+    let copied = pageshell::outline(ui, "Copy the Bookmark").clicked();
+    if copied {
+        ui.ctx().copy_text(bookmark_url());
     }
+    copied
+}
+
+fn bookmark_transfer(ui: &mut Ui, st: &mut State) {
+    #[cfg(not(target_arch = "wasm32"))]
+    egui::CollapsingHeader::new("Set up the Fill MyOpenMath bookmark")
+        .id_salt("mom_bookmark_setup")
+        .show(ui, |ui| {
+            if bookmark_setup(ui) {
+                st.note = Some("Bookmark copied. Paste it into your new bookmark’s address field.".into());
+            }
+        });
+    #[cfg(target_arch = "wasm32")]
+    myopenmath_web_actions(ui);
     ui.add_space(8.0);
-    ui.add(egui::Label::new(theme::muted("Each time: press Copy This Question, open Add New Question in MyOpenMath, and click your Fill MyOpenMath bookmark. Check the boxes, then press Save.").size(13.0)).wrap());
+    ui.add(egui::Label::new(theme::muted("Copy the question. In your MyOpenMath course or assessment, open Add New Question and click your Fill MyOpenMath bookmark. Review the fields, then press Save in MyOpenMath.").size(13.0)).wrap());
     ui.add_space(4.0);
-    if pageshell::outline(ui, "Copy This Question").clicked() {
-        let c = st.current.as_ref().unwrap();
-        ui.ctx().copy_text(bookmarklet_package(&c.q));
-        st.note = Some("Copied. Now click your Fill MyOpenMath bookmark in MyOpenMath.".into());
+    ui.horizontal_wrapped(|ui| {
+        let copy = if cfg!(target_arch = "wasm32") {
+            pageshell::primary(ui, "Copy This Question")
+        } else {
+            pageshell::outline(ui, "Copy This Question")
+        };
+        if copy.clicked() && let Some(current) = st.current.as_ref() {
+            ui.ctx().copy_text(bookmarklet_package(&current.q));
+            st.note = Some("Question copied. Click Fill MyOpenMath in the question editor.".into());
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn myopenmath_web_actions(ui: &mut Ui) {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = window, js_name = openDadMomBookmarkSetup)]
+        fn open_bookmark_setup(bookmark: &str, show_setup: bool);
     }
-    ui.add_space(12.0);
-    ui.label(theme::strong("Or copy each box").size(14.0));
+
+    ui.horizontal_wrapped(|ui| {
+        if pageshell::outline(ui, "Open MyOpenMath").clicked() {
+            open_bookmark_setup(&bookmark_url(), false);
+        }
+        if ui.link("Set up bookmark").clicked() {
+            open_bookmark_setup(&bookmark_url(), true);
+        }
+    });
+}
+
+fn manual_copy(ui: &mut Ui, fields: &[(&str, String, &str)], menu: &str, copied: &mut Option<String>) {
     ui.add_space(6.0);
     ui.label(theme::strong("1.  In MyOpenMath, open your course, click Manage Question Set, then Add New Question.").size(14.0));
     ui.add_space(10.0);
@@ -4203,11 +4249,6 @@ fn manual_copy(ui: &mut Ui, st: &mut State, fields: &[(&str, String, &str)], men
     }
     ui.add_space(10.0);
     ui.label(theme::strong("4.  Press Save in MyOpenMath.").size(14.0));
-    if let Some(n) = copied.as_ref().or(st.note.as_ref()) {
-        ui.add_space(8.0);
-        ui.label(RichText::new(n).color(theme::green()).size(14.0));
-    }
-
 }
 
 fn open_saved(st: &mut State, saved: Saved) {
@@ -4611,10 +4652,10 @@ fn code_tab(ui: &mut Ui, ctx: &egui::Context, st: &mut State, working: bool) {
     }
 }
 
-/// What "Copy for Bookmarklet" puts on the clipboard: a marker and the editor's fields as JSON.
+/// What "Copy This Question" puts on the clipboard: a marker and the editor's fields as JSON.
 pub fn bookmarklet_package(q: &MomQuestion) -> String {
     format!("DADMOM1{}", serde_json::json!({
-        "description": q.name, "qtype": q.qtype, "control": q.common_control_field(), "qtext": q.qtext, "solution": q.detailed_solution_field(),
+        "description": q.name, "qtype": q.qtype.trim(), "control": q.common_control_field(), "qtext": q.qtext, "solution": q.detailed_solution_field(),
     }))
 }
 
@@ -5653,135 +5694,10 @@ fn settings_browser(ui: &mut Ui) {
 
 #[cfg(target_arch = "wasm32")]
 pub fn connection_settings(ui: &mut Ui) {
-    webhelper::card(ui, None);
-}
-
-/// "Add it to MyOpenMath for me" in the web app: the helper server's browser (src/mom/browserd.rs),
-/// in a full-window panel the teacher watches and can take over (src/mom/browserpanel.js).
-#[cfg(target_arch = "wasm32")]
-mod webhelper {
-    use super::*;
-    use wasm_bindgen::closure::Closure;
-    use wasm_bindgen::JsValue;
-
-    const PREFS: &str = "mom/helper.json";
-    const HOSTED_HELPER: &str = match option_env!("DAD_WEB_BROWSER_HELPER_URL") {
-        Some(url) => url,
-        None => "",
-    };
-
-    fn helper_address(custom: &str) -> &str {
-        if custom.trim().is_empty() { HOSTED_HELPER } else { custom.trim() }
-    }
-
-    fn valid_address(address: &str) -> bool {
-        let Ok(url) = url::Url::parse(address) else { return false };
-        url.has_host() && url.username().is_empty() && url.password().is_none()
-            && url.query().is_none() && url.fragment().is_none()
-            && (url.scheme() == "wss" || (url.scheme() == "ws"
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
-    }
-
-    #[derive(Serialize, Deserialize, Clone)]
-    #[serde(default)]
-    pub struct Prefs { server: String, token: String, course: Option<u64>, assessment: Option<u64> }
-
-    impl Default for Prefs {
-        fn default() -> Prefs { Prefs { server: String::new(), token: String::new(), course: None, assessment: None } }
-    }
-
-    thread_local! { static PREFS_NOW: RefCell<Option<Prefs>> = const { RefCell::new(None) }; }
-
-    fn prefs() -> Prefs {
-        PREFS_NOW.with(|p| p.borrow_mut().get_or_insert_with(|| crate::store::load_json(PREFS).unwrap_or_default()).clone())
-    }
-
-    fn update(f: impl FnOnce(&mut Prefs)) {
-        PREFS_NOW.with(|p| {
-            let mut b = p.borrow_mut();
-            let v = b.get_or_insert_with(|| crate::store::load_json(PREFS).unwrap_or_default());
-            f(v);
-            let _ = crate::store::save_json(PREFS, v);
-        });
-    }
-
-    fn open(question: Option<&crate::mom::MomQuestion>) -> Result<(), JsValue> {
-        let w = web_sys::window().ok_or("no window")?;
-        if js_sys::Reflect::get(&w, &"dadBrowser".into())?.is_undefined() {
-            js_sys::eval(include_str!("mom/browserpanel.js"))?;
-        }
-        let p = prefs();
-        let o = js_sys::Object::new();
-        let set = |k: &str, v: JsValue| js_sys::Reflect::set(&o, &k.into(), &v);
-        set("server", helper_address(&p.server).into())?;
-        set("token", p.token.clone().into())?;
-        if let Some(question) = question {
-            set("question", question.emit().into())?;
-            set("name", question.name.as_str().into())?;
-            if let Some(c) = p.course { set("course", (c as f64).into())?; }
-            if let Some(a) = p.assessment { set("assessment", (a as f64).into())?; }
-            set("onTarget", Closure::<dyn FnMut(f64, f64)>::new(|c: f64, a: f64| update(|p| {
-                p.course = Some(c as u64);
-                p.assessment = (a > 0.0).then_some(a as u64);
-            })).into_js_value())?;
-        }
-        let helper = js_sys::Reflect::get(&w, &"dadBrowser".into())?;
-        let f: js_sys::Function = js_sys::Reflect::get(&helper, &"open".into())?.into();
-        f.call1(&helper, &o)?;
-        Ok(())
-    }
-
-    pub(super) fn card(ui: &mut Ui, question: Option<&crate::mom::MomQuestion>) {
-        let mut p = prefs();
-        pageshell::card(ui, |ui| {
-            pageshell::heading(ui, if question.is_some() { "Add to MyOpenMath" } else { "MyOpenMath connection" });
-            ui.add_space(6.0);
-            if !valid_address(helper_address(&p.server)) && p.server.trim().is_empty() {
-                ui.label(theme::muted("MyOpenMath transfer needs to be set up first. Ask the person who runs D.A.D. for the connection details."));
-            } else if question.is_some() {
-                ui.label(theme::muted("Choose where to add your question. If MyOpenMath asks you to sign in, do it here and choose Continue transfer."));
-            } else {
-                ui.label(theme::muted("Connect to MyOpenMath to sign in. D.A.D. remembers the browser session for future transfers."));
-            }
-            let configured = p.token.trim().len() >= 8;
-            let code_id = ui.make_persistent_id("mom_helper_access_code");
-            if !configured || ui.memory(|memory| memory.has_focus(code_id)) {
-                ui.add_space(8.0);
-                field_label(ui, "MyOpenMath access code");
-                let input = ui.add(egui::TextEdit::singleline(&mut p.token).id(code_id).password(true)
-                    .desired_width(260.0).hint_text("Code from your D.A.D. administrator"));
-                input.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "MyOpenMath access code"));
-                if input.changed() {
-                    update(|prefs| prefs.token = p.token.trim().to_owned());
-                }
-            }
-
-            let ready = valid_address(helper_address(&p.server)) && p.token.trim().len() >= 8;
-            ui.add_space(8.0);
-            let error_id = ui.make_persistent_id("mom_helper_open_error");
-            if pageshell::primary_on(ui, "Connect to MyOpenMath", ready).clicked() {
-                let message = open(question).err().map(|e| format!("Could not open MyOpenMath: {e:?}"));
-                ui.data_mut(|data| data.insert_temp(error_id, message));
-            }
-            if let Some(message) = ui.data(|data| data.get_temp::<Option<String>>(error_id).flatten()) {
-                ui.colored_label(theme::red(), message);
-            }
-            if configured && ui.link("Change access code").clicked() {
-                update(|prefs| prefs.token.clear());
-            }
-
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(theme::muted("Advanced connection settings"))
-                .id_salt("mom_helper_cfg").show(ui, |ui| {
-                    field_label(ui, "Helper address");
-                    let input = ui.add(egui::TextEdit::singleline(&mut p.server).desired_width(300.0)
-                        .hint_text(if HOSTED_HELPER.is_empty() { "wss://…" } else { "Use the default connection" }));
-                    input.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Helper address"));
-                    if input.changed() { update(|prefs| prefs.server = p.server.clone()); }
-                    if !p.server.trim().is_empty() && !valid_address(helper_address(&p.server)) {
-                        ui.label(theme::muted("Use a secure wss:// address, or ws:// for a helper on this computer."));
-                    }
-                });
-        });
-    }
+    pageshell::card(ui, |ui| {
+        pageshell::heading(ui, "MyOpenMath transfer");
+        ui.add(egui::Label::new(theme::muted("Open MyOpenMath to set up question transfer and sign in. The Fill MyOpenMath bookmark fills the editor with questions you approve in D.A.D.").size(14.0)).wrap());
+        ui.add_space(8.0);
+        myopenmath_web_actions(ui);
+    });
 }

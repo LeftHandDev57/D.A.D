@@ -54,6 +54,7 @@ pub(crate) fn image_as_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
 fn pages(file: &PickedFile) -> Result<Vec<Page>, String> {
     let extension = file.name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
     let text = match extension.as_deref() {
+        #[cfg(not(target_arch = "wasm32"))]
         Some("pdf") => {
             return Ok(crate::platform::render_worksheet_pages(&file.bytes)?
                 .into_iter().map(|image| Page { text: String::new(), image: Some(image) }).collect());
@@ -182,7 +183,17 @@ pub async fn read(
     let mut notes = Vec::new();
     for file in files {
         progress(format!("Opening {}…", file.name));
-        let pages = match pages(file) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared = pages(file);
+        #[cfg(target_arch = "wasm32")]
+        let prepared = if file.name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf")) {
+            crate::platform::render_pdf_in_worker(&file.bytes, true).await.map(|images| {
+                images.into_iter().map(|image| Page { text: String::new(), image: Some(image) }).collect()
+            })
+        } else {
+            pages(file)
+        };
+        let pages = match prepared {
             Ok(pages) => pages,
             Err(error) => {
                 notes.push(format!("{} — {error}", file.name));
