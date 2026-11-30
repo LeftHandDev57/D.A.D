@@ -178,8 +178,8 @@ gh variable set VERSHION_LEGAL_URL --body https://dad.lefthanddev.com --repo shu
 ```
 
 - `VERSHION_LEGAL_URL` is the **site root**. The app adds `/legal/terms.html` and the other page names itself.
-- `build.rs` refuses anything that isn't plain https. The next `desktop.yml` run, a push to `dad/engine` or a `v*` tag,
-  builds with both variables.
+- `build.rs` requires HTTPS for release builds. The desktop workflow uses both variables when run manually,
+  when packaging files change on `main`, or when a `v*` tag is pushed.
 - First merge this branch, with `6a28374d`, `7fa60ec8` and `47e87884`, into the branch you release from. Deploy the
   server from step 4 **before** you publish a release.
 

@@ -1,6 +1,6 @@
 # Portable desktop packages (tools/package.sh): Linux, and macOS (Apple Silicon and Intel).
 # Run by hand (Actions > Desktop packages > Run workflow), by pushing a v* tag (which also attaches
-# the packages to a draft GitHub release), or by changing the packaging on dad/engine.
+# the packages to a draft GitHub release), or by changing the packaging on main.
 #
 # History: while this repo was private, macOS minutes billed at 10x and the old matrix (with the
 # ~5x slower macos-15-intel runner) used ~2,400 of the account's 2,000 included minutes in Nov 2026.
@@ -20,9 +20,8 @@ on:
         default: false
   push:
     tags: ["v*"]
-    # Also when the packaging itself changes on the D.A.D branch (manual runs need the workflow on
-    # the default branch, which is still verSHion's).
-    branches: [dad/engine]
+    # Also when the packaging itself changes on the default branch.
+    branches: [main]
     paths: [tools/package.sh, .github/workflows/desktop.yml, engine/browser/checker-files.sh]
 
 permissions:

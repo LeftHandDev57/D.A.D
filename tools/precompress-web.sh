@@ -11,7 +11,7 @@ fi
 
 temporary=
 trap 'if [[ -n "$temporary" ]]; then rm -f -- "$temporary"; fi' EXIT
-for asset in "${wasm[@]}" "$dist"/dad-pdf*_bg.wasm "$dist"/fonts/*.ttf "$dist"/pdf-fonts/*.pfb; do
+for asset in "${wasm[@]}" "$dist"/dad-pdf*_bg.wasm "$dist"/fonts/*.ttf; do
     temporary=$(mktemp -- "$asset.br.XXXXXX")
     brotli -q 11 -f -o "$temporary" -- "$asset"
     brotli -d -c -- "$temporary" | cmp -- "$asset" -

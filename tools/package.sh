@@ -66,6 +66,7 @@ else
 fi
 cp LICENSE "$LICENSES/LICENSE.txt"
 cp engine/LICENSE.md "$LICENSES/ENGINE-LICENSE.md"
+cp licenses/PDFium-Foxit-fonts.txt "$LICENSES/"
 
 cat > "$README" <<TXT
 D.A.D $VERSION ($PLAT)
