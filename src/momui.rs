@@ -757,6 +757,8 @@ enum Outcome {
     #[cfg(not(target_arch = "wasm32"))]
     EbookPlan(Result<Vec<worksheet::SourceQuestion>, String>),
     #[cfg(not(target_arch = "wasm32"))]
+    EbookLessons(Result<Vec<crate::mom::ebook::CpmLesson>, String>),
+    #[cfg(not(target_arch = "wasm32"))]
     EbookOpened(Result<(), String>),
     #[cfg(not(target_arch = "wasm32"))]
     EbookCaptured(Result<String, String>),
@@ -863,6 +865,16 @@ struct State {
     ebook_question_count: Option<usize>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_instructions: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_brief: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_find_section: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_lessons: Vec<crate::mom::ebook::CpmLesson>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_index: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_new_only: bool,
     tool_page: Option<Destination>,
     question_files: Vec<PickedFile>,
     import_source: String,
@@ -1378,6 +1390,15 @@ fn take(st: &mut State, outcome: Outcome) {
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookOpened(result) => st.error = result.err(),
         #[cfg(not(target_arch = "wasm32"))]
+        Outcome::EbookLessons(result) => match result {
+            Ok(lessons) => {
+                st.ebook_find_section = None;
+                st.ebook_lessons = lessons;
+                st.browser.close();
+            }
+            Err(error) => st.error = Some(error),
+        },
+        #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookCaptured(result) => match result {
             Ok(packet) => {
                 st.ebook_text = packet;
@@ -1389,6 +1410,7 @@ fn take(st: &mut State, outcome: Outcome) {
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookPlan(result) => match result {
             Ok(questions) => {
+                st.ebook_lessons.clear();
                 st.current = None;
                 st.preview_html = None;
                 take(st, Outcome::WorksheetRead { questions, notes: Vec::new(), retry_files: Vec::new() });
@@ -1653,13 +1675,21 @@ fn convert_worksheet(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
             let _ = (index, total);
             progress(format!("Converting and checking problem {} of {batch_total}…", question.origin.number));
             let request = question.source.request();
-            // D.A.D AI: one question's credits per problem. When they run out, this problem says so and
-            // the rest wait in the batch, as after Pause.
-            let charged = crate::ai::start_service(&cfg, "question", 0).await;
-            let out_of_credit = charged.is_err();
-            let run = match charged {
-                Ok(_) => author_async_logged(&request, &mut chat, &mut engine, MAX_TRIES, |_| {}).await,
-                Err(e) => crate::mom::author::AuthorRun { error: Some(e), ..Default::default() },
+            let (run, out_of_credit) = if let Some(source) = &question.source.reuse_source {
+                let question = MomQuestion::parse(source);
+                let run = match engine.selftest(&question.emit(), &DEFAULT_SEEDS).await {
+                    Ok(report) => crate::mom::author::AuthorRun {
+                        passed: report.pass, problems: report.problems(), report: Some(report),
+                        question: Some(question), ..Default::default()
+                    },
+                    Err(error) => crate::mom::author::AuthorRun { error: Some(error), ..Default::default() },
+                };
+                (run, false)
+            } else {
+                match crate::ai::start_service(&cfg, "question", 0).await {
+                    Ok(_) => (author_async_logged(&request, &mut chat, &mut engine, MAX_TRIES, |_| {}).await, false),
+                    Err(error) => (crate::mom::author::AuthorRun { error: Some(error), ..Default::default() }, true),
+                }
             };
             let origin = question.origin.clone();
             let item = if let Some(mut q) = run.question {
@@ -1670,7 +1700,7 @@ fn convert_worksheet(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
                     id: crate::model::new_id(),
                     request,
                     follow_ups: Vec::new(),
-                    src: q.emit(),
+                    src: question.source.reuse_source.unwrap_or_else(|| q.emit()),
                     passed: run.passed,
                     needs_check: false,
                     problems,
@@ -2116,10 +2146,110 @@ fn worksheet_ai(cfg: &crate::ai::AiCfg) -> crate::ai::AiCfg {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn find_cpm_section(st: &mut State, ctx: &egui::Context, section: String) {
+    use crate::mom::{desktop_browser::{self, Layout, Surface}, ebook};
+    st.ebook_url = ebook::CPM_LIBRARY.into();
+    st.ebook_address.clone_from(&st.ebook_url);
+    st.ebook_find_section = Some(section.clone());
+    st.browser.open(Surface::Ebook);
+    st.browser.set_layout(Layout::Full);
+    let job = start(st, "Finding CPM lessons…");
+    let ctx = ctx.clone();
+    run_bg(async move {
+        let result = desktop_browser::tab(Surface::Ebook, f64::from(ctx.pixels_per_point()))
+            .and_then(|tab| ebook::cpm_lessons(&tab, &section));
+        finish(&job, &ctx, Outcome::EbookLessons(result));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn plan_ebook_assignment(
+    st: &mut State,
+    ctx: &egui::Context,
+    cfg: &crate::ai::AiCfg,
+    brief: String,
+    read: impl FnOnce() -> Result<crate::mom::ebook::Chapter, String> + Send + 'static,
+) {
+    use crate::mom::ebook;
+    let count = st.ebook_question_count.unwrap_or(10);
+    let instructions = format!("{brief}\n{}", st.ebook_instructions);
+    let index = (!st.ebook_new_only).then(|| st.ebook_index.clone().or_else(ebook::steve_index)).flatten();
+    let saved = if st.ebook_new_only { Vec::new() } else {
+        st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
+            .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect()
+    };
+    let job = start(st, "Planning assignment from ebook");
+    let (ctx, cfg) = (ctx.clone(), cfg.clone());
+    run_bg(async move {
+        let result = read().and_then(|chapter| {
+            let candidates = ebook::reuse_candidates(index.as_deref(), &instructions, &chapter.text, saved)?;
+            ebook::assignment(chapter, &cfg, count, &instructions, &candidates)
+        });
+        finish(&job, &ctx, Outcome::EbookPlan(result));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ebook_plan_options(ui: &mut Ui, st: &mut State) {
+    ui.horizontal(|ui| {
+        ui.label("How many questions?");
+        ui.add(egui::DragValue::new(st.ebook_question_count.get_or_insert(10)).range(1..=20));
+    });
+    let focus = ui.label("What should the assignment emphasize?");
+    ui.add(egui::TextEdit::singleline(&mut st.ebook_instructions)
+        .hint_text("Optional · e.g. balance practice and word problems").desired_width(f32::INFINITY)).labelled_by(focus.id);
+    ui.checkbox(&mut st.ebook_new_only, "Write all new questions");
+    if !st.ebook_new_only {
+        let has_index = st.ebook_index.is_some() || crate::mom::ebook::steve_index().is_some();
+        ui.horizontal_wrapped(|ui| {
+            let text = if has_index { "S.T.E.V.E. bank and My Questions" } else { "My Questions" };
+            ui.label(theme::muted(format!("Reuse from {text} when suitable.")));
+            if ui.link("Choose question index").clicked()
+                && let Some(index) = crate::platform::pick_files("S.T.E.V.E. question index", &["json"]).and_then(|paths| paths.into_iter().next())
+            {
+                st.ebook_index = Some(index);
+            }
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn ebook_assignment(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg) {
     use crate::mom::ebook;
 
     egui::CollapsingHeader::new("From an ebook").id_salt("mom_ebook").show(ui, |ui| {
+        let label = ui.label("Describe a CPM assignment");
+        ui.add(egui::TextEdit::singleline(&mut st.ebook_brief)
+            .hint_text("Integrated Math 1, section 3.1 homework").desired_width(f32::INFINITY)).labelled_by(label.id);
+        if ui.add_enabled(!st.ebook_brief.trim().is_empty(), egui::Button::new("Find CPM section")).clicked() {
+            if let Some(section) = ebook::cpm_section(&st.ebook_brief) {
+                st.ebook_lessons.clear();
+                find_cpm_section(st, ui.ctx(), section);
+                return;
+            }
+            st.error = Some("Enter Integrated Math 1 and a section number, such as 3.1. For other books, open the chapter below.".into());
+        }
+        if !st.ebook_lessons.is_empty() {
+            ui.label("Which lessons should the assignment cover?");
+            ui.horizontal_wrapped(|ui| {
+                for lesson in &mut st.ebook_lessons {
+                    ui.checkbox(&mut lesson.included, &lesson.label);
+                }
+            });
+            ebook_plan_options(ui, st);
+            let selected: Vec<_> = st.ebook_lessons.iter().filter(|lesson| lesson.included)
+                .map(|lesson| (lesson.label.clone(), lesson.url.clone())).collect();
+            if ui.add_enabled(!selected.is_empty(), egui::Button::new("Propose CPM assignment")).clicked() {
+                let dpr = f64::from(ui.ctx().pixels_per_point());
+                let brief = st.ebook_brief.clone();
+                plan_ebook_assignment(st, ui.ctx(), cfg, brief, move || {
+                    let tab = crate::mom::desktop_browser::tab(crate::mom::desktop_browser::Surface::Ebook, dpr)?;
+                    ebook::read_cpm_lessons(&tab, &selected)
+                });
+                return;
+            }
+        }
+        ui.separator();
         if ui.link("Use saved ebook site").clicked() {
             match ebook::saved_login() {
                 Ok(Some(login)) => {
@@ -2168,21 +2298,9 @@ fn ebook_assignment(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg) {
                 return;
             };
             ui.add(egui::Label::new(theme::muted(format!("Chapter source · {}", chapter.url))).wrap());
-            let count = st.ebook_question_count.get_or_insert(10);
-            ui.horizontal(|ui| {
-                ui.label("Questions");
-                ui.add(egui::DragValue::new(count).range(1..=20));
-            });
-            ui.add(egui::TextEdit::singleline(&mut st.ebook_instructions)
-                .hint_text("Assignment focus (optional)").desired_width(f32::INFINITY));
+            ebook_plan_options(ui, st);
             if ui.add_enabled(!busy(st), egui::Button::new("Plan assignment from chapter")).clicked() {
-                let job = start(st, "Planning assignment from ebook");
-                let (cfg, instructions) = (cfg.clone(), st.ebook_instructions.clone());
-                let count = st.ebook_question_count.unwrap_or(10);
-                run_bg(async move {
-                    let result = ebook::assignment(chapter, &cfg, count, &instructions);
-                    finish(&job, &ctx, Outcome::EbookPlan(result));
-                });
+                plan_ebook_assignment(st, &ctx, cfg, String::new(), move || Ok(chapter));
             }
             return;
         }
@@ -2197,7 +2315,7 @@ fn ebook_assignment(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg) {
         if prepare {
             let questions = st.ebook_text.lines().map(str::trim).filter(|line| !line.is_empty())
                 .map(|text| worksheet::SourceQuestion {
-                    location: location.clone(), text: text.to_string(), original: None, learning_goal: true,
+                    location: location.clone(), text: text.to_string(), original: None, learning_goal: true, reuse_source: None,
                 }).collect();
             st.current = None;
             st.preview_html = None;
@@ -2313,15 +2431,29 @@ fn worksheet_form(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate:
                     }
                 });
                 if count == 0 { ui.label("Enter the text of at least one problem to create a draft."); }
-                egui::CollapsingHeader::new("Check extracted problems")
-                    .id_salt("pending_worksheet_problems").show(ui, |ui| {
+                let assignment = batch.pending.iter().any(|problem| problem.source.learning_goal);
+                let heading = if assignment { "Review proposed questions" } else { "Check extracted problems" };
+                egui::CollapsingHeader::new(heading)
+                    .id_salt("pending_worksheet_problems").default_open(assignment).show(ui, |ui| {
                         for problem in &mut batch.pending {
-                            let title = format!("Problem {} · {}", problem.origin.number, problem.source.location);
+                            let kind = match (&problem.source.reuse_source, problem.source.learning_goal) {
+                                (Some(_), _) => "Reuse",
+                                (None, true) => "New question",
+                                _ => "Problem",
+                            };
+                            let title = format!("{kind} {} · {}", problem.origin.number, problem.source.location);
                             egui::CollapsingHeader::new(title).id_salt((&batch.id, problem.origin.number)).show(ui, |ui| {
                                 if let Some(original) = &problem.origin.original {
                                     egui::CollapsingHeader::new("Original worksheet page").show(ui, |ui| original.draw(ui, 240.0));
                                 }
-                                let label = ui.label("Extracted problem");
+                                if let Some(source) = &problem.source.reuse_source {
+                                    ui.label(MomQuestion::parse(source).name);
+                                    if ui.link("Write a new question for this goal").clicked() {
+                                        problem.source.reuse_source = None;
+                                        save = true;
+                                    }
+                                }
+                                let label = ui.label(if problem.source.learning_goal { "Question goal" } else { "Extracted problem" });
                                 let edit = ui.add(egui::TextEdit::multiline(&mut problem.source.text)
                                     .desired_width(f32::INFINITY).desired_rows(3)).labelled_by(label.id);
                                 save |= edit.changed();
@@ -4141,6 +4273,13 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
         ui.ctx().request_repaint();
         return;
     }
+    if let Some(section) = st.ebook_find_section.clone() {
+        ui.add(egui::Label::new(theme::muted(format!("Requested section {section}. If CPM asks you to sign in, finish here before continuing."))).wrap());
+        if ui.add_enabled(!working, egui::Button::new("Find requested section")).clicked() {
+            find_cpm_section(st, ui.ctx(), section);
+            return;
+        }
+    }
     ui.add_enabled_ui(!working, |ui| {
         ui.horizontal_wrapped(|ui| {
             let tab = st.browser.connection().cloned();
@@ -5328,7 +5467,7 @@ mod tests {
     #[test]
     fn worksheet_progress_can_resume_without_duplicating_completed_drafts() {
         let problem = |number| WorksheetProblem {
-            source: worksheet::SourceQuestion { location: "Worksheet.txt".into(), text: "Find x.".into(), original: None, learning_goal: false },
+            source: worksheet::SourceQuestion { location: "Worksheet.txt".into(), text: "Find x.".into(), original: None, learning_goal: false, reuse_source: None },
             origin: WorksheetOrigin { batch: "active".into(), number, original: None },
         };
         let mut library = Library {

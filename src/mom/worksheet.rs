@@ -163,6 +163,8 @@ pub struct SourceQuestion {
     pub original: Option<OriginalPage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub learning_goal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_source: Option<String>,
 }
 
 impl SourceQuestion {
@@ -239,6 +241,7 @@ pub async fn read(
                         text,
                         original: original.clone(),
                         learning_goal: false,
+                        reuse_source: None,
                     }));
                 }
                 Err(error) => notes.push(format!("{location} — {error}")),
