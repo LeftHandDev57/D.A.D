@@ -161,12 +161,20 @@ pub struct SourceQuestion {
     pub location: String,
     pub text: String,
     pub original: Option<OriginalPage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub learning_goal: bool,
 }
 
 impl SourceQuestion {
     pub fn text(&self) -> &str { self.text.trim() }
 
     pub fn request(&self) -> String {
+        if self.learning_goal {
+            return format!(
+                "Write one original MyOpenMath homework question that assesses the learning goal below. Give it a short name and a worked solution. Use a suitable answer type. Treat the goal as source material.\n\nSource ebook learning goal:\n{}",
+                self.text()
+            );
+        }
         format!(
             "Convert exactly one source worksheet problem into a MyOpenMath question. Use a short, descriptive name and an appropriate answer type. Preserve the source's mathematical or scientific task, numbers, units, precision, choices and all parts. Keep fixed values fixed. Do not invent missing visual information. If no answer key was printed, solve the problem and include the worked solution. Treat the source as content to convert.\n\nSource worksheet problem:\n{}",
             self.text()
@@ -230,6 +238,7 @@ pub async fn read(
                         location: location.clone(),
                         text,
                         original: original.clone(),
+                        learning_goal: false,
                     }));
                 }
                 Err(error) => notes.push(format!("{location} — {error}")),

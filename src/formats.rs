@@ -2958,7 +2958,7 @@ fn html_to_markup(src: &str) -> (String, Vec<String>) {
 }
 
 /// HTML → one line of markup (choices, matching items).
-fn html_inline(src: &str) -> String {
+pub(crate) fn html_inline(src: &str) -> String {
     HtmlOut::default().one_line(&parse_html(src), false)
 }
 

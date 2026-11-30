@@ -14,13 +14,14 @@ const WIDTH: u32 = 1000;
 const HEIGHT: u32 = 680;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Surface { Student, Transfer }
+pub enum Surface { Student, Transfer, Ebook }
 
 impl Surface {
     pub fn title(self) -> &'static str {
         match self {
             Self::Student => "Student preview",
             Self::Transfer => "MyOpenMath browser",
+            Self::Ebook => "Ebook browser",
         }
     }
 
@@ -28,11 +29,12 @@ impl Surface {
         match self {
             Self::Student => "student-browser-panel",
             Self::Transfer => "instructor-browser-panel",
+            Self::Ebook => "ebook-browser-panel",
         }
     }
 
     fn session(self) -> &'static Mutex<Option<Session>> {
-        match self { Self::Student => &STUDENT, Self::Transfer => &TRANSFER }
+        match self { Self::Student => &STUDENT, Self::Transfer => &TRANSFER, Self::Ebook => &EBOOK }
     }
 }
 
@@ -44,6 +46,7 @@ struct Session {
 }
 
 static STUDENT: Mutex<Option<Session>> = Mutex::new(None);
+static EBOOK: Mutex<Option<Session>> = Mutex::new(None);
 static TRANSFER: Mutex<Option<Session>> = Mutex::new(None);
 static CONTINUE_TRANSFER: AtomicBool = AtomicBool::new(false);
 static MANUAL_SIGN_IN: AtomicBool = AtomicBool::new(false);
@@ -84,7 +87,7 @@ pub fn tab(surface: Surface, dpr: f64) -> Result<LiveTab, String> {
                     .map_err(|error| format!("Could not create the student browser profile: {error}"))?;
                 (Chrome::launch_student_preview(profile.path())?, Some(profile))
             }
-            Surface::Transfer => {
+            Surface::Transfer | Surface::Ebook => {
                 let profile = crate::store::store_dir().join("mom").join(surface.profile());
                 (Chrome::launch(&profile, true)?, None)
             }
@@ -107,7 +110,7 @@ pub fn start_screencast(tab: &LiveTab, dpr: f64) {
 
 pub fn stop() {
     STOPPING.store(true, Ordering::Relaxed);
-    for slot in [&STUDENT, &TRANSFER] {
+    for slot in [&STUDENT, &TRANSFER, &EBOOK] {
         if let Some(session) = slot.lock().ok().and_then(|mut slot| slot.take()) {
             session.chrome.close();
         }
@@ -180,6 +183,10 @@ impl Panel {
 
     pub fn has_page(&self) -> bool { self.texture.is_some() }
 
+    pub fn connection(&self) -> Option<&LiveTab> {
+        self.connection.as_ref().filter(|tab| tab.alive())
+    }
+
     pub fn close(&mut self) {
         if self.surface == Some(Surface::Transfer) {
             set_manual_sign_in(false);
@@ -224,7 +231,7 @@ impl Panel {
             size: [rect.width().round().max(1.0) as u32, rect.height().round().max(1.0) as u32],
             dpr: ctx.pixels_per_point().clamp(1.0, 3.0),
         };
-        if let Some(tab) = browser.as_ref().filter(|tab| tab.alive()) {
+        if !ui.is_sizing_pass() && let Some(tab) = browser.as_ref().filter(|tab| tab.alive()) {
             self.update_frame(tab, target, &ctx, surface);
         }
         ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
@@ -271,9 +278,8 @@ impl Panel {
                 self.pending_viewport = None;
                 self.viewport = Some(target);
                 self.frame = number;
-                self.frame_size = None;
+                // Keep the current image on screen until a frame for the new viewport arrives.
                 self.has_sharp_frame = false;
-                self.texture = None;
                 self.last_motion = Some(Instant::now());
             }
             return;

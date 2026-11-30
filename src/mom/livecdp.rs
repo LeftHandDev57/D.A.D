@@ -36,6 +36,8 @@ struct InputState {
 
 struct Shared {
     pending: Mutex<HashMap<u64, Sender<Value>>>,
+    page_address: Mutex<Option<(String, String)>>,
+    page_loading: AtomicBool,
     latest: Mutex<Option<Arc<Frame>>>,
     viewport_change: Mutex<()>,
     /// Bumped whenever a new frame arrives, so a waiting viewer can tell.
@@ -64,6 +66,8 @@ impl LiveTab {
         let (out, rx) = channel::<String>();
         let shared = Arc::new(Shared {
             pending: Mutex::new(HashMap::new()),
+            page_address: Mutex::new(None),
+            page_loading: AtomicBool::new(false),
             latest: Mutex::new(None),
             viewport_change: Mutex::new(()),
             frame_no: AtomicU64::new(0),
@@ -74,6 +78,15 @@ impl LiveTab {
         let tab = LiveTab { out: out.clone(), shared: shared.clone(), next: Arc::new(AtomicU64::new(1_000_000)), address: ws_url.into() };
         std::thread::spawn(move || pump(ws, rx, out, shared));
         tab.call("Page.enable", json!({}))?;
+        if let Ok(tree) = tab.call("Page.getFrameTree", json!({})) {
+            let frame = &tree["frameTree"]["frame"];
+            if let (Some(id), Some(url)) = (frame["id"].as_str(), frame["url"].as_str())
+                && let Ok(mut address) = tab.shared.page_address.lock()
+                && address.is_none()
+            {
+                *address = Some((id.into(), format!("{}{}", url, frame["urlFragment"].as_str().unwrap_or_default())));
+            }
+        }
         tab.call("Runtime.enable", json!({}))?;
         Ok(tab)
     }
@@ -133,6 +146,14 @@ impl LiveTab {
 
     pub fn url(&self) -> String {
         self.eval("location.href").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    pub fn page_address(&self) -> Option<String> {
+        self.shared.page_address.lock().ok()?.as_ref().map(|(_, url)| url.clone())
+    }
+
+    pub fn page_loading(&self) -> bool {
+        self.shared.page_loading.load(Ordering::Relaxed)
     }
 
     /// Follow only a popup opened by this tab or one of its popups.
@@ -302,6 +323,30 @@ fn pump(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, rx: Receiver<String>, out:
                         }
                     }
                     if let Some(tx) = shared.pending.lock().ok().and_then(|mut p| p.remove(&id)) { let _ = tx.send(v); }
+                } else if matches!(v["method"].as_str(), Some("Page.frameStartedLoading" | "Page.frameStoppedLoading")) {
+                    let id = v["params"]["frameId"].as_str();
+                    if shared.page_address.lock().is_ok_and(|address| {
+                        address.as_ref().is_some_and(|(frame, _)| Some(frame.as_str()) == id)
+                    }) {
+                        shared.page_loading.store(v["method"] == "Page.frameStartedLoading", Ordering::Relaxed);
+                    }
+                } else if v["method"] == "Page.frameNavigated" {
+                    let f = &v["params"]["frame"];
+                    if f["parentId"].is_null()
+                        && let (Some(id), Some(url)) = (f["id"].as_str(), f["url"].as_str())
+                        && let Ok(mut address) = shared.page_address.lock()
+                    {
+                        *address = Some((id.into(), format!("{}{}", url, f["urlFragment"].as_str().unwrap_or_default())));
+                    }
+                } else if v["method"] == "Page.navigatedWithinDocument" {
+                    let p = &v["params"];
+                    if let Ok(mut address) = shared.page_address.lock()
+                        && let Some((id, url)) = address.as_mut()
+                        && Some(id.as_str()) == p["frameId"].as_str()
+                        && let Some(new_url) = p["url"].as_str()
+                    {
+                        *url = new_url.into();
+                    }
                 } else if v["method"] == "Page.screencastFrame" {
                     let p = &v["params"];
                     if let Some(bytes) = p["data"].as_str().and_then(base64_decode) {
