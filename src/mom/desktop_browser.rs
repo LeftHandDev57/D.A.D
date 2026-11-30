@@ -14,14 +14,25 @@ const WIDTH: u32 = 1000;
 const HEIGHT: u32 = 680;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Surface { Student, Transfer, Ebook }
+pub enum Surface { Student, Transfer, Ebook(EbookSpace) }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EbookSpace { #[default] Default, Work, Personal }
+
+impl EbookSpace {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Work, Self::Personal];
+
+    pub fn label(self) -> &'static str {
+        match self { Self::Default => "Default", Self::Work => "Work", Self::Personal => "Personal" }
+    }
+}
 
 impl Surface {
     pub fn title(self) -> &'static str {
         match self {
             Self::Student => "Student preview",
             Self::Transfer => "MyOpenMath browser",
-            Self::Ebook => "Ebook browser",
+            Self::Ebook(_) => "Ebook browser",
         }
     }
 
@@ -29,12 +40,14 @@ impl Surface {
         match self {
             Self::Student => "student-browser-panel",
             Self::Transfer => "instructor-browser-panel",
-            Self::Ebook => "ebook-browser-panel",
+            Self::Ebook(EbookSpace::Default) => "ebook-browser-panel",
+            Self::Ebook(EbookSpace::Work) => "ebook-browser-work",
+            Self::Ebook(EbookSpace::Personal) => "ebook-browser-personal",
         }
     }
 
     fn session(self) -> &'static Mutex<Option<Session>> {
-        match self { Self::Student => &STUDENT, Self::Transfer => &TRANSFER, Self::Ebook => &EBOOK }
+        match self { Self::Student => &STUDENT, Self::Transfer => &TRANSFER, Self::Ebook(EbookSpace::Default) => &EBOOK, Self::Ebook(EbookSpace::Work) => &EBOOK_WORK, Self::Ebook(EbookSpace::Personal) => &EBOOK_PERSONAL }
     }
 }
 
@@ -46,6 +59,8 @@ struct Session {
 }
 
 static STUDENT: Mutex<Option<Session>> = Mutex::new(None);
+static EBOOK_WORK: Mutex<Option<Session>> = Mutex::new(None);
+static EBOOK_PERSONAL: Mutex<Option<Session>> = Mutex::new(None);
 static EBOOK: Mutex<Option<Session>> = Mutex::new(None);
 static TRANSFER: Mutex<Option<Session>> = Mutex::new(None);
 static CONTINUE_TRANSFER: AtomicBool = AtomicBool::new(false);
@@ -87,7 +102,7 @@ pub fn tab(surface: Surface, dpr: f64) -> Result<LiveTab, String> {
                     .map_err(|error| format!("Could not create the student browser profile: {error}"))?;
                 (Chrome::launch_student_preview(profile.path())?, Some(profile))
             }
-            Surface::Transfer | Surface::Ebook => {
+            Surface::Transfer | Surface::Ebook(_) => {
                 let profile = crate::store::store_dir().join("mom").join(surface.profile());
                 (Chrome::launch(&profile, true)?, None)
             }
@@ -110,7 +125,7 @@ pub fn start_screencast(tab: &LiveTab, dpr: f64) {
 
 pub fn stop() {
     STOPPING.store(true, Ordering::Relaxed);
-    for slot in [&STUDENT, &TRANSFER, &EBOOK] {
+    for slot in [&STUDENT, &TRANSFER, &EBOOK, &EBOOK_WORK, &EBOOK_PERSONAL] {
         if let Some(session) = slot.lock().ok().and_then(|mut slot| slot.take()) {
             session.chrome.close();
         }

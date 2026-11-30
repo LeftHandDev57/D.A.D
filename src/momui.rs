@@ -755,9 +755,9 @@ enum Outcome {
     #[cfg(not(target_arch = "wasm32"))]
     EbookGoals(Result<Vec<String>, String>),
     #[cfg(not(target_arch = "wasm32"))]
-    EbookPlan(Result<Vec<worksheet::SourceQuestion>, String>),
+    EbookPlan { result: Result<Vec<worksheet::SourceQuestion>, String>, reuse_target: usize },
     #[cfg(not(target_arch = "wasm32"))]
-    EbookLessons(Result<Vec<crate::mom::ebook::CpmLesson>, String>),
+    EbookLessons(Result<crate::mom::ebook::CpmDiscovery, String>),
     #[cfg(not(target_arch = "wasm32"))]
     EbookOpened(Result<(), String>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -858,6 +858,8 @@ struct State {
     #[cfg(not(target_arch = "wasm32"))]
     ebook_login_form: Option<crate::mom::ebook::SavedLogin>,
     #[cfg(not(target_arch = "wasm32"))]
+    ebook_space: crate::mom::desktop_browser::EbookSpace,
+    #[cfg(not(target_arch = "wasm32"))]
     ebook_login_status: Option<Result<&'static str, String>>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_text: String,
@@ -870,11 +872,13 @@ struct State {
     #[cfg(not(target_arch = "wasm32"))]
     ebook_find_section: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
+    ebook_waiting_for_cpm: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     ebook_lessons: Vec<crate::mom::ebook::CpmLesson>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_index: Option<std::path::PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
-    ebook_new_only: bool,
+    ebook_reuse_count: Option<usize>,
     tool_page: Option<Destination>,
     question_files: Vec<PickedFile>,
     import_source: String,
@@ -1196,7 +1200,7 @@ impl crate::App {
                 browser_layout(ui, st.browser.layout(), |ui, browser| {
                     if browser {
                         if st.browser.surface() == Some(surface) {
-                            if surface == crate::mom::desktop_browser::Surface::Ebook {
+                            if matches!(surface, crate::mom::desktop_browser::Surface::Ebook(_)) {
                                 ebook_workspace(ui, &mut st, false);
                             } else {
                                 browser_workspace(ui, &mut st, surface);
@@ -1391,11 +1395,13 @@ fn take(st: &mut State, outcome: Outcome) {
         Outcome::EbookOpened(result) => st.error = result.err(),
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookLessons(result) => match result {
-            Ok(lessons) => {
+            Ok(crate::mom::ebook::CpmDiscovery::Lessons(lessons)) => {
                 st.ebook_find_section = None;
                 st.ebook_lessons = lessons;
                 st.browser.close();
+                st.scroll_to_question = true;
             }
+            Ok(crate::mom::ebook::CpmDiscovery::AwaitingSignIn) => st.ebook_waiting_for_cpm = true,
             Err(error) => st.error = Some(error),
         },
         #[cfg(not(target_arch = "wasm32"))]
@@ -1408,12 +1414,16 @@ fn take(st: &mut State, outcome: Outcome) {
             Err(error) => st.error = Some(error),
         },
         #[cfg(not(target_arch = "wasm32"))]
-        Outcome::EbookPlan(result) => match result {
+        Outcome::EbookPlan { result, reuse_target } => match result {
             Ok(questions) => {
                 st.ebook_lessons.clear();
                 st.current = None;
                 st.preview_html = None;
-                take(st, Outcome::WorksheetRead { questions, notes: Vec::new(), retry_files: Vec::new() });
+                let reused = questions.iter().filter(|question| question.reuse_source.is_some()).count();
+                let notes = if reused < reuse_target {
+                    vec![format!("Found {reused} suitable saved questions of the {reuse_target} requested. The remaining slots are proposed as new questions.")]
+                } else { Vec::new() };
+                take(st, Outcome::WorksheetRead { questions, notes, retry_files: Vec::new() });
             }
             Err(error) => st.error = Some(error),
         },
@@ -2146,17 +2156,33 @@ fn worksheet_ai(cfg: &crate::ai::AiCfg) -> crate::ai::AiCfg {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn begin_cpm_assignment(st: &mut State, ctx: &egui::Context, brief: String, section: String) {
+    st.worksheet_mode = true;
+    st.ebook_brief = brief;
+    st.ebook_lessons.clear();
+    if st.library.worksheet.as_ref().is_some_and(|batch| !batch.pending.is_empty() || !batch.failures.is_empty()) {
+        st.error = Some("Finish the current batch in Convert before starting another assignment.".into());
+        ctx.request_repaint();
+        return;
+    }
+    find_cpm_section(st, ctx, section);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn find_cpm_section(st: &mut State, ctx: &egui::Context, section: String) {
     use crate::mom::{desktop_browser::{self, Layout, Surface}, ebook};
     st.ebook_url = ebook::CPM_LIBRARY.into();
     st.ebook_address.clone_from(&st.ebook_url);
     st.ebook_find_section = Some(section.clone());
-    st.browser.open(Surface::Ebook);
+    st.ebook_waiting_for_cpm = false;
+    let surface = Surface::Ebook(st.ebook_space);
+    st.browser.open(surface);
     st.browser.set_layout(Layout::Full);
     let job = start(st, "Finding CPM lessons…");
+    ctx.request_repaint();
     let ctx = ctx.clone();
     run_bg(async move {
-        let result = desktop_browser::tab(Surface::Ebook, f64::from(ctx.pixels_per_point()))
+        let result = desktop_browser::tab(surface, f64::from(ctx.pixels_per_point()))
             .and_then(|tab| ebook::cpm_lessons(&tab, &section));
         finish(&job, &ctx, Outcome::EbookLessons(result));
     });
@@ -2173,8 +2199,9 @@ fn plan_ebook_assignment(
     use crate::mom::ebook;
     let count = st.ebook_question_count.unwrap_or(10);
     let instructions = format!("{brief}\n{}", st.ebook_instructions);
-    let index = (!st.ebook_new_only).then(|| st.ebook_index.clone().or_else(ebook::steve_index)).flatten();
-    let saved = if st.ebook_new_only { Vec::new() } else {
+    let reuse_target = st.ebook_reuse_count.unwrap_or(count / 2).min(count);
+    let index = (reuse_target > 0).then(|| st.ebook_index.clone().or_else(ebook::steve_index)).flatten();
+    let saved = if reuse_target == 0 { Vec::new() } else {
         st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
             .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect()
     };
@@ -2183,9 +2210,9 @@ fn plan_ebook_assignment(
     run_bg(async move {
         let result = read().and_then(|chapter| {
             let candidates = ebook::reuse_candidates(index.as_deref(), &instructions, &chapter.text, saved)?;
-            ebook::assignment(chapter, &cfg, count, &instructions, &candidates)
+            ebook::assignment(chapter, &cfg, count, reuse_target, &instructions, &candidates)
         });
-        finish(&job, &ctx, Outcome::EbookPlan(result));
+        finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target });
     });
 }
 
@@ -2198,8 +2225,19 @@ fn ebook_plan_options(ui: &mut Ui, st: &mut State) {
     let focus = ui.label("What should the assignment emphasize?");
     ui.add(egui::TextEdit::singleline(&mut st.ebook_instructions)
         .hint_text("Optional · e.g. balance practice and word problems").desired_width(f32::INFINITY)).labelled_by(focus.id);
-    ui.checkbox(&mut st.ebook_new_only, "Write all new questions");
-    if !st.ebook_new_only {
+    let count = st.ebook_question_count.unwrap_or(10);
+    let mut reuse = st.ebook_reuse_count.unwrap_or(count / 2).min(count);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("All new");
+        if ui.add(egui::Slider::new(&mut reuse, 0..=count).show_value(false))
+            .on_hover_text("Number of questions to reuse").changed()
+        {
+            st.ebook_reuse_count = Some(reuse);
+        }
+        ui.label("All reused");
+        ui.label(theme::strong(format!("{} new · {reuse} reused", count - reuse)));
+    });
+    if reuse > 0 {
         let has_index = st.ebook_index.is_some() || crate::mom::ebook::steve_index().is_some();
         ui.horizontal_wrapped(|ui| {
             let text = if has_index { "S.T.E.V.E. bank and My Questions" } else { "My Questions" };
@@ -2217,14 +2255,14 @@ fn ebook_plan_options(ui: &mut Ui, st: &mut State) {
 fn ebook_assignment(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg) {
     use crate::mom::ebook;
 
-    egui::CollapsingHeader::new("From an ebook").id_salt("mom_ebook").show(ui, |ui| {
+    let show_lessons = (!st.ebook_lessons.is_empty()).then_some(true);
+    egui::CollapsingHeader::new("From an ebook").id_salt("mom_ebook").open(show_lessons).show(ui, |ui| {
         let label = ui.label("Describe a CPM assignment");
         ui.add(egui::TextEdit::singleline(&mut st.ebook_brief)
             .hint_text("Integrated Math 1, section 3.1 homework").desired_width(f32::INFINITY)).labelled_by(label.id);
         if ui.add_enabled(!st.ebook_brief.trim().is_empty(), egui::Button::new("Find CPM section")).clicked() {
             if let Some(section) = ebook::cpm_section(&st.ebook_brief) {
-                st.ebook_lessons.clear();
-                find_cpm_section(st, ui.ctx(), section);
+                begin_cpm_assignment(st, ui.ctx(), st.ebook_brief.clone(), section);
                 return;
             }
             st.error = Some("Enter Integrated Math 1 and a section number, such as 3.1. For other books, open the chapter below.".into());
@@ -2239,19 +2277,21 @@ fn ebook_assignment(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg) {
             ebook_plan_options(ui, st);
             let selected: Vec<_> = st.ebook_lessons.iter().filter(|lesson| lesson.included)
                 .map(|lesson| (lesson.label.clone(), lesson.url.clone())).collect();
-            if ui.add_enabled(!selected.is_empty(), egui::Button::new("Propose CPM assignment")).clicked() {
+            if ui.add_enabled(!selected.is_empty(), egui::Button::new("Use these answers")).clicked() {
                 let dpr = f64::from(ui.ctx().pixels_per_point());
+                let surface = crate::mom::desktop_browser::Surface::Ebook(st.ebook_space);
                 let brief = st.ebook_brief.clone();
                 plan_ebook_assignment(st, ui.ctx(), cfg, brief, move || {
-                    let tab = crate::mom::desktop_browser::tab(crate::mom::desktop_browser::Surface::Ebook, dpr)?;
+                    let tab = crate::mom::desktop_browser::tab(surface, dpr)?;
                     ebook::read_cpm_lessons(&tab, &selected)
                 });
                 return;
             }
         }
         ui.separator();
+        ebook_space_picker(ui, st);
         if ui.link("Use saved ebook site").clicked() {
-            match ebook::saved_login() {
+            match ebook::saved_login(st.ebook_space) {
                 Ok(Some(login)) => {
                     st.ebook_url.clone_from(&login.site);
                     st.error = None;
@@ -2334,25 +2374,32 @@ fn worksheet_form(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate:
     st.worksheet_files.extend(crate::platform::take_picked());
     let working = busy(st);
     let can_pick = st.library.worksheet.as_ref().is_none_or(|batch| batch.pending.is_empty() && batch.failures.is_empty());
+    let reviewing_assignment = st.library.worksheet.as_ref().is_some_and(|batch| {
+        batch.pending.iter().any(|problem| problem.source.learning_goal)
+    });
     let mut save = false;
     let mut convert = None;
     pageshell::card(ui, |ui| {
-        pageshell::heading(ui, "Upload a math or science worksheet");
-        ui.add(egui::Label::new(theme::muted("PDF, Word, text or photos.").size(13.0)).wrap());
-        // Said before the upload, not after it fails.
-        if cfg.provider == "claude-cli" {
-            ui.add(egui::Label::new(RichText::new("Claude on this computer can't read PDFs or photos. Upload a Word or text file, or pick another AI under Your AI.").color(theme::red()).size(13.0)).wrap());
-        }
-        // How it is read (which AI, the local copy, Word with equations) is there before the upload
-        // (Stage B), one level down: the card itself is the one thing to do.
-        egui::CollapsingHeader::new(theme::muted("How D.A.D reads worksheets").size(12.5)).id_salt("mom_ws_how").show(ui, |ui| {
-            if rerouted {
-                ui.add(egui::Label::new(theme::muted("Codex on this computer reads them, because Claude can't read pages as pictures.").size(12.5)).wrap());
+        if reviewing_assignment {
+            pageshell::heading(ui, "Review proposed questions");
+        } else {
+            pageshell::heading(ui, "Upload a math or science worksheet");
+            ui.add(egui::Label::new(theme::muted("PDF, Word, text or photos.").size(13.0)).wrap());
+            // Said before the upload, not after it fails.
+            if cfg.provider == "claude-cli" {
+                ui.add(egui::Label::new(RichText::new("Claude on this computer can't read PDFs or photos. Upload a Word or text file, or pick another AI under Your AI.").color(theme::red()).size(13.0)).wrap());
             }
-            ui.add(egui::Label::new(theme::muted("Word worksheets with equations or diagrams read best saved as PDFs.").size(12.5)).wrap());
-            ui.add(egui::Label::new(theme::muted("D.A.D keeps a copy of the pages it reads, so you can compare them with the drafts.").size(12.5)).wrap());
-        });
-        ui.add_space(8.0);
+            // How it is read (which AI, the local copy, Word with equations) is there before the upload
+            // (Stage B), one level down: the card itself is the one thing to do.
+            egui::CollapsingHeader::new(theme::muted("How D.A.D reads worksheets").size(12.5)).id_salt("mom_ws_how").show(ui, |ui| {
+                if rerouted {
+                    ui.add(egui::Label::new(theme::muted("Codex on this computer reads them, because Claude can't read pages as pictures.").size(12.5)).wrap());
+                }
+                ui.add(egui::Label::new(theme::muted("Word worksheets with equations or diagrams read best saved as PDFs.").size(12.5)).wrap());
+                ui.add(egui::Label::new(theme::muted("D.A.D keeps a copy of the pages it reads, so you can compare them with the drafts.").size(12.5)).wrap());
+            });
+            ui.add_space(8.0);
+        }
         if working {
             let opening = st.job.lock().map_or("Opening worksheet…", |job| match job.what {
                 "Reading ebook section" => "Reading ebook section…",
@@ -2419,7 +2466,9 @@ fn worksheet_form(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate:
                 // Counted as done, out of the whole worksheet: "2 of 5", not "3 left".
                 let made = st.library.questions.iter().filter(|q| q.worksheet_origin.as_ref().is_some_and(|o| o.batch == batch.id)).count();
                 let total = made + batch.pending.len() + batch.failures.len();
-                ui.label(theme::strong(format!("{made} of {total} worksheet problems converted")));
+                if !reviewing_assignment {
+                    ui.label(theme::strong(format!("{made} of {total} worksheet problems converted")));
+                }
                 ui.horizontal_wrapped(|ui| {
                     if pageshell::primary_on(ui, &format!("Create {count} MyOpenMath drafts"), count > 0).clicked() {
                         convert = Some(count);
@@ -2431,35 +2480,44 @@ fn worksheet_form(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate:
                     }
                 });
                 if count == 0 { ui.label("Enter the text of at least one problem to create a draft."); }
-                let assignment = batch.pending.iter().any(|problem| problem.source.learning_goal);
-                let heading = if assignment { "Review proposed questions" } else { "Check extracted problems" };
-                egui::CollapsingHeader::new(heading)
-                    .id_salt("pending_worksheet_problems").default_open(assignment).show(ui, |ui| {
-                        for problem in &mut batch.pending {
-                            let kind = match (&problem.source.reuse_source, problem.source.learning_goal) {
-                                (Some(_), _) => "Reuse",
-                                (None, true) => "New question",
-                                _ => "Problem",
-                            };
-                            let title = format!("{kind} {} · {}", problem.origin.number, problem.source.location);
-                            egui::CollapsingHeader::new(title).id_salt((&batch.id, problem.origin.number)).show(ui, |ui| {
-                                if let Some(original) = &problem.origin.original {
-                                    egui::CollapsingHeader::new("Original worksheet page").show(ui, |ui| original.draw(ui, 240.0));
-                                }
-                                if let Some(source) = &problem.source.reuse_source {
-                                    ui.label(MomQuestion::parse(source).name);
-                                    if ui.link("Write a new question for this goal").clicked() {
-                                        problem.source.reuse_source = None;
-                                        save = true;
+                if reviewing_assignment {
+                    let reused = batch.pending.iter().filter(|problem| problem.source.reuse_source.is_some()).count();
+                    ui.add_space(10.0);
+                    ui.label(theme::muted(format!("{} new · {reused} reused", batch.pending.len() - reused)));
+                    for problem in &mut batch.pending {
+                        ui.push_id((&batch.id, problem.origin.number), |ui| {
+                            ui.separator();
+                            let kind = if problem.source.reuse_source.is_some() { "Reused" } else { "New" };
+                            let label = ui.label(theme::strong(format!("{}. {kind}", problem.origin.number)));
+                            if let Some(source) = &problem.source.reuse_source {
+                                ui.add(egui::Label::new(MomQuestion::parse(source).name).wrap());
+                            }
+                            let edit = ui.add(egui::TextEdit::multiline(&mut problem.source.text)
+                                .desired_width(f32::INFINITY).desired_rows(1)).labelled_by(label.id);
+                            save |= edit.changed();
+                            if problem.source.reuse_source.is_some() && ui.link("Write a new question for this goal").clicked() {
+                                problem.source.reuse_source = None;
+                                save = true;
+                            }
+                        });
+                    }
+                } else {
+                    egui::CollapsingHeader::new("Check extracted problems")
+                        .id_salt("pending_worksheet_problems").show(ui, |ui| {
+                            for problem in &mut batch.pending {
+                                let title = format!("Problem {} · {}", problem.origin.number, problem.source.location);
+                                egui::CollapsingHeader::new(title).id_salt((&batch.id, problem.origin.number)).show(ui, |ui| {
+                                    if let Some(original) = &problem.origin.original {
+                                        egui::CollapsingHeader::new("Original worksheet page").show(ui, |ui| original.draw(ui, 240.0));
                                     }
-                                }
-                                let label = ui.label(if problem.source.learning_goal { "Question goal" } else { "Extracted problem" });
-                                let edit = ui.add(egui::TextEdit::multiline(&mut problem.source.text)
-                                    .desired_width(f32::INFINITY).desired_rows(3)).labelled_by(label.id);
-                                save |= edit.changed();
-                            });
-                        }
-                    });
+                                    let label = ui.label("Extracted problem");
+                                    let edit = ui.add(egui::TextEdit::multiline(&mut problem.source.text)
+                                        .desired_width(f32::INFINITY).desired_rows(3)).labelled_by(label.id);
+                                    save |= edit.changed();
+                                });
+                            }
+                        });
+                }
             }
             for note in &batch.notes { ui.add(egui::Label::new(theme::muted(note).size(13.0)).wrap()); }
         }
@@ -3227,9 +3285,14 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
         ui.add_space(8.0);
         let f = &mut st.form;
         // Inset like the dropdowns' text below it.
+        let hint = if cfg!(target_arch = "wasm32") {
+            "For example: Ask students to compare two linear graphs."
+        } else {
+            "For example: Compare two linear graphs, or Integrated Math 1, section 3.1 homework."
+        };
         let description = ui.add(egui::TextEdit::multiline(&mut f.topic_text).desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(12, 8))
-            .desired_rows(3).hint_text("For example: Ask students to compare two linear graphs."));
+            .desired_rows(3).hint_text(hint));
         description.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Describe the question"));
         // Enter stays a new line (it is a paragraph box); Ctrl+Enter (⌘Enter on a Mac) sends it, as
         // in chat and mail apps, and says so under the box, where the hands already are.
@@ -3249,6 +3312,15 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             st.import_hint = None;
             st.tool_page = Some(Destination::Import);
             request_destination(ui.ctx(), Destination::Import);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(section) = crate::mom::ebook::cpm_homework_section(&f.topic_text) {
+            let brief = f.topic_text.clone();
+            if !working && (pageshell::primary(ui, "Find CPM section").clicked() || send_key) {
+                let _ = crate::store::save_json(FORM, &st.form);
+                begin_cpm_assignment(st, ctx, brief, section);
+            }
             return;
         }
         let f = &mut st.form;
@@ -4236,14 +4308,15 @@ fn browser_layout_buttons(ui: &mut Ui, browser: &mut crate::mom::desktop_browser
 #[cfg(not(target_arch = "wasm32"))]
 fn open_ebook(st: &mut State, ctx: &egui::Context, url: url::Url) {
     use crate::mom::desktop_browser::{self, Layout, Surface};
-    st.browser.open(Surface::Ebook);
+    let surface = Surface::Ebook(st.ebook_space);
+    st.browser.open(surface);
     st.browser.set_layout(Layout::Full);
     st.ebook_address = url.to_string();
     st.ebook_displayed_address = st.browser.connection().and_then(|tab| tab.page_address());
     let job = start(st, "Opening ebook…");
     let ctx = ctx.clone();
     run_bg(async move {
-        let result = desktop_browser::tab(Surface::Ebook, f64::from(ctx.pixels_per_point()))
+        let result = desktop_browser::tab(surface, f64::from(ctx.pixels_per_point()))
             .and_then(|tab| {
                 let navigation = tab.call("Page.navigate", serde_json::json!({"url": url.as_str()}))?;
                 if navigation["errorText"].as_str().is_some_and(|error| error != "net::ERR_ABORTED") {
@@ -4258,6 +4331,7 @@ fn open_ebook(st: &mut State, ctx: &egui::Context, url: url::Url) {
 #[cfg(not(target_arch = "wasm32"))]
 fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
     use crate::mom::{desktop_browser::{self, Surface}, ebook};
+    let surface = Surface::Ebook(st.ebook_space);
     let working = busy(st);
     let mut back = false;
     let mut capture = false;
@@ -4265,17 +4339,37 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
         let back_label = if from_settings { "Back to settings" } else { "Back to Convert" };
         back = ui.add_enabled(!working, egui::Button::new(back_label)).clicked();
         ui.label(theme::serif("Ebook browser").size(22.0));
+        ui.add_enabled_ui(!working && st.ebook_login_form.is_none(), |ui| {
+            if ebook_space_picker(ui, st) && let Some(mut url) = ebook::reader_url(&st.ebook_url) {
+                url.set_query(None);
+                url.set_fragment(None);
+                open_ebook(st, ui.ctx(), url);
+            }
+            if ui.button("Save ebook login").clicked() {
+                open_ebook_login_prompt(st);
+            }
+        });
         capture = ui.add_enabled(!working && st.browser.has_page(), egui::Button::new("Read open chapter")).clicked();
     });
     if back {
         st.browser.close();
         st.settings_browser = None;
+        st.ebook_find_section = None;
+        st.ebook_waiting_for_cpm = false;
         ui.ctx().request_repaint();
         return;
     }
     if let Some(section) = st.ebook_find_section.clone() {
-        ui.add(egui::Label::new(theme::muted(format!("Requested section {section}. If CPM asks you to sign in, finish here before continuing."))).wrap());
-        if ui.add_enabled(!working, egui::Button::new("Find requested section")).clicked() {
+        if !working && st.ebook_waiting_for_cpm && st.browser.connection().is_some_and(|tab| {
+            tab.page_address().is_some_and(|address| ebook::cpm_sign_in_return(&address))
+        }) {
+            find_cpm_section(st, ui.ctx(), section);
+            return;
+        }
+        if st.ebook_waiting_for_cpm {
+            ui.add(egui::Label::new(theme::muted(format!("Sign in to CPM. D.A.D. will open section {section} automatically."))).wrap());
+        }
+        if !working && st.error.is_some() && ui.button("Retry section lookup").clicked() {
             find_cpm_section(st, ui.ctx(), section);
             return;
         }
@@ -4338,14 +4432,21 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
         let job = start(st, "Reading open chapter…");
         let ctx = ui.ctx().clone();
         run_bg(async move {
-            let result = desktop_browser::tab(Surface::Ebook, f64::from(ctx.pixels_per_point()))
+            let result = desktop_browser::tab(surface, f64::from(ctx.pixels_per_point()))
                 .and_then(|tab| ebook::capture_open_chapter(&tab));
             finish(&job, &ctx, Outcome::EbookCaptured(result));
         });
         return;
     }
     let working = busy(st);
-    let status = if working { st.job.lock().ok().map(|job| job.what) } else { st.error.as_deref() };
+    let status = if working {
+        st.job.lock().ok().map(|job| job.what)
+    } else {
+        st.error.as_deref().or_else(|| st.ebook_login_status.as_ref().map(|result| match result {
+            Ok(message) => *message,
+            Err(error) => error.as_str(),
+        }))
+    };
     let loading = working || st.browser.connection().is_some_and(|tab| tab.page_loading());
     let (bar, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
     if loading {
@@ -4357,7 +4458,69 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
         ui.painter().rect_filled(sweep.intersect(bar), 0.0, theme::accent_col());
         response.on_hover_text("Loading ebook page");
     }
-    st.browser.show(ui, working, status);
+    st.browser.show(ui, working || st.ebook_login_form.is_some(), status);
+    ebook_login_prompt(ui.ctx(), st);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ebook_space_picker(ui: &mut Ui, st: &mut State) -> bool {
+    use crate::mom::desktop_browser::EbookSpace;
+    let before = st.ebook_space;
+    egui::ComboBox::from_id_salt("ebook_space").selected_text(format!("Space · {}", before.label()))
+        .show_ui(ui, |ui| {
+            for space in EbookSpace::ALL {
+                ui.selectable_value(&mut st.ebook_space, space, space.label());
+            }
+        });
+    if st.ebook_space != before {
+        st.ebook_login_status = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_ebook_login_prompt(st: &mut State) {
+    match crate::mom::ebook::saved_login(st.ebook_space) {
+        Ok(login) => {
+            let mut login = login.unwrap_or_default();
+            if login.site.is_empty() { login.site.clone_from(&st.ebook_url); }
+            st.ebook_login_form = Some(login);
+            st.ebook_login_status = None;
+        }
+        Err(error) => st.ebook_login_status = Some(Err(error)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ebook_login_prompt(ctx: &egui::Context, st: &mut State) {
+    let Some(login) = st.ebook_login_form.as_mut() else { return };
+    let dialog = egui::Modal::new(egui::Id::new("secure_ebook_login")).show(ctx, |ui| {
+        ui.set_width(375.0);
+        pageshell::heading(ui, "Save ebook login securely");
+        ui.label(theme::muted(format!("{} space · Stored in this computer’s keychain", st.ebook_space.label())));
+        let site = ui.label("Ebook site");
+        ui.text_edit_singleline(&mut login.site).labelled_by(site.id);
+        let user = ui.label("Username or email");
+        ui.text_edit_singleline(&mut login.username).labelled_by(user.id);
+        let password = ui.label("Direct publisher password (optional)");
+        ui.add(egui::TextEdit::singleline(&mut login.password).password(true)).labelled_by(password.id);
+        ui.add(egui::Label::new(theme::muted("For Google sign-in, save the account email and finish sign-in on the publisher’s page.")).wrap());
+        if let Some(Err(error)) = &st.ebook_login_status { ui.colored_label(theme::red(), error); }
+        ui.horizontal(|ui| {
+            (pageshell::primary(ui, "Save to keychain").clicked(), pageshell::outline(ui, "Cancel").clicked())
+        }).inner
+    });
+    let (save, cancel) = dialog.inner;
+    if save {
+        let result = crate::mom::ebook::save_login(st.ebook_space, login);
+        if result.is_ok() { st.ebook_login_form = None; }
+        st.ebook_login_status = Some(result.map(|_| "Ebook login saved."));
+    } else if cancel || dialog.should_close() {
+        st.ebook_login_form = None;
+        st.ebook_login_status = None;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6206,36 +6369,14 @@ mod autoadd {
         pageshell::card(ui, |ui| {
             pageshell::heading(ui, "Ebook login");
             ui.add(egui::Label::new(theme::muted("Save the site and username in your keychain. A password is optional for direct publisher logins. For Sign in with Google, save the account email and complete sign-in on the publisher’s site.")).wrap());
-            if let Some(login) = st.ebook_login_form.as_mut() {
-                let site = ui.label("Ebook site");
-                ui.text_edit_singleline(&mut login.site).labelled_by(site.id);
-                let username = ui.label("Username or email");
-                ui.text_edit_singleline(&mut login.username).labelled_by(username.id);
-                let password = ui.label("Publisher password");
-                ui.add(egui::TextEdit::singleline(&mut login.password).password(true)).labelled_by(password.id);
-                let (save, cancel) = ui.horizontal_wrapped(|ui| {
-                    (ui.button("Save ebook login").clicked(), ui.button("Cancel").clicked())
-                }).inner;
-                if save {
-                    let result = ebook::save_login(login);
-                    if result.is_ok() { st.ebook_login_form = None; }
-                    st.ebook_login_status = Some(result.map(|_| "Ebook login saved."));
-                } else if cancel {
-                    st.ebook_login_form = None;
-                }
-            } else {
+            ebook_space_picker(ui, st);
+            if st.ebook_login_form.is_none() {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Add or edit ebook login").clicked() {
-                        match ebook::saved_login() {
-                            Ok(saved) => {
-                                st.ebook_login_form = Some(saved.unwrap_or_default());
-                                st.ebook_login_status = None;
-                            }
-                            Err(error) => st.ebook_login_status = Some(Err(error)),
-                        }
+                        open_ebook_login_prompt(st);
                     }
                     if ui.button("Remove ebook login").clicked() {
-                        st.ebook_login_status = Some(ebook::forget_login().map(|_| "Ebook login removed."));
+                        st.ebook_login_status = Some(ebook::forget_login(st.ebook_space).map(|_| "Ebook login removed."));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -6243,7 +6384,7 @@ mod autoadd {
                     let user = ui.button("Copy username").clicked();
                     let password = ui.button("Copy password").clicked();
                     if open || user || password {
-                        st.ebook_login_status = Some(match ebook::saved_login() {
+                        st.ebook_login_status = Some(match ebook::saved_login(st.ebook_space) {
                             Ok(Some(login)) if open => {
                                 if let Some(url) = ebook::reader_url(&login.site) {
                                     st.ebook_url.clone_from(&login.site);
@@ -6274,6 +6415,7 @@ mod autoadd {
                 None => {}
             }
         });
+        ebook_login_prompt(ui.ctx(), st);
     }
 
     /// The optional saved MyOpenMath sign-in, kept in the computer's keychain.
@@ -6357,9 +6499,9 @@ fn settings_browser(ui: &mut Ui) {
 
     ST.with(|state| {
         let mut st = state.borrow_mut();
-        if st.browser.surface() == Some(Surface::Ebook) {
+        if matches!(st.browser.surface(), Some(Surface::Ebook(_))) {
             collect(&mut st);
-            if st.browser.surface() == Some(Surface::Ebook) {
+            if matches!(st.browser.surface(), Some(Surface::Ebook(_))) {
                 ebook_workspace(ui, &mut st, true);
             }
             return;
