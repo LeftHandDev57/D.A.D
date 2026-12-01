@@ -195,9 +195,9 @@ impl App {
         painter.text(rect.center() - egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "Drop to add",
             egui::FontId::proportional(26.0), theme::ink());
         let where_to = if matches!(self.screen, Screen::Mom) && crate::momui::picture_drop_target(self.settings.ai_provider != "claude-cli") {
-            "A photo becomes this question's reference picture. Question files go to Import; PDF and Word worksheets go to Convert."
+            "A photo becomes this question's reference picture. Question files go to Import; a PDF or Word worksheet becomes a set on Questions."
         } else {
-            "Question files go to Import. Worksheets (PDF, Word, photos) go to Convert."
+            "Question files go to Import. A worksheet (PDF, Word, photos) becomes a set on Questions."
         };
         painter.text(rect.center() + egui::vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, where_to,
             egui::FontId::proportional(15.0), theme::muted_col());
@@ -580,6 +580,16 @@ impl App {
                 }
             }
             "paste" => raw.events.push(egui::Event::Paste(arg.replace("\\n", "\n"))),
+            // drop:/abs/path = the file dropped on the window, routed as a real drop is.
+            #[cfg(not(target_arch = "wasm32"))]
+            "drop" => {
+                let path = std::path::Path::new(arg);
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match std::fs::read(path) {
+                    Ok(bytes) => self.open_import_bytes(&name, bytes),
+                    Err(error) => eprintln!("qa drop {arg}: {error}"),
+                }
+            }
             // wheel:x,y,dy = hover at x,y and turn the mouse wheel by dy points (negative scrolls down)
             "wheel" => {
                 let v: Vec<f32> = arg.split(',').filter_map(|t| t.trim().parse().ok()).collect();

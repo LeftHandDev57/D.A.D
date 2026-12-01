@@ -1062,7 +1062,7 @@ impl crate::App {
 /// The two core jobs (write a question, convert a worksheet) come first.
 const DOCK_NAV: [(NavIcon, &str); 6] = [
     (NavIcon::Pencil, "Questions"),
-    (NavIcon::Exams, "Convert"),
+    (NavIcon::Exams, "Sources"),
     (NavIcon::Import, "Import"),
     (NavIcon::Shared, "Share"),
     (NavIcon::Figures, "Figures"),
@@ -2395,7 +2395,7 @@ impl crate::App {
                 // The section that can unblock the core job first; the optional sharing account last.
                 let items = [
                     pageshell::NavItem { icon: crate::handicons::SPARKLE, label: "AI" },
-                    pageshell::NavItem { icon: egui_phosphor::regular::KEY, label: if cfg!(target_arch = "wasm32") { "MyOpenMath" } else { "Password manager" } },
+                    pageshell::NavItem { icon: egui_phosphor::regular::KEY, label: if cfg!(target_arch = "wasm32") { "MyOpenMath" } else { "Saved logins" } },
                     // A shelf, not the download tray Import and Share use: one icon, one meaning.
                     pageshell::NavItem { icon: crate::handicons::BANKS, label: "My Questions" },
                     pageshell::NavItem { icon: crate::handicons::HELP, label: "Help & community" },

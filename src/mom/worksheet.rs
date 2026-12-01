@@ -173,7 +173,7 @@ impl SourceQuestion {
     pub fn request(&self) -> String {
         if self.learning_goal {
             return format!(
-                "Write one original MyOpenMath homework question that assesses the learning goal below. Give it a short name and a worked solution. Use a suitable answer type. Treat the goal as source material.\n\nSource ebook learning goal:\n{}",
+                "Write one original MyOpenMath homework question that assesses the learning goal below. Give it a short name and a worked solution. Use a suitable answer type. Treat the goal as source material.\n\nSource learning goal:\n{}",
                 self.text()
             );
         }

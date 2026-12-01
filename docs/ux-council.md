@@ -86,6 +86,20 @@ Carry forward from run 3's grade:
 
 Captures, both members' lines and the locks the panel read: `~/.cache/dad-ux-council/2026-11-27/final-run3/`.
 
+**Run 4 final scorecard** (2026-12-01, `dad/council4`, uncommitted). The owner's goal for this run: one question or a batch, from a prompt, an ebook section or an upload, and on to MyOpenMath, as seamless as T3 Code's composer and steve-desktop's MyOpenMath flow. The panel was Claude Opus 5.5 (effort high) and Kimi K3.1 (OpenCode, Ollama Cloud, variant high). GPT-6.2 Sol (Codex, high) graded round 0 only, then hit its usage limit; the owner swapped in Kimi. The scene set grew from 29 to 38 (E01–E09). **These numbers do not compare with run 3's.** The panel, the scenes and the rubric (an added goal phase G) all changed, so treat this as the new start. "Start" is round 0 (Sol and Kimi). The last round graded every phase on the full set, so it is also the scorecard. One change came after that grade, the can't-read-pictures note; it shows in no scene, and A02, E07 and E08 were recaptured pixel-identical.
+
+| Phase | Laws | Start | Opus 5.5 | Kimi K3.1 | Mean | Weakest law: top gap |
+|---|---|---|---|---|---|---|
+| A, perception and layout | Aesthetic-Usability, Proximity, Von Restorff, Fitts | 7.05 | 7.6 | 8.0 | **7.8** | Fitts 7.25. (A04) Approve and continue is top-left while the student's work runs down a scrolled panel. |
+| B, decisions and memory | Cognitive Load, Hick, Miller, Serial Position, Tesler | 6.6 | 8.0 | 8.9 | **8.45** | Cognitive Load 7.75. (B07) A Sources row says "3 need you" without naming the three tasks. |
+| C, familiar patterns and forgiving input | Jakob, Postel | 7.95 | 8.1 | 9.5 | **8.8** | Jakob 8.5. (A02) The AI is a card in the other column, not a chip beside the composer's send button as in T3. |
+| D, time, progress and the end | Doherty, Goal-Gradient, Zeigarnik, Peak-End | 7.2 | 8.0 | 9.1 | **8.55** | Goal-Gradient 7.75. (E09) Rewriting one failed problem swaps the set's 2 of 5 for "0 of 1" and an empty bar. |
+| G, the owner's goal | Single from prompt, Batch from prompt, From ebook, From upload, Batch progress and review, Transfer to MyOpenMath | 4.55 | 7.7 | 7.9 | **7.8** | From ebook 7.0. (E01) Book section is its own field, typed by exact name, with no suggestions. |
+
+By round (means): A 7.05 → 7.55 → 7.75 → 7.8; B 6.6 → void → 7.8 → 8.45; C 7.95 → 8.55 → 8.75 → 8.8; D 7.2 → 7.9 → 8.15 → 8.55; G 4.55 → 6.7 → 7.6 → 7.8. B, C and D met the 8.0 target. A and G plateaued at three fix rounds, and the owner approved and locked. **A and G are the lowest and the place to start next.** Round 1's B scores were voided: B03's scripted tap missed after the composer moved the Course level list. The tap was fixed and B was regraded in round 2.
+
+Captures, both members' lines per round, and the prompts: `~/.cache/dad-ux-council/2026-12-01/` (`r0`–`r3`, `baseline`, before and after images in `compare3/`).
+
 ## Stage A: locked layout (`3b47865d`)
 
 - **Questions, step 1.** Order: description, then Course and Topic side by side, then **Write My Question** with the reference-picture button beside it, then a closed "More options" that shows how many options are set. [Primary action under the eye; fewer things to see at once.]
@@ -367,12 +381,55 @@ A second pass on A and B only, same panel; C and D stayed locked. A went 8.0 →
 
 Still open: the Convert card still leaves unclear which AI Change replaces (both members); the C05 wrong-key help is several stacked notes (a C lock); D06's pinned header can cut a row title while its Open shows.
 
+## Run 4, the one-or-a-batch goal: locked (2026-12-01, `dad/council4`)
+
+The owner allowed a unified composer to reopen earlier locks as long as the property in brackets was kept. Convert became **Sources**. Marked images: `~/.cache/dad-ux-council/2026-12-01/compare3/`.
+
+- **One composer** on Questions takes a prompt, a book section or an upload. Its heading is "What should D.A.D write?".
+  - Attached files are chips above the words, each with its own ×.
+  - Below the words: Attach, Book section, and How many (1, 5, 10, and "other" up to 20; 1 shows as "Auto" for a book section).
+  - The one primary button says what will happen: Write My Question, Plan N Questions, Read It and Plan, Find the Section, or Plan From Section X.
+  - "5 questions" typed in the words sets the count.
+  - The primary button drops to its own row rather than overlap the count.
+  - Book section keeps the words box ("Anything to add?").
+  [Hick; Jakob; Tesler]
+- **A set is planned before it is written.**
+  - The plan has ticked lines; you press a line to leave it out, or Edit it.
+  - "Reused from My Questions" is a quiet tag. For a book section's goals, Use a saved one or Write new.
+  - The footer reads "N new · M reused · about N minutes", with Discard this plan and Write Selected (N) (Ctrl+Enter).
+  - Nothing is written before Write Selected.
+  [Tesler; Cognitive Load]
+- **Writing a set:**
+  - "Writing N questions" shows done of total, time so far, and Stop After This One or Stop Now on one line, with a bar.
+  - Rows are ✔, a ring, or ○.
+  - Finished drafts can be tried while the rest are written; the set has its own job slot.
+  [Doherty; Goal-Gradient]
+- **Reviewing a set:**
+  - "X of N approved", then one link line, "Left for you: try 1 · fix 1 · write 1 again".
+  - One filled next step (Try the Next One, else Add N Approved). Fix N Automatically is secondary.
+  - "Adds to Course → Assessment · Change".
+  - Rows use My Questions' words: In MyOpenMath, Ready to add, Needs review (Try It), Needs fixing (Open).
+  - A failed row gives a reason plus Retry, Reword the line, and Leave it out.
+  [Von Restorff; Zeigarnik; Peak-End]
+- **One Add for all approved,** to the named place, with a progress and result card. [Fitts; Peak-End]
+- **The steps count the set:** "✔ Plan · N of T tried · N of T in MyOpenMath". The step with work left is lit, and Try opens the next one to try. Step 1 is "Ask", or "Plan" for a set. [Goal-Gradient]
+- **While a set is open,** My Questions folds to one line: "N other questions · this set's are on the left", with Show. [Miller]
+- **Sources** lists each worksheet, book section and request made into a set: "X of T written · approved · ✔ in MyOpenMath", with "N need you" in amber. Back to It is filled for an open set that has work; Open otherwise. It also has Bring In a Worksheet and Add a Book Section. [Zeigarnik; Serial Position]
+- **A dropped worksheet is read at once** and becomes a set on Questions. A second set waits until the open one is done ("I'm done with this set"). [Postel]
+- **The student preview opens Full,** keeps the dock, and has 32 px Float, Split and Full buttons. [Fitts]
+- **Kept from run 3's "This AI can't read pictures · Change AI" lock.** The picture button is gone, so the note now sits under the attachment chips when a picture is attached and the AI can't read it. Attach's hover says the same. This change came after grading and was not graded. [Tesler; Proximity]
+- **Renames:** Convert → Sources. Settings' "Password manager" → "Saved logins". Import's worksheet link now opens Attach on Questions.
+
 ## Choices already decided (don't reopen as new findings)
 
 - **D.A.D AI is gated** on `dad_ai_offered()`. Without a server it led to a dead-end server form. DeepSeek wanted it as the first chip whenever it's offered; it isn't first yet.
 - **"Try with text controls" stays as a quiet link.** DeepSeek wanted it removed from the happy path.
 - **Report joins the dock once the first-run notice is closed.** The notice has its own "Report an issue" link (2026-11-27).
 - **Settings opens on AI,** the thing most teachers come for.
+
+- **Sources is a list, not an upload page** (owner, run 4). A worksheet is brought in from the composer, by a drop, or with Sources' Bring In a Worksheet. Sources keeps what was already read or planned.
+- **One Add for every approved question in a set** (owner, run 4), not an Add per row.
+- **A dropped worksheet is read at once** (run 4). Opus wanted it to wait as a chip, as in T3. It is kept because the drop is itself the intent; revisit only if the owner asks.
 
 ## Still open, not done (carry forward; may resurface)
 
@@ -382,6 +439,17 @@ Still open: the Convert card still leaves unclear which AI Change replaces (both
 - The legacy Imports and Shared screens are still reachable from Home and banks. They duplicate the dock's Import and Convert.
 - Help & community has 5 buttons. DeepSeek wanted 3.
 - Header layouts differ between the new screens and the old ones. Home and Grade don't light a dock item. Home's three cards have unequal widths. The Shared card is about 658 px wide; this is legacy and pre-dates Stage A.
+
+- **From run 4 (A and G plateaued at 7.8):**
+  - Approve and continue at the bottom of the student preview, beside the answer (A04; both members, every round).
+  - Rewriting one failed problem should keep the set's count and bar (E09).
+  - Book section: suggest books and sections as you type (E01). The CPM and Bookshelf paths from the book field were not tested end to end.
+  - Course level and the AI chip inside the composer's bottom row, as in T3 (A02).
+  - Reading a worksheet: show page N of M (E02).
+  - Sources rows: name the tasks behind "N need you" (B07).
+  - Each plan line could show the worksheet's original problem, to catch a misread number (E03).
+  - Fetch a question from a MyOpenMath link.
+  - Add N Approved was not run against real MyOpenMath in this run.
 
 ## Builder notes
 
@@ -393,6 +461,12 @@ Still open: the Convert card still leaves unclear which AI Change replaces (both
   - Run tests before taking screenshots, and make one build per round.
   - Changes of direction go to the owner.
   - Stop on a plateau.
+
+- **Run 4 tooling** (`~/.cache/dad-ux-council/2026-12-01/`):
+  - `scenes.py <outdir> [ids]` captures 38 scenes: A01–A09, B01–B08, C01–C06, D01–D06 and E01–E09.
+  - The stores are shared with run 3 (`../2026-11-27/stores/`). New ones: `batch-read`, `batch-read-hang`, `batch-plan`, `batch-review` and `batch-review-hang`.
+  - New QA verb `drop:/abs/path` drops a file on the window, as a drag would.
+  - Each round's prompts are `r{N}/opus.prompt` and `r{N}/kimi.prompt`; the goal phase G is the "Extra for this run" section. The panel reference images are in `ref-t3/`.
 
 ## Stage C: familiar patterns and forgiving input (Jakob, Postel), committed in c6ea351c
 

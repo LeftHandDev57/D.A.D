@@ -255,8 +255,11 @@ fn import_questions(ui: &mut Ui, st: &mut State) {
         "Bring in MyOpenMath question code, a D.A.D package from another teacher, or your own backup.");
     // A worksheet is the other "bring it in" job, and it has its own place: say so before the picker
     // refuses the file.
-    if crate::kit::link(ui, "Have a worksheet (PDF, Word or a photo)? Use Convert instead.", true).clicked() {
-        request_destination(ui.ctx(), Destination::Convert);
+    if crate::kit::link(ui, "Have a worksheet (PDF, Word or a photo)? Attach it in Questions to make a set.", true).clicked() {
+        st.tool_page = None;
+        st.worksheet_mode = false;
+        st.attach_now = true;
+        request_destination(ui.ctx(), Destination::Questions);
     }
     ui.add_space(12.0);
     // The page's column: the quiet bar and the clickable More below cue, as on Questions.
@@ -369,7 +372,7 @@ fn import_questions(ui: &mut Ui, st: &mut State) {
                           "2. Copy its Common Control box and paste it in the box above, in place of the link.",
                           "3. D.A.D then shows a second box for its Question Text."]
                     } else {
-                        &["If it's a worksheet: save or print it as a PDF and drop the PDF on Convert.",
+                        &["If it's a worksheet: save or print it as a PDF and drop the PDF on Questions.",
                           "If it's MyOpenMath question code: copy the code itself and paste it above, in place of the link."]
                     };
                     for step in steps { ui.add(egui::Label::new(theme::muted(*step).size(13.0)).wrap()); }
@@ -428,6 +431,8 @@ fn start_new_question(st: &mut State) {
     st.add_elsewhere = false;
     // "New" means a blank description; course, topic and question options stay picked.
     st.form.topic_text.clear();
+    st.compose_count = None;
+    st.worksheet_files.clear();
     st.step = Step::Describe;
     st.worksheet_mode = false;
     st.current = None;
@@ -621,6 +626,138 @@ fn share_status(s: &Saved, published: &std::collections::HashSet<String>) -> (&'
     else { (saved_status(s), theme::on_attention()) }
 }
 
+/// One set brought in (a worksheet, a book section, a request for several): what Sources lists.
+struct SourceSet {
+    id: String,
+    title: String,
+    written: usize,
+    approved: usize,
+    added: usize,
+    waiting: usize,
+    /// Drafts still to try or fix, and problems not written: what the teacher still has to do.
+    need: usize,
+    open: bool,
+    newest: u64,
+}
+
+fn source_sets(st: &State, published: &std::collections::HashSet<String>) -> Vec<SourceSet> {
+    let mut sets: Vec<SourceSet> = Vec::new();
+    if let Some(batch) = &st.library.worksheet {
+        sets.push(SourceSet {
+            id: batch.id.clone(),
+            title: if batch.title.is_empty() { batch.pending.first().map(|p| source_name(&p.source.location)).unwrap_or_default() } else { batch.title.clone() },
+            written: 0, approved: 0, added: 0, waiting: batch.pending.len() + batch.failures.len(),
+            need: batch.pending.iter().filter(|p| !p.skip).count() + batch.failures.len(), open: true, newest: u64::MAX,
+        });
+    }
+    for q in &st.library.questions {
+        let Some(origin) = &q.worksheet_origin else { continue };
+        let set = match sets.iter_mut().position(|set| set.id == origin.batch) {
+            Some(i) => &mut sets[i],
+            None => {
+                let title = q.worksheet_source.as_deref().map(source_name)
+                    .map(|t| if t == "Your request" { "Your request".to_string() } else { t })
+                    .unwrap_or_else(|| "A worksheet".into());
+                sets.push(SourceSet { id: origin.batch.clone(), title, written: 0, approved: 0, added: 0, waiting: 0, need: 0, open: false, newest: 0 });
+                sets.last_mut().unwrap()
+            }
+        };
+        set.written += 1;
+        set.approved += usize::from(q.reviewed || published.contains(&q.id));
+        set.added += usize::from(published.contains(&q.id));
+        set.need += usize::from(!q.reviewed && !published.contains(&q.id));
+        if !set.open { set.newest = set.newest.max(q.saved_at); }
+    }
+    sets.sort_by_key(|set| std::cmp::Reverse(set.newest));
+    sets
+}
+
+/// Sources: the worksheets, book sections and requests that made a set, newest first, each with
+/// how far along it is. Bringing a new one in happens in the Questions box (or a drop anywhere).
+fn sources_page(ui: &mut Ui, st: &mut State) {
+    pageshell::title(ui, "", "Sources",
+        "The worksheets, book sections and requests you made sets from. Open one to keep going, or bring in a new one.");
+    ui.add_space(12.0);
+    if st.published.is_none() { st.published = Some(published_ids()); }
+    let published = st.published.clone().unwrap_or_default();
+    let sets = source_sets(st, &published);
+    let mut open: Option<(String, String)> = None;
+    let mut bring = false;
+    let mut bring_book = false;
+    column(ui, "mom_sources_page", |ui| {
+        pageshell::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let has_open_work = sets.iter().any(|set| set.open && set.need > 0);
+                bring = if !has_open_work { pageshell::primary(ui, "Bring In a Worksheet").clicked() } else { crate::kit::secondary(ui, "Bring In a Worksheet", 36.0).clicked() };
+                bring_book = crate::kit::secondary(ui, "Add a Book Section", 36.0).clicked();
+                ui.label(theme::muted("or drop a worksheet on this window").size(12.5));
+            });
+            if sets.is_empty() {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(theme::muted("Nothing here yet. Worksheets and book sections you make questions from are kept here, with how many are written, approved and in MyOpenMath.").size(13.0)).wrap());
+                return;
+            }
+            for set in &sets {
+                ui.push_id(&set.id, |ui| {
+                    ui.add(egui::Separator::default().spacing(14.0));
+                    ui.horizontal(|ui| {
+                        let icon = if set.title.starts_with('“') || set.title == "Your request" { egui_phosphor::regular::CHAT_TEXT }
+                            else if [".pdf", ".docx", ".txt", ".png", ".jpg", ".jpeg"].iter().any(|e| set.title.to_ascii_lowercase().contains(e)) { egui_phosphor::regular::FILE_TEXT }
+                            else { egui_phosphor::regular::BOOK_OPEN };
+                        ui.label(RichText::new(icon).size(18.0).color(theme::accent_col()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if set.open { "Back to It" } else { "Open" };
+                            // The set with work left is the one thing to do here.
+                            let pressed = if set.open && set.need > 0 { pageshell::primary(ui, label).clicked() } else { crate::kit::secondary(ui, label, 32.0).clicked() };
+                            if pressed { open = Some((set.id.clone(), set.title.clone())); }
+                            if set.need > 0 { ui.label(RichText::new(format!("{} need{} you", set.need, if set.need == 1 { "s" } else { "" })).size(12.5).color(theme::on_attention())); }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.add(egui::Label::new(theme::strong(&set.title).size(14.5)).truncate());
+                                    // One line in the set's terms: written of all, approved, in MyOpenMath.
+                                    let total = set.written + set.waiting;
+                                    let mut parts = vec![format!("{} of {total} written", set.written)];
+                                    if set.approved > 0 { parts.push(format!("{} approved", set.approved)); }
+                                    if set.added > 0 { parts.push(format!("✔ {} in MyOpenMath", set.added)); }
+                                    ui.label(theme::muted(parts.join(" · ")).size(12.5));
+                                });
+                            });
+                        });
+                    });
+                });
+            }
+        });
+    });
+    if bring || bring_book {
+        st.tool_page = None;
+        st.worksheet_mode = false;
+        st.step = Step::Describe;
+        st.attach_now = bring;
+        if bring_book { st.compose_book = true; st.focus_book = true; }
+        request_destination(ui.ctx(), Destination::Questions);
+    }
+    if let Some((id, title)) = open {
+        let active = st.library.worksheet.as_ref().map(|b| (b.id.clone(), !b.pending.is_empty() || !b.failures.is_empty()));
+        match active {
+            Some((active_id, _)) if active_id == id => {}
+            Some((_, true)) => {
+                st.error = Some("Another set still has questions not written. Finish or close it first.".into());
+            }
+            _ => {
+                st.library.worksheet = Some(WorksheetBatch { id, title, pending: Vec::new(), notes: Vec::new(), failures: Vec::new() });
+                save_worksheet(st);
+            }
+        }
+        if st.error.is_none() || st.library.worksheet.is_some() {
+            // Straight to the set: a Questions request would put the page back on the box.
+            st.tool_page = None;
+            st.worksheet_mode = true;
+            st.step = Step::Describe;
+            st.current = None;
+        }
+    }
+}
+
 fn share_questions(ui: &mut Ui, st: &mut State) {
     pageshell::title(ui, "", "Share MyOpenMath questions",
         "Download a D.A.D package another teacher can import with Import.");
@@ -791,6 +928,9 @@ enum Outcome {
     Assessments(u64, Result<Vec<crate::mom::poster::Assessment>, String>),
     #[cfg(not(target_arch = "wasm32"))]
     Posted { result: Result<crate::mom::poster::Added, String>, preview: bool },
+    /// "Add N approved questions": each question's name and what happened to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    BatchPosted(Result<Vec<(String, Result<crate::mom::poster::Added, String>)>, String>),
 }
 
 #[derive(Default)]
@@ -834,6 +974,9 @@ struct WorksheetOrigin {
 struct WorksheetProblem {
     source: worksheet::SourceQuestion,
     origin: WorksheetOrigin,
+    /// Unticked in the plan: kept, but not written by Write Selected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skip: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -857,6 +1000,10 @@ struct ProposalBankPicker {
 #[derive(Serialize, Deserialize)]
 struct WorksheetBatch {
     id: String,
+    /// Where the set came from, as the teacher would name it: the file, the book section, or
+    /// their own request in quotes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    title: String,
     pending: Vec<WorksheetProblem>,
     notes: Vec<String>,
     failures: Vec<WorksheetFailure>,
@@ -997,6 +1144,38 @@ struct State {
     ai_card_key: String,
     /// "Sign In to D.A.D" was pressed in the AI card: the app opens the Account window.
     open_account: bool,
+    /// The "How many" choice in the composer, when the teacher picked one (else the request's own
+    /// count, else 1).
+    compose_count: Option<usize>,
+    /// The composer's book-section field is open.
+    compose_book: bool,
+    /// The name the next set will carry (a file, a section, or the request), until it is read.
+    batch_title: Option<String>,
+    /// When the set being written started (egui time, seconds).
+    batch_started: f64,
+    /// How many of the set were written before this run of Write Selected.
+    batch_written_before: usize,
+    /// The question numbers this run of the set is writing, in order.
+    batch_run: Vec<usize>,
+    /// "Discard this plan" was pressed and waits for its confirm.
+    confirm_discard_plan: bool,
+    /// What the last "Add N approved" did, said under the batch.
+    batch_add_note: Option<(String, bool)>,
+    /// The composer's Attach was pressed somewhere else (Sources): open the picker on Questions.
+    attach_now: bool,
+    /// A book section's learning objectives are being read to plan from at once.
+    goals_to_plan: Option<String>,
+    /// A worksheet was just dropped: read it into a plan on the next frame.
+    read_dropped: bool,
+    /// The book-section field was just opened: put the cursor in it.
+    focus_book: bool,
+    /// The teacher opened My Questions in full while a set is open.
+    show_library_with_set: bool,
+    /// Writing a set runs as its own job beside `job`, so a finished draft can be tried (its
+    /// preview and checks use `job`) while the rest are still being written.
+    batch_job: Arc<Mutex<Job>>,
+    /// A step pill was pressed on an open set: 1 try the next one.
+    batch_jump: Option<u8>,
 }
 
 /// An AI picked in the "Your AI" card.
@@ -1015,10 +1194,12 @@ pub(crate) fn browser_workspace_open() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn browser_workspace_full() -> bool {
-    use crate::mom::desktop_browser::Layout;
+    use crate::mom::desktop_browser::{Layout, Surface};
     ST.with(|state| {
         let state = state.borrow();
-        state.browser.surface().is_some() && state.browser.layout() == Layout::Full
+        // Trying a question as a student keeps the dock: it is a step of the Questions page, and
+        // the teacher should still see where they are.
+        state.browser.surface().is_some_and(|s| s != Surface::Student) && state.browser.layout() == Layout::Full
     })
 }
 
@@ -1055,6 +1236,10 @@ pub fn job_label() -> Option<(usize, &'static str)> {
 }
 
 fn job_label_of(st: &State) -> Option<(usize, &'static str)> {
+    // A set being written says so when nothing else is running.
+    if !busy(st) && let Ok(batch) = st.batch_job.lock() && batch.busy {
+        return Some((0, if batch.what == "Repairing worksheet" { "Fixing…" } else { "Writing…" }));
+    }
     let job = st.job.lock().ok()?;
     // Finished while the teacher was elsewhere (collected or still waiting to be): say so until
     // they are back on Questions.
@@ -1066,10 +1251,11 @@ fn job_label_of(st: &State) -> Option<(usize, &'static str)> {
         "Writing" => (0, "Writing…"),
         "Revising" => (0, "Rewriting…"),
         "MyOpenMath" => (0, "Adding…"),
-        // A worksheet job lives on Convert, so its word goes there.
-        "Reading worksheet" => (1, "Reading…"),
-        "Converting worksheet" => (1, "Converting…"),
-        "Repairing worksheet" => (1, "Repairing…"),
+        // A set lives on Questions now, so its word goes there too.
+        "Reading worksheet" | "Reading ebook section" => (0, "Reading…"),
+        "Planning questions" | "Planning assignment from ebook" => (0, "Planning…"),
+        "Converting worksheet" => (0, "Writing…"),
+        "Repairing worksheet" => (0, "Fixing…"),
         _ => (0, "Working…"),
     })
 }
@@ -1104,7 +1290,7 @@ pub fn take_dropped_picture(name: &str, bytes: &[u8], reads_pictures: bool) -> b
             Ok(png) => {
                 st.topic_image = Some(PickedFile { name: name.into(), bytes: png });
                 st.topic_image_error = None;
-                st.topic_image_note = Some("Added as this question's picture. To turn a worksheet photo into questions, use Convert.".into());
+                st.topic_image_note = Some("Added as this question's picture. To make a set from a worksheet photo, press Read it as a worksheet.".into());
             }
             Err(error) => st.topic_image_error = Some(error),
         }
@@ -1120,8 +1306,15 @@ pub fn open_worksheet(name: &str, bytes: Vec<u8>) {
         state.browser.close();
         state.worksheet_files.push(PickedFile { name: name.into(), bytes });
         state.tool_page = None;
-        state.worksheet_mode = true;
         if !busy(&state) { state.step = Step::Describe; }
+        // A drop is a request: read it into a plan now (the composer's button would say the same).
+        // With a set already open, it waits as a chip in the composer instead.
+        let open_set = state.library.worksheet.as_ref().is_some_and(|b| !b.pending.is_empty() || !b.failures.is_empty());
+        state.read_dropped = !busy(&state) && !open_set;
+        if open_set {
+            state.worksheet_mode = false;
+            state.error = Some("A set is still open. Close it in Sources (or press I'm done with this set) to read this file.".into());
+        }
     });
 }
 
@@ -1188,9 +1381,7 @@ impl crate::App {
             }
         }
         collect(&mut st);
-        let destination = st.tool_page.unwrap_or_else(|| {
-            if st.step == Step::Describe && st.worksheet_mode { Destination::Convert } else { Destination::Questions }
-        });
+        let destination = st.tool_page.unwrap_or(Destination::Questions);
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("dad_destination_active"), destination));
         let cfg = crate::ai::AiCfg::from(&self.settings);
         // Asked once: until the teacher picks an AI (or keeps the one set up), the card stays open.
@@ -1218,7 +1409,8 @@ impl crate::App {
             st.browser.close();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let browser_full = st.browser.surface().is_some()
+        // The student preview keeps the dock even when it fills the page (see `browser_workspace_full`).
+        let browser_full = st.browser.surface().is_some_and(|s| s != crate::mom::desktop_browser::Surface::Student)
             && st.browser.layout() == crate::mom::desktop_browser::Layout::Full;
         #[cfg(target_arch = "wasm32")]
         let browser_full = false;
@@ -1278,19 +1470,10 @@ fn question_workspace(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &cr
         });
         // Only jobs a page swap would break hold Convert back; a quick check lets it through.
         // A worksheet job lives on Convert, so Convert always opens to it.
-        let working = busy(st) && st.job.lock().map(|j| matches!(j.what, "Writing" | "Revising" | "MyOpenMath")).unwrap_or(false);
         match requested {
             Some(Destination::Import | Destination::Share) => st.tool_page = requested,
-            Some(Destination::Convert) if working => {
-                st.tool_page = None;
-                st.wait_note = Some("Convert is free once this is done. Press Stop to go now.".into());
-            }
-            Some(Destination::Convert) => {
-                st.tool_page = None;
-                st.worksheet_mode = true;
-                st.step = Step::Describe;
-                st.scroll_to_question = true;
-            }
+            // Sources is a list of what was brought in: it opens over any job, as Import does.
+            Some(Destination::Convert) => st.tool_page = requested,
             Some(Destination::Questions) => {
                 st.tool_page = None;
                 if st.step == Step::Describe { st.worksheet_mode = false; }
@@ -1298,9 +1481,17 @@ fn question_workspace(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &cr
             None => {}
         }
     }
+    if std::mem::take(&mut st.read_dropped) && !st.worksheet_files.is_empty() && !busy(st) && ai_ready(cfg) {
+        st.batch_title = Some(st.worksheet_files.iter().map(|file| file.name.clone()).collect::<Vec<_>>().join(", "));
+        st.worksheet_mode = true;
+        st.compose_book = false;
+        let cfg = worksheet_ai(cfg);
+        read_worksheet(st, ctx, &cfg, None);
+    }
     match st.tool_page {
         Some(Destination::Import) => { import_questions(ui, st); return; }
         Some(Destination::Share) => { share_questions(ui, st); return; }
+        Some(Destination::Convert) => { sources_page(ui, st); return; }
         _ => {}
     }
     page(ui, ctx, st, cfg, chosen);
@@ -1313,6 +1504,9 @@ fn collect(st: &mut State) {
         (std::mem::take(&mut j.log), std::mem::take(&mut j.outcomes))
     };
     st.log.extend(log);
+    for outcome in outcomes { take(st, outcome); }
+    // The set's own job: its log lines are only progress, its outcomes are drafts.
+    let outcomes = st.batch_job.lock().map(|mut j| { j.log.clear(); std::mem::take(&mut j.outcomes) }).unwrap_or_default();
     for outcome in outcomes { take(st, outcome); }
 }
 
@@ -1328,6 +1522,8 @@ fn take(st: &mut State, outcome: Outcome) {
         }
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::Courses(r) => autoadd::courses_in(st, r),
+        #[cfg(not(target_arch = "wasm32"))]
+        Outcome::BatchPosted(r) => autoadd::batch_posted(st, r),
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::Assessments(cid, r) => autoadd::assessments_in(st, cid, r),
         #[cfg(not(target_arch = "wasm32"))]
@@ -1393,11 +1589,19 @@ fn take(st: &mut State, outcome: Outcome) {
             let pending: Vec<_> = questions.into_iter().enumerate().map(|(index, mut source)| WorksheetProblem {
                 origin: WorksheetOrigin { batch: id.clone(), number: index + 1, original: source.original.take() },
                 source,
+                skip: false,
             }).collect();
             if pending.is_empty() && notes.is_empty() {
                 notes.push("No problems were found in this worksheet.".into());
             }
-            st.library.worksheet = Some(WorksheetBatch { id, pending, notes, failures: Vec::new() });
+            let title = st.batch_title.take().unwrap_or_else(|| pending.first()
+                .map(|problem| source_name(&problem.source.location)).unwrap_or_default());
+            st.library.worksheet = Some(WorksheetBatch { id, title, pending, notes, failures: Vec::new() });
+            // A set opens on Questions, as its plan: the same page whatever it came from.
+            st.worksheet_mode = true;
+            st.step = Step::Describe;
+            st.confirm_discard_plan = false;
+            st.batch_add_note = None;
             // The files were kept chosen while reading (so Stop leaves them); a finished read clears them, a failed one keeps them.
             st.worksheet_files = retry_files;
             save_worksheet(st);
@@ -1445,8 +1649,16 @@ fn take(st: &mut State, outcome: Outcome) {
         }
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookGoals(result) => match result {
+            // Found from the composer's book field: the objectives are the plan, straight away.
+            Ok(goals) if st.goals_to_plan.is_some() => {
+                let location = st.goals_to_plan.take().unwrap_or_default();
+                let questions = goals.into_iter().map(|text| worksheet::SourceQuestion {
+                    location: location.clone(), text, original: None, learning_goal: true, reuse_source: None,
+                }).collect();
+                take(st, Outcome::WorksheetRead { questions, notes: Vec::new(), retry_files: Vec::new() });
+            }
             Ok(goals) => st.ebook_text = goals.join("\n"),
-            Err(error) => st.error = Some(error),
+            Err(error) => { st.goals_to_plan = None; st.worksheet_mode = false; st.error = Some(error); }
         },
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookOpened(result) => st.error = result.err(),
@@ -1482,7 +1694,11 @@ fn take(st: &mut State, outcome: Outcome) {
                 } else { Vec::new() };
                 take(st, Outcome::WorksheetRead { questions, notes, retry_files: Vec::new() });
             }
-            Err(error) => st.error = Some(error),
+            Err(error) => {
+                st.batch_title = None;
+                if st.library.worksheet.is_none() { st.worksheet_mode = false; }
+                st.error = Some(error);
+            }
         },
         Outcome::Tested { source, saved_id, result, then_save } => {
             let Some(c) = st.current.as_mut().filter(|c| c.saved_id == saved_id && c.q.emit() == source) else {
@@ -1564,6 +1780,31 @@ fn take(st: &mut State, outcome: Outcome) {
 
 fn busy(st: &State) -> bool {
     st.job.lock().map(|j| j.busy).unwrap_or(false)
+}
+
+/// A set is being written (or repaired) in the background.
+fn batch_busy(st: &State) -> bool {
+    st.batch_job.lock().map(|j| j.busy).unwrap_or(false)
+}
+
+/// Start a set's job on its own slot: the main job (a preview, a check, an add) is left alone.
+fn start_batch(st: &mut State, what: &'static str) -> Arc<Mutex<Job>> {
+    if let Ok(mut j) = st.batch_job.lock() {
+        j.busy = true;
+        j.generation += 1;
+        j.what = what;
+        j.pause_after_current = false;
+        j.log.clear();
+    }
+    st.batch_job.clone()
+}
+
+fn stop_batch(st: &mut State) {
+    if let Ok(mut j) = st.batch_job.lock() {
+        j.busy = false;
+        j.generation += 1;
+        j.log.clear();
+    }
 }
 
 /// Run `f` in the background: a thread on the desktop, a task in the browser.
@@ -1738,9 +1979,9 @@ async fn repair_worksheet_question(
 fn start_repair_worksheet_drafts(
     st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, drafts: Vec<Saved>,
 ) {
-    if drafts.is_empty() || busy(st) { return; }
+    if drafts.is_empty() || batch_busy(st) { return; }
     st.log.clear();
-    let job = start(st, "Repairing worksheet");
+    let job = start_batch(st, "Repairing worksheet");
     let mut engine = HttpEngine { base: st.engine.clone() };
     let (ctx, cfg) = (ctx.clone(), worksheet_ai(cfg));
     run_bg(async move {
@@ -1774,6 +2015,7 @@ fn read_worksheet(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, e
     st.current = None;
     st.preview_html = None;
     st.log.clear();
+    st.batch_started = ctx.input(|i| i.time);
     let job = start(st, "Reading worksheet");
     // Kept chosen: a stopped read leaves the files ready to read again.
     st.worksheet_files = files.clone();
@@ -1798,9 +2040,15 @@ fn convert_worksheet(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
         st.library.questions.iter().filter(|q| q.worksheet_origin.as_ref().is_some_and(|o| o.batch == b.id)).count() + b.pending.len() + b.failures.len()
     }).max(questions.len());
     st.log.clear();
-    let job = start(st, "Converting worksheet");
+    if batch_busy(st) { return; }
+    st.batch_run = questions.iter().map(|q| q.origin.number).collect();
+    let course = st.form.course.and_then(|i| COURSES.get(i)).map(|c| c.0);
+    let job = start_batch(st, "Converting worksheet");
+    let generation = job.lock().map(|j| j.generation).unwrap_or(0);
     let (engine, cfg, ctx) = (st.engine.clone(), cfg.clone(), ctx.clone());
     run_bg(async move {
+        // Stop Now bumps the job's number: this run then drops what it was writing and ends quietly.
+        let stopped = || job.lock().map(|j| j.generation != generation).unwrap_or(true);
         let progress = |line| {
             if let Ok(mut j) = job.lock() { j.log.push(line); }
             ctx.request_repaint();
@@ -1808,9 +2056,10 @@ fn convert_worksheet(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
         let mut chat = ModelChat { cfg: &cfg, tools: false, reference_image: None, video_help: None };
         let mut engine = HttpEngine { base: engine };
         for question in questions {
-            if job.lock().is_ok_and(|job| job.pause_after_current) { break; }
+            if stopped() || job.lock().is_ok_and(|job| job.pause_after_current) { break; }
             progress(format!("Converting and checking problem {} of {batch_total}…", question.origin.number));
-            let request = question.source.request();
+            let mut request = question.source.request();
+            if let Some(course) = course { request.push_str(&format!("\n\nCourse level: {course}")); }
             let (run, out_of_credit) = if let Some(source) = &question.source.reuse_source {
                 let run = repair_worksheet_question(&cfg, &mut engine, &request, source, |line| {
                     progress(format!("Problem {} of {batch_total} · {line}", question.origin.number));
@@ -1848,10 +2097,12 @@ fn convert_worksheet(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
                     .unwrap_or_else(|| "The AI did not produce a MyOpenMath question.".into());
                 Err(WorksheetFailure { problem: question, error })
             };
+            if stopped() { return; }
             if let Ok(mut job) = job.lock() { job.outcomes.push(Outcome::WorksheetItem(origin, item)); }
             ctx.request_repaint();
             if out_of_credit { break; }
         }
+        if stopped() { return; }
         finish(&job, &ctx, Outcome::WorksheetFinished);
     });
 }
@@ -2015,14 +2266,14 @@ fn questions_header(ui: &mut Ui, worksheet: bool) {
     let (heading, sub) = if worksheet {
         ("Convert a Worksheet", "Upload a worksheet, check each question D.A.D writes from it, then add them to MyOpenMath.")
     } else {
-        ("MyOpenMath Questions", "Create questions or convert a worksheet, then try the questions before adding them to MyOpenMath.")
+        ("MyOpenMath Questions", "Ask for one question or a set, from your own words, a book section or a worksheet. Try each one, then add them to MyOpenMath.")
     };
     // The wordmark is part of every page's header now (`pageshell::header`).
     pageshell::title(ui, "", heading, sub);
 }
 
 fn page(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg, chosen: bool) {
-    questions_header(ui, st.worksheet_mode && st.step == Step::Describe);
+    questions_header(ui, false);
     ui.add_space(12.0);
     let wide = ui.available_width() >= 900.0;
     // Narrow, My Questions sits under the form: the way down to it is a command on the step row,
@@ -2074,6 +2325,25 @@ fn side_column(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai
     if st.step == Step::Describe && !using_line && !busy(st) {
         ai_card(ui, st, cfg, chosen);
         ui.add_space(12.0);
+    }
+    // While a set is open its list is the one timeline: My Questions folds to a line for the
+    // other questions, so the same drafts aren't counted twice in two places.
+    let set_open = st.worksheet_mode && st.step == Step::Describe && st.library.worksheet.is_some();
+    if set_open && !st.show_library_with_set {
+        let id = st.library.worksheet.as_ref().map(|b| b.id.clone()).unwrap_or_default();
+        let others = st.library.questions.iter().filter(|q| q.worksheet_origin.as_ref().is_none_or(|o| o.batch != id)).count();
+        let mut show = false;
+        pageshell::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::serif("My Questions").size(20.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    show = crate::kit::secondary(ui, "Show", 32.0).clicked();
+                });
+            });
+            ui.label(theme::muted(format!("{others} other question{} · this set's are on the left", if others == 1 { "" } else { "s" })).size(12.5));
+        });
+        if show { st.show_library_with_set = true; }
+        return;
     }
     side(ui, ctx, st);
 }
@@ -2188,22 +2458,47 @@ fn steps(ui: &mut Ui, st: &mut State, narrow: bool) {
     if st.published.is_none() { st.published = Some(published_ids()); }
     let in_mom = st.current.as_ref().and_then(|c| c.saved_id.as_ref()).is_some_and(|id| st.published.as_ref().is_some_and(|p| p.contains(id)));
     let reviewed = st.current.as_ref().is_some_and(|c| c.reviewed);
+    // An open set counts its own way along: tried out of written, added out of approved.
+    let set = (st.worksheet_mode && st.step == Step::Describe).then(|| st.library.worksheet.as_ref()).flatten().map(|batch| {
+        let published = st.published.clone().unwrap_or_default();
+        let drafts: Vec<&Saved> = st.library.questions.iter().filter(|q| q.worksheet_origin.as_ref().is_some_and(|o| o.batch == batch.id)).collect();
+        let approved = drafts.iter().filter(|d| d.reviewed || published.contains(&d.id)).count();
+        let added = drafts.iter().filter(|d| published.contains(&d.id)).count();
+        let waiting = batch.pending.iter().filter(|p| !p.skip).count();
+        (drafts.len(), approved, added, waiting, drafts.len() + waiting + batch.failures.len())
+    }).filter(|(written, ..)| *written > 0);
+    // Every count is out of the whole set, as the set's own heading counts.
+    let try_label = set.map_or_else(|| "Try it".to_string(), |(_, approved, _, _, total)| format!("{approved} of {total} tried"));
+    let add_label = set.map_or_else(|| "Add to MyOpenMath".to_string(), |(_, _, added, _, total)| format!("{added} of {total} in MyOpenMath"));
     ui.horizontal_wrapped(|ui| {
-        for (i, (step, name, open)) in [(Step::Describe, if st.worksheet_mode { "Upload" } else { "Describe it" }, true), (Step::Try, "Try it", has_q), (Step::Copy, "Add to MyOpenMath", reviewed)].into_iter().enumerate() {
+        for (i, (step, name, open)) in [(Step::Describe, if st.worksheet_mode { "Plan" } else { "Ask" }, true), (Step::Try, try_label.as_str(), has_q || set.is_some()), (Step::Copy, add_label.as_str(), reviewed || set.is_some())].into_iter().enumerate() {
             if i > 0 { ui.label(theme::muted("›").size(18.0)); }
             // A step behind the teacher shows a tick, so the row says how far along they are.
-            let done = match step { Step::Describe => has_q, Step::Try => reviewed, Step::Copy => in_mom };
-            let label = if done && (st.step != step || step == Step::Copy) { format!("✔ {}   {name}", i + 1) } else { format!("{}   {name}", i + 1) };
+            let (done, on) = if let Some((written, approved, added, waiting, _)) = set {
+                // On a set: Plan is done once nothing waits to be written; the current pill is the
+                // one with work left (try, then add).
+                match step {
+                    Step::Describe => (waiting == 0, false),
+                    Step::Try => (approved == written, approved < written),
+                    Step::Copy => (added == approved && approved == written, approved == written && added < approved),
+                }
+            } else {
+                (match step { Step::Describe => has_q, Step::Try => reviewed, Step::Copy => in_mom }, st.step == step)
+            };
+            let label = if done && (!on || step == Step::Copy) { format!("✔ {}   {name}", i + 1) } else { format!("{}   {name}", i + 1) };
             // During a job the pills keep their look (the page isn't frozen); they just don't move.
-            let r = ui.add_enabled_ui(open, |ui| step_pill(ui, &label, st.step == step)).inner;
-            if r.clicked() && !busy(st) { st.step = step; }
+            let r = ui.add_enabled_ui(open, |ui| step_pill(ui, &label, on)).inner;
+            if r.clicked() && !busy(st) {
+                if set.is_some() { st.batch_jump = Some(i as u8); } else { st.step = step; }
+            }
         }
         // Commands, not steps: they sit apart from the progress pills, at the row's far end.
         let jump = narrow && !st.library.questions.is_empty();
         // On the finish, Write Another Question is the one next step; a second "new" in the corner
         // would compete with it.
         let finish = st.step == Step::Copy && in_mom && !st.add_elsewhere;
-        let has_q = has_q && !finish;
+        // An open set on step 1 has its own way back to the box: New Question.
+        let has_q = (has_q && !finish) || (st.worksheet_mode && st.step == Step::Describe);
         if (has_q && !busy(st)) || jump {
             let (new, down) = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let new = (has_q && !busy(st)).then(|| {
@@ -2255,7 +2550,7 @@ fn main(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg
             Step::Describe => {
                 leave(false);
                 if std::mem::take(&mut st.scroll_to_question) { ui.scroll_to_cursor(Some(egui::Align::Min)); }
-                if st.worksheet_mode { worksheet_form(ui, ctx, st, cfg); } else { describe(ui, ctx, st, cfg); }
+                if st.worksheet_mode { batch_view(ui, ctx, st, cfg); } else { describe(ui, ctx, st, cfg); }
             }
             Step::Try => try_it(ui, ctx, st, cfg),
             Step::Copy => { leave(false); copy_step(ui, ctx, st) }
@@ -2279,11 +2574,12 @@ fn worksheet_ai(cfg: &crate::ai::AiCfg) -> crate::ai::AiCfg {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn begin_cpm_assignment(st: &mut State, ctx: &egui::Context, brief: String, section: String) {
-    st.worksheet_mode = true;
+    // The lessons come back into the composer's book field, where they are ticked.
+    st.compose_book = true;
     st.ebook_brief = brief;
     st.ebook_lessons.clear();
     if st.library.worksheet.as_ref().is_some_and(|batch| !batch.pending.is_empty() || !batch.failures.is_empty()) {
-        st.error = Some("Finish the current batch in Convert before starting another assignment.".into());
+        st.error = Some("Finish or close the set that's open before starting another.".into());
         ctx.request_repaint();
         return;
     }
@@ -2327,6 +2623,7 @@ fn plan_ebook_assignment(
         st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
             .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect()
     };
+    st.batch_started = ctx.input(|i| i.time);
     let job = start(st, "Planning assignment from ebook");
     let (ctx, cfg) = (ctx.clone(), cfg.clone());
     run_bg(async move {
@@ -2373,122 +2670,6 @@ fn ebook_plan_options(ui: &mut Ui, st: &mut State) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn ebook_assignment(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg) {
-    use crate::mom::ebook;
-
-    let show_lessons = (!st.ebook_lessons.is_empty()).then_some(true);
-    egui::CollapsingHeader::new("From an ebook").id_salt("mom_ebook").open(show_lessons).show(ui, |ui| {
-        let label = ui.label("Describe a CPM assignment");
-        ui.add(egui::TextEdit::singleline(&mut st.ebook_brief)
-            .hint_text("Integrated Math 1, section 3.1 homework").desired_width(f32::INFINITY)).labelled_by(label.id);
-        if ui.add_enabled(!st.ebook_brief.trim().is_empty(), egui::Button::new("Find CPM section")).clicked() {
-            if let Some(section) = ebook::cpm_section(&st.ebook_brief) {
-                begin_cpm_assignment(st, ui.ctx(), st.ebook_brief.clone(), section);
-                return;
-            }
-            st.error = Some("Enter Integrated Math 1 and a section number, such as 3.1. For other books, open the chapter below.".into());
-        }
-        if !st.ebook_lessons.is_empty() {
-            ui.label("Which lessons should the assignment cover?");
-            ui.horizontal_wrapped(|ui| {
-                for lesson in &mut st.ebook_lessons {
-                    ui.checkbox(&mut lesson.included, &lesson.label);
-                }
-            });
-            ebook_plan_options(ui, st);
-            let selected: Vec<_> = st.ebook_lessons.iter().filter(|lesson| lesson.included)
-                .map(|lesson| (lesson.label.clone(), lesson.url.clone())).collect();
-            if ui.add_enabled(!selected.is_empty(), egui::Button::new("Use these answers")).clicked() {
-                let dpr = f64::from(ui.ctx().pixels_per_point());
-                let surface = crate::mom::desktop_browser::Surface::Ebook(st.ebook_space);
-                let brief = st.ebook_brief.clone();
-                plan_ebook_assignment(st, ui.ctx(), cfg, brief, move || {
-                    let tab = crate::mom::desktop_browser::tab(surface, dpr)?;
-                    ebook::read_cpm_lessons(&tab, &selected)
-                });
-                return;
-            }
-        }
-        ui.separator();
-        ebook_space_picker(ui, st);
-        if ui.link("Use saved ebook site").clicked() {
-            match ebook::saved_login(st.ebook_space) {
-                Ok(Some(login)) => {
-                    st.ebook_url.clone_from(&login.site);
-                    st.error = None;
-                }
-                Ok(None) => st.error = Some("Add an ebook site in Settings → Password manager first.".into()),
-                Err(error) => st.error = Some(error),
-            }
-        }
-        let label = ui.label("Book or section address");
-        ui.add(egui::TextEdit::singleline(&mut st.ebook_url)
-            .hint_text("An OER Bookshelf section or a CPM ebook URL")
-            .desired_width(f32::INFINITY)).labelled_by(label.id);
-        let url = ebook::reader_url(&st.ebook_url);
-        let ctx = ui.ctx().clone();
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(url.is_some(), egui::Button::new("Open ebook")).clicked()
-                && let Some(url) = &url
-            {
-                open_ebook(st, &ctx, url.clone());
-            }
-            if ui.add_enabled(url.as_ref().is_some_and(ebook::is_bookshelf), egui::Button::new("Load learning objectives")).clicked()
-                && let Some(url) = url.clone()
-            {
-                let job = start(st, "Reading ebook section");
-                let ctx = ctx.clone();
-                run_bg(async move { finish(&job, &ctx, Outcome::EbookGoals(ebook::bookshelf_goals(&url))); });
-            }
-        });
-        egui::CollapsingHeader::new("Read a signed-in chapter").show(ui, |ui| {
-            ui.add(egui::Label::new(theme::muted("Copy the bookmark address once and save it as a browser bookmark named Send Chapter to D.A.D. Sign in on the publisher’s site, open the chapter, and click the bookmark. Paste the copied chapter below. Select a passage first to limit what you share.")).wrap());
-            if ui.button("Copy chapter bookmark address").clicked() {
-                ui.ctx().copy_text(ebook::BOOKMARK.lines().map(str::trim).collect::<Vec<_>>().join(" "));
-            }
-        });
-        let label = ui.label("Chapter copied by the bookmark, learning objectives, or selected exercises");
-        egui::ScrollArea::vertical().id_salt("ebook_source_text").max_height(145.0).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut st.ebook_text)
-                .desired_width(f32::INFINITY).desired_rows(5)).labelled_by(label.id);
-        });
-
-        if st.ebook_text.trim_start().starts_with("DADEBOOK1") {
-            let Some(chapter) = ebook::captured_chapter(&st.ebook_text) else {
-                ui.label("This chapter could not be read. Open the chapter and copy it again.");
-                return;
-            };
-            ui.add(egui::Label::new(theme::muted(format!("Chapter source · {}", chapter.url))).wrap());
-            ebook_plan_options(ui, st);
-            if ui.add_enabled(!busy(st), egui::Button::new("Plan assignment from chapter")).clicked() {
-                plan_ebook_assignment(st, &ctx, cfg, String::new(), move || Ok(chapter));
-            }
-            return;
-        }
-
-        let enabled = url.is_some() && !st.ebook_text.trim().is_empty() && !busy(st);
-        let (prepare, read) = ui.horizontal_wrapped(|ui| {
-            let prepare = ui.add_enabled(enabled, egui::Button::new("Prepare new questions")).clicked();
-            let read = ui.add_enabled(enabled, egui::Button::new("Read selected exercises")).clicked();
-            (prepare, read)
-        }).inner;
-        let Some(location) = url.map(ebook::section_reference) else { return };
-        if prepare {
-            let questions = st.ebook_text.lines().map(str::trim).filter(|line| !line.is_empty())
-                .map(|text| worksheet::SourceQuestion {
-                    location: location.clone(), text: text.to_string(), original: None, learning_goal: true, reuse_source: None,
-                }).collect();
-            st.current = None;
-            st.preview_html = None;
-            st.error = None;
-            take(st, Outcome::WorksheetRead { questions, notes: Vec::new(), retry_files: Vec::new() });
-        } else if read {
-            st.worksheet_files.push(PickedFile { name: format!("{location}.txt"), bytes: st.ebook_text.as_bytes().to_vec() });
-            read_worksheet(st, &ctx, cfg, Some(location));
-        }
-    });
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_proposal_bank(st: &State) -> Result<Vec<crate::mom::ebook::BankQuestion>, String> {
@@ -2572,308 +2753,520 @@ fn proposal_bank_picker(ctx: &egui::Context, st: &mut State) {
     }
 }
 
-fn worksheet_form(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg) {
-    let rerouted = cfg.provider == "claude-cli";
+
+/// One row of a set: its plan line before it is written, its draft after.
+enum SetRow {
+    Planned { index: usize, skip: bool, reused: bool, goal: bool, text: String },
+    Failed { index: usize, text: String, error: String },
+    Draft(Saved),
+}
+
+/// A plan line split into a bold title and a quiet rest: "Title: what it asks".
+fn plan_line(text: &str) -> (String, String) {
+    let text = text.trim();
+    let first = text.lines().next().unwrap_or("").trim();
+    if let Some((title, rest)) = first.split_once(": ").filter(|(title, _)| title.len() <= 70) {
+        return (title.trim().to_string(), rest.trim().to_string());
+    }
+    let mut title: String = first.chars().take(110).collect();
+    if first.chars().count() > 110 { title.push('…'); }
+    (title, String::new())
+}
+
+/// One row of the set's task list: a mark, the title, a quiet line under it, the status at the
+/// right, and an optional button. Returns the button's press.
+fn task_row(ui: &mut Ui, mark: &str, mark_color: egui::Color32, title: &str, detail: &str, status: &str, status_color: egui::Color32, button: Option<&str>, spin: bool) -> bool {
+    let mut pressed = false;
+    ui.add(egui::Separator::default().spacing(10.0));
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+        if spin {
+            // The writing card's turning three-quarter ring.
+            let t = ui.input(|i| i.time) as f32 * 4.0;
+            let pts: Vec<egui::Pos2> = (0..=24).map(|k| { let a = t + k as f32 / 24.0 * 4.7; rect.center() + 7.0 * egui::vec2(a.cos(), a.sin()) }).collect();
+            ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(2.2, theme::accent_col())));
+            ui.ctx().request_repaint();
+        } else {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, mark, egui::FontId::proportional(15.0), mark_color);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(label) = button {
+                pressed = crate::kit::secondary(ui, label, 32.0).clicked();
+            }
+            if !status.is_empty() { ui.label(RichText::new(status).size(12.5).color(status_color)); }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(theme::strong(title).size(14.0)).truncate());
+                    if !detail.is_empty() { ui.add(egui::Label::new(theme::muted(detail).size(12.5)).truncate()); }
+                });
+            });
+        });
+    });
+    pressed
+}
+
+/// The open set, on Questions: its plan (a ticked checklist and Write Selected), then the list
+/// writing itself (done, current, to come), then what's left, trying each, and one Add for all.
+fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg) {
     let cfg = &worksheet_ai(cfg);
     st.worksheet_files.extend(crate::platform::take_picked());
-    let working = busy(st);
-    let can_pick = st.library.worksheet.as_ref().is_none_or(|batch| batch.pending.is_empty() && batch.failures.is_empty());
-    let reviewing_assignment = st.library.worksheet.as_ref().is_some_and(|batch| {
-        batch.pending.iter().any(|problem| problem.source.learning_goal)
-    });
-    let mut save = false;
-    let mut convert = None;
+    let (working, what) = st.job.lock().map(|j| (j.busy, j.what)).unwrap_or((false, ""));
+    let reading = working && matches!(what, "Reading worksheet" | "Planning questions" | "Planning assignment from ebook" | "Reading ebook section");
+    let adding = working && what == "MyOpenMath";
+    let (writing, batch_what, pausing) = st.batch_job.lock().map(|j| (j.busy, j.what, j.pause_after_current)).unwrap_or((false, "", false));
+    let working = working || writing;
+    let now = ui.input(|i| i.time);
+    if reading {
+        let title = st.batch_title.clone().unwrap_or_default();
+        let mut stop = false;
+        pageshell::card(ui, |ui| {
+            let heading = match what {
+                "Reading worksheet" => "Reading the worksheet".to_string(),
+                "Planning questions" => format!("Planning {} questions", compose_count(st)),
+                "Reading ebook section" => "Reading the book section".to_string(),
+                _ => "Planning from the book section".to_string(),
+            };
+            pageshell::heading(ui, &heading);
+            if !title.is_empty() { ui.add(egui::Label::new(theme::muted(&title).size(13.0)).wrap()); }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let (slot, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                let t = ui.input(|i| i.time) as f32 * 4.0;
+                let pts: Vec<egui::Pos2> = (0..=24).map(|k| { let a = t + k as f32 / 24.0 * 4.7; slot.center() + 7.0 * egui::vec2(a.cos(), a.sin()) }).collect();
+                ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(2.2, theme::accent_col())));
+                let line = st.log.last().cloned().unwrap_or_else(|| match what {
+                    "Reading worksheet" => "Opening the files…".into(),
+                    _ => "Asking the AI for a plan…".into(),
+                });
+                ui.label(theme::text(line));
+                let el = (now - st.batch_started).max(0.0) as u64;
+                ui.label(theme::muted(format!("· {}:{:02} so far", el / 60, el % 60)).size(12.5));
+            });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            ui.label(theme::muted(if what == "Reading worksheet" { "About half a minute a page. Nothing is written until you pick from the plan." } else { "Usually under a minute. Nothing is written until you pick from the plan." }).size(12.5));
+            ui.add_space(6.0);
+            stop = crate::kit::secondary(ui, "Stop", 32.0).clicked();
+        });
+        if stop {
+            stop_job(st);
+            st.goals_to_plan = None;
+            if st.library.worksheet.is_none() { st.worksheet_mode = false; }
+        }
+        return;
+    }
+    let Some(batch) = st.library.worksheet.as_ref() else {
+        st.worksheet_mode = false;
+        return;
+    };
+    if st.published.is_none() { st.published = Some(published_ids()); }
+    let published = st.published.clone().unwrap_or_default();
+    let batch_id = batch.id.clone();
+    let title = if batch.title.is_empty() { batch.pending.first().map(|p| source_name(&p.source.location)).unwrap_or_else(|| "This set".into()) } else { batch.title.clone() };
+    let notes = batch.notes.clone();
+    let mut rows: Vec<(usize, SetRow)> = Vec::new();
+    for (index, problem) in batch.pending.iter().enumerate() {
+        rows.push((problem.origin.number, SetRow::Planned { index, skip: problem.skip, reused: problem.source.reuse_source.is_some(), goal: problem.source.learning_goal, text: problem.source.text().to_string() }));
+    }
+    for (index, failure) in batch.failures.iter().enumerate() {
+        rows.push((failure.problem.origin.number, SetRow::Failed { index, text: failure.problem.source.text().to_string(), error: failure.error.clone() }));
+    }
+    for (number, draft) in worksheet_drafts(&st.library, &batch_id) {
+        rows.push((number, SetRow::Draft(draft.clone())));
+    }
+    rows.sort_by_key(|(number, _)| *number);
+    let selected = batch.pending.iter().filter(|p| !p.skip && !p.source.text().is_empty()).count();
+    let drafts: Vec<&Saved> = rows.iter().filter_map(|(_, row)| if let SetRow::Draft(d) = row { Some(d) } else { None }).collect();
+    let written = drafts.len();
+    let approved = drafts.iter().filter(|d| d.reviewed || published.contains(&d.id)).count();
+    let added = drafts.iter().filter(|d| published.contains(&d.id)).count();
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    let to_add: Vec<Saved> = drafts.iter().filter(|d| d.reviewed && !published.contains(&d.id)).map(|d| (*d).clone()).collect();
+    let next_try = drafts.iter().find(|d| d.passed && !d.needs_check && !d.reviewed && !published.contains(&d.id)).map(|d| (*d).clone());
+    let flagged: Vec<Saved> = drafts.iter().filter(|d| needs_worksheet_repair(d, &published)).map(|d| (*d).clone()).collect();
+    let failures = batch.failures.len();
+    let planning = !writing && !batch.pending.is_empty() && written == 0 && failures == 0;
+    // The set writing now: done of the selected ones, and the one being written (the first
+    // selected still waiting).
+    // Written this run: the ones done since Write Selected was pressed, plus those still to come.
+    // This run: the questions sent, done once they have a draft (or failed again).
+    let has_draft = |n: usize| worksheet_drafts(&st.library, &batch_id).iter().any(|(number, _)| *number == n);
+    let writing_total = if writing { st.batch_run.len() } else { 0 };
+    let run = st.batch_run.clone();
+    let run_done = run.iter().filter(|n| has_draft(**n)).count();
+    let current = if writing && batch_what == "Converting worksheet" {
+        run.iter().copied().find(|n| !has_draft(*n))
+    } else { None };
+    let in_run = |n: usize| writing && run.contains(&n);
+
+    let mut toggle: Option<usize> = None;
+    let mut edit_text: Option<(usize, String)> = None;
+    let mut write_selected = false;
+    let mut discard = false;
+    let mut open: Option<Saved> = None;
+    let mut retry: Option<usize> = None;
+    let mut skip_failure: Option<usize> = None;
+    let mut repair = false;
+    let mut stop_now = false;
+    let mut pause = false;
     #[cfg(not(target_arch = "wasm32"))]
     let mut pick_for = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut write_new: Option<usize> = None;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut batch_place: Option<String> = None;
+    let mut add_now = false;
+    let mut choose_place = false;
+    let mut edit_failure: Option<usize> = None;
+    let editing_id = egui::Id::new(("mom_plan_editing", &batch_id));
+    let editing: Option<usize> = ui.ctx().data(|d| d.get_temp(editing_id));
+    let mut set_editing: Option<Option<usize>> = None;
+
     pageshell::card(ui, |ui| {
-        if reviewing_assignment {
-            pageshell::heading(ui, "Review proposed questions");
-        } else {
-            pageshell::heading(ui, "Upload a math or science worksheet");
-            ui.add(egui::Label::new(theme::muted("PDF, Word, text or photos.").size(13.0)).wrap());
-            // Said before the upload, not after it fails.
-            if cfg.provider == "claude-cli" {
-                ui.add(egui::Label::new(RichText::new("Claude on this computer can't read PDFs or photos. Upload a Word or text file, or pick another AI under Your AI.").color(theme::red()).size(13.0)).wrap());
-            }
-            // How it is read (which AI, the local copy, Word with equations) is there before the upload
-            // (Stage B), one level down: the card itself is the one thing to do.
-            egui::CollapsingHeader::new(theme::muted("How D.A.D reads worksheets").size(12.5)).id_salt("mom_ws_how").show(ui, |ui| {
-                if rerouted {
-                    ui.add(egui::Label::new(theme::muted("Codex on this computer reads them, because Claude can't read pages as pictures.").size(12.5)).wrap());
-                }
-                ui.add(egui::Label::new(theme::muted("Word worksheets with equations or diagrams read best saved as PDFs.").size(12.5)).wrap());
-                ui.add(egui::Label::new(theme::muted("D.A.D keeps a copy of the pages it reads, so you can compare them with the drafts.").size(12.5)).wrap());
-            });
-            ui.add_space(8.0);
-        }
-        if working {
-            let opening = st.job.lock().map_or("Opening worksheet…", |job| match job.what {
-                "Reading ebook section" => "Reading ebook section…",
-                "Planning assignment from ebook" => "Planning assignment from ebook…",
-                _ => "Opening worksheet…",
-            });
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(theme::text(st.log.last().map(String::as_str).unwrap_or(opening)));
-            });
-            let mut stop_reading = false;
-            if let Ok(mut job) = st.job.lock() {
-                if matches!(job.what, "Converting worksheet" | "Repairing worksheet") {
-                    ui.label(theme::muted("Drafts are saved as each one finishes.").size(13.0));
-                    if job.pause_after_current {
-                        ui.label("Pausing after this problem…");
-                    } else if pageshell::outline(ui, "Pause after this problem").clicked() {
-                        job.pause_after_current = true;
-                    }
-                } else if job.what == "Reading worksheet" {
-                    ui.label(theme::muted("About half a minute a page.").size(13.0));
-                    stop_reading = crate::kit::secondary(ui, "Stop", 32.0).on_hover_text("Stop reading; the files stay chosen").clicked();
-                }
-            }
-            if stop_reading { stop_job(st); }
-            return;
-        }
-        let choose = can_pick && ui.horizontal_wrapped(|ui| {
-            let r = pageshell::primary(ui, "Choose worksheet files");
-            drop_hint(ui);
-            r
-        }).inner.clicked();
-        if choose {
-            let offered: Vec<&str> = worksheet::EXTENSIONS.iter().chain(worksheet::IPHONE_PHOTOS).copied().collect();
-            if let Some(paths) = crate::platform::pick_files("Math or science worksheets", &offered) {
-                for path in paths {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    if let Some(help) = worksheet::iphone_photo_help(&name) { st.error = Some(help); continue; }
-                    match crate::platform::read(&path) {
-                        Ok(bytes) => st.worksheet_files.push(PickedFile { name, bytes }),
-                        Err(error) => st.error = Some(format!("Could not open {name}: {error}")),
-                    }
-                }
-            }
-        }
-        for file in &st.worksheet_files {
-            ui.label(theme::text(&file.name));
-        }
-        if can_pick && !st.worksheet_files.is_empty() {
+        // Where the set came from, as a chip.
+        ui.horizontal_wrapped(|ui| {
+            let icon = if title.starts_with('“') { egui_phosphor::regular::CHAT_TEXT } else if title.contains(".pdf") || title.contains(".docx") || title.contains(".txt") || title.contains(".png") || title.contains(".jpg") { egui_phosphor::regular::FILE_TEXT } else { egui_phosphor::regular::BOOK_OPEN };
+            ui.label(RichText::new(icon).size(15.0).color(theme::accent_col()));
+            ui.add(egui::Label::new(theme::muted(&title).size(13.0)).wrap());
+        });
+        ui.add_space(4.0);
+        if planning {
             ui.horizontal_wrapped(|ui| {
-                if pageshell::primary(ui, "Read worksheet").clicked() {
-                    read_worksheet(st, ctx, cfg, None);
-                }
-                if ui.link("Clear files").clicked() { st.worksheet_files.clear(); }
+                pageshell::heading(ui, &format!("Plan · {} questions", batch_pending_len(st)));
             });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if can_pick && st.worksheet_files.is_empty() {
-            ebook_assignment(ui, st, cfg);
-        }
-        if let Some(batch) = st.library.worksheet.as_mut() {
-            let count = batch.pending.iter().filter(|problem| !problem.source.text().is_empty()).count().min(20);
-            if !batch.pending.is_empty() {
-                // Counted as done, out of the whole worksheet: "2 of 5", not "3 left".
-                let made = st.library.questions.iter().filter(|q| q.worksheet_origin.as_ref().is_some_and(|o| o.batch == batch.id)).count();
-                let total = made + batch.pending.len() + batch.failures.len();
-                if !reviewing_assignment {
-                    ui.label(theme::strong(format!("{made} of {total} worksheet problems converted")));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if pageshell::primary_on(ui, &format!("Create {count} MyOpenMath drafts"), count > 0).clicked() {
-                        convert = Some(count);
-                    }
-                    if ui.link("Discard remaining problems").clicked() {
-                        batch.pending.clear();
-                        batch.notes.clear();
-                        save = true;
+            ui.add(egui::Label::new(theme::muted("Untick any you don't want, or edit a line. Nothing is written yet.").size(13.0)).wrap());
+        } else if writing {
+            let done = run_done.min(writing_total);
+            pageshell::heading(ui, &if writing_total == 1 { "Writing 1 question".to_string() } else { format!("Writing {writing_total} questions") });
+            let el = (now - st.batch_started).max(0.0) as u64;
+            // The count, the time and Stop on one line, where the eye already is (not under a
+            // list that grows past the fold).
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::muted(format!("{done} of {writing_total} done · {}:{:02} so far · about a minute each", el / 60, el % 60)).size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    stop_now = crate::kit::secondary(ui, "Stop Now", 32.0).on_hover_text("Stop at once; the one being written is dropped").clicked();
+                    if pausing {
+                        ui.label(theme::muted("Stopping after this one…").size(12.5));
+                    } else {
+                        pause = crate::kit::secondary(ui, "Stop After This One", 32.0).on_hover_text("Finish the question being written, then stop").clicked();
                     }
                 });
-                if count == 0 { ui.label("Enter the text of at least one problem to create a draft."); }
-                if reviewing_assignment {
-                    let reused = batch.pending.iter().filter(|problem| problem.source.reuse_source.is_some()).count();
-                    ui.add_space(10.0);
-                    ui.label(theme::muted(format!("{} new · {reused} reused", batch.pending.len() - reused)));
-                    for problem in &mut batch.pending {
-                        ui.push_id((&batch.id, problem.origin.number), |ui| {
-                            ui.separator();
-                            let kind = if problem.source.reuse_source.is_some() { "Reused" } else { "New" };
-                            let label = ui.label(theme::strong(format!("{}. {kind}", problem.origin.number)));
-                            if let Some(source) = &problem.source.reuse_source {
-                                ui.add(egui::Label::new(MomQuestion::parse(source).name).wrap());
-                            }
-                            let edit = ui.add(egui::TextEdit::multiline(&mut problem.source.text)
-                                .desired_width(f32::INFINITY).desired_rows(1)).labelled_by(label.id);
-                            save |= edit.changed();
-                            ui.horizontal_wrapped(|ui| {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                if ui.link("Pick from bank").clicked() {
-                                    pick_for = Some((batch.id.clone(), problem.origin.number));
-                                }
-                                if problem.source.reuse_source.is_some() && ui.link("Write a new question for this goal").clicked() {
-                                    problem.source.reuse_source = None;
-                                    save = true;
-                                }
-                            });
-                        });
+            });
+            progress_bar(ui, if writing_total == 0 { 0.0 } else { done as f32 / writing_total as f32 });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        } else {
+            // One count, in My Questions' words, and the next thing to do right under it.
+            let total = written + failures + batch_pending_len(st);
+            let need = drafts.iter().filter(|d| !d.reviewed && !published.contains(&d.id)).count() + failures
+                + st.library.worksheet.as_ref().map_or(0, |b| b.pending.iter().filter(|p| !p.skip).count());
+            let heading = if approved == total && total > 0 { format!("✔ All {total} approved") } else { format!("{approved} of {total} approved") };
+            pageshell::heading(ui, &heading);
+            let _ = need;
+            // What is left, said as things to do, each one press away (steve-desktop's
+            // "left for you"): try the next, open the first to fix, write a failed one again.
+            let to_try = drafts.iter().filter(|d| d.passed && !d.needs_check && !d.reviewed && !published.contains(&d.id)).count();
+            let to_fix = flagged.len();
+            let unwritten = st.library.worksheet.as_ref().map_or(0, |b| b.pending.iter().filter(|p| !p.skip).count());
+            if to_try + to_fix + failures + unwritten > 0 || added > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if added > 0 { ui.label(theme::muted(format!("✔ {added} in MyOpenMath")).size(12.5)); }
+                    if to_try + to_fix + failures + unwritten > 0 {
+                        ui.label(theme::muted(if added > 0 { "· Left for you:" } else { "Left for you:" }).size(12.5));
+                        let mut first = true;
+                        let mut sep = |ui: &mut Ui| { if !std::mem::replace(&mut first, false) { ui.label(theme::muted("·").size(12.5)); } };
+                        if to_try > 0 { sep(ui); if crate::kit::quiet_link_h(ui, &format!("try {to_try}"), 24.0).clicked() { open = next_try.clone(); } }
+                        if to_fix > 0 { sep(ui); if crate::kit::quiet_link_h(ui, &format!("fix {to_fix}"), 24.0).clicked() { open = flagged.first().cloned(); } }
+                        if failures > 0 { sep(ui); if crate::kit::quiet_link_h(ui, &format!("write {failures} again"), 24.0).clicked() { retry = Some(0); } }
+                        if unwritten > 0 { sep(ui); if crate::kit::quiet_link_h(ui, &format!("{unwritten} not written yet"), 24.0).clicked() { write_selected = true; } }
                     }
-                } else {
-                    egui::CollapsingHeader::new("Check extracted problems")
-                        .id_salt("pending_worksheet_problems").show(ui, |ui| {
-                            for problem in &mut batch.pending {
-                                let title = format!("Problem {} · {}", problem.origin.number, problem.source.location);
-                                egui::CollapsingHeader::new(title).id_salt((&batch.id, problem.origin.number)).show(ui, |ui| {
-                                    if let Some(original) = &problem.origin.original {
-                                        egui::CollapsingHeader::new("Original worksheet page").show(ui, |ui| original.draw(ui, 240.0));
-                                    }
-                                    let label = ui.label("Extracted problem");
-                                    let edit = ui.add(egui::TextEdit::multiline(&mut problem.source.text)
-                                        .desired_width(f32::INFINITY).desired_rows(3)).labelled_by(label.id);
-                                    save |= edit.changed();
-                                });
-                            }
-                        });
+                });
+            }
+            if total > 0 { progress_bar(ui, approved as f32 / total as f32); }
+            ui.add_space(8.0);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                st.poster.load();
+                batch_place = st.poster.last_place();
+            }
+            if !adding {
+                ui.horizontal_wrapped(|ui| {
+                    // One filled button: try the next one while any wait; then add them.
+                    let add_label = format!("Add {} Approved", to_add.len());
+                    if let Some(next) = &next_try {
+                        if pageshell::primary(ui, "Try the Next One").on_hover_text("Try it as a student, then approve it").clicked() { open = Some(next.clone()); }
+                        if !to_add.is_empty() && batch_place.is_some() { add_now = crate::kit::secondary(ui, &add_label, 36.0).clicked(); }
+                    } else if !to_add.is_empty() {
+                        if batch_place.is_some() { add_now = pageshell::primary(ui, &add_label).clicked(); }
+                        else { choose_place = pageshell::primary(ui, "Choose Where They Go").clicked(); }
+                    }
+                    if !flagged.is_empty() {
+                        repair = crate::kit::secondary(ui, &format!("Fix {} Automatically", flagged.len()), 32.0).on_hover_text("D.A.D checks and repairs the ones that didn't pass").clicked();
+                    }
+                    if selected > 0 {
+                        write_selected = crate::kit::secondary(ui, &format!("Write the {selected} Not Written"), 32.0).clicked();
+                    }
+                });
+                // Where Add sends them, by name, with the way to change it.
+                if !to_add.is_empty() && let Some(place) = &batch_place {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(egui_phosphor::regular::FOLDER).size(14.0).color(theme::accent_col()));
+                        ui.label(theme::muted(format!("Adds to {}", place.replace(" · ", " → "))).size(12.5));
+                        choose_place |= crate::kit::quiet_link_h(ui, "Change", 28.0).on_hover_text("Pick another course or assessment").clicked();
+                    });
                 }
             }
-            for note in &batch.notes { ui.add(egui::Label::new(theme::muted(note).size(13.0)).wrap()); }
+        }
+        ui.add_space(4.0);
+        for (number, row) in &rows {
+            ui.push_id(("set_row", *number), |ui| match row {
+                SetRow::Planned { index, skip, reused, goal, text } => {
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = goal;
+                    let (head, rest) = plan_line(text);
+                    // Not written yet: still a plan line, ticked and edited in place.
+                    if !writing {
+                        ui.add(egui::Separator::default().spacing(10.0));
+                        ui.horizontal(|ui| {
+                            square_checks(ui);
+                            let mut on = !skip;
+                            if ui.checkbox(&mut on, "").on_hover_text(if *skip { "Write this one" } else { "Leave this one out" }).changed() { toggle = Some(*index); }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let editing_this = editing == Some(*index);
+                                if crate::kit::quiet_link_h(ui, if editing_this { "Done" } else { "Edit" }, 28.0).clicked() {
+                                    set_editing = Some(if editing_this { None } else { Some(*index) });
+                                }
+                                // A planned goal can be swapped for a saved question (or back); a worksheet's
+                                // own problem is just written.
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if *reused {
+                                    if crate::kit::quiet_link_h(ui, "Write new", 28.0).clicked() { write_new = Some(*index); }
+                                } else if *goal && crate::kit::quiet_link_h(ui, "Use a saved one", 28.0).on_hover_text("Pick a saved question for this line instead").clicked() { pick_for = Some(*number); }
+                                if *reused { ui.label(theme::muted("Reused from My Questions").size(11.5)); }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.vertical(|ui| {
+                                        let color = if *skip { theme::muted_col() } else { theme::text_col() };
+                                        // The line itself toggles its tick: a bigger target than the box.
+                                        if ui.add(egui::Label::new(RichText::new(format!("{number}. {head}")).family(theme::bold_family()).size(14.0).color(color)).truncate().sense(egui::Sense::click()))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { toggle = Some(*index); }
+                                        if !rest.is_empty() { ui.add(egui::Label::new(theme::muted(&rest).size(12.5)).truncate()); }
+                                    });
+                                });
+                            });
+                        });
+                        if editing == Some(*index) {
+                            let mut text = text.clone();
+                            control_edges(ui);
+                            if ui.add(egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 6))).changed() {
+                                edit_text = Some((*index, text));
+                            }
+                        }
+                    } else {
+                        let is_current = current == Some(*number);
+                        let (mark, status) = if *skip { ("–", "Not selected") } else if is_current { ("", "Being written") } else if writing { ("○", "To come") } else { ("○", "Not written yet") };
+                        task_row(ui, mark, theme::muted_col(), &format!("{number}. {head}"), "", status, theme::muted_col(), None, is_current);
+                    }
+                }
+                SetRow::Failed { index, text, error } if in_run(*number) => {
+                    // Being written again: shown as this run's item, not as the old failure.
+                    let (head, _) = plan_line(text);
+                    let _ = (index, error);
+                    let is_current = current == Some(*number);
+                    task_row(ui, if is_current { "" } else { "○" }, theme::muted_col(), &format!("{number}. {head}"), "", if is_current { "Being written" } else { "To come" }, theme::muted_col(), None, is_current);
+                }
+                SetRow::Failed { index, text, error } => {
+                    let (head, _) = plan_line(text);
+                    let why = if error.starts_with("The AI did not produce") { "The AI's answer wasn't a MyOpenMath question. Retry, or reword the line.".to_string() } else { form::plain_error(&plain_problem(error)) };
+                    if task_row(ui, "!", theme::red(), &format!("{number}. {head}"), &why, "Not written", theme::red(), (!writing).then_some("Retry"), false) { retry = Some(*index); }
+                    if !writing {
+                        ui.horizontal(|ui| {
+                            ui.add_space(30.0);
+                            if crate::kit::quiet_link_h(ui, "Reword the line", 28.0).clicked() { edit_failure = Some(*index); }
+                            if crate::kit::quiet_link_h(ui, "Leave it out", 28.0).clicked() { skip_failure = Some(*index); }
+                        });
+                    }
+                }
+                SetRow::Draft(draft) => {
+                    let full = MomQuestion::parse(&draft.src).name;
+                    // The short name, as My Questions titles it.
+                    let name = full.split_once(" - ").map_or(full.as_str(), |(t, _)| t.trim()).to_string();
+                    let (mark, color, status, button) = if published.contains(&draft.id) {
+                        ("✔", theme::green(), "In MyOpenMath", None)
+                    } else if draft.reviewed {
+                        ("✔", theme::green(), "Ready to add", None)
+                    } else if draft.passed && !draft.needs_check {
+                        ("○", theme::on_attention(), "Needs review", Some("Try It"))
+                    } else {
+                        ("!", theme::red(), "Needs fixing", Some("Open"))
+                    };
+                    let detail = if mark == "!" { draft.problems.first().map(|p| plain_problem(p)).unwrap_or_default() } else { String::new() };
+                    // A finished draft can be tried while the rest of the set is still being written.
+                    if task_row(ui, mark, color, &format!("{number}. {name}"), &detail, status, color, button.filter(|_| !adding && !busy(st)), false) {
+                        open = Some(draft.clone());
+                    }
+                }
+            });
+        }
+        for note in &notes {
+            ui.add(egui::Label::new(theme::muted(note).size(12.5)).wrap());
+        }
+        ui.add_space(12.0);
+        if planning {
+            ui.horizontal_wrapped(|ui| {
+                // Reused ones are checked, not written: the estimate counts only the new ones.
+                let reused = st.library.worksheet.as_ref().map_or(0, |b| b.pending.iter().filter(|p| !p.skip && p.source.reuse_source.is_some()).count());
+                let fresh = selected - reused.min(selected);
+                let what = if reused > 0 { format!("{fresh} new · {reused} reused") } else { format!("{selected} of {} selected", batch_pending_len(st)) };
+                ui.label(theme::muted(format!("{what} · about {} minute{}", fresh.max(1), if fresh.max(1) == 1 { "" } else { "s" })).size(12.5));
+                if !st.confirm_discard_plan && crate::kit::quiet_link_h(ui, "Discard this plan", 28.0).clicked() { st.confirm_discard_plan = true; }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    write_selected = pageshell::primary_on(ui, &format!("Write Selected ({selected})"), selected > 0 && !working).clicked();
+                });
+            });
+            let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| { ui.label(theme::muted(format!("{shortcut} writes them")).size(11.5)); });
+            write_selected |= selected > 0 && !working && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        } else if writing {
+            ui.label(theme::muted("Each one is saved as it finishes. Try the finished ones now; the rest keep going.").size(12.5));
         }
         if let Some(error) = &st.error {
-            ui.add(egui::Label::new(RichText::new(error).color(theme::red())).wrap());
+            ui.add(egui::Label::new(RichText::new(form::plain_error(error)).color(theme::red())).wrap());
         }
         if let Some(error) = &st.worksheet_save_error {
-            ui.add(egui::Label::new(RichText::new(format!("Couldn't save worksheet progress: {error}")).color(theme::red())).wrap());
-            save |= pageshell::outline(ui, "Retry saving progress").clicked();
+            ui.add(egui::Label::new(RichText::new(format!("Couldn't save this set's progress: {error}")).color(theme::red())).wrap());
         }
     });
-    if working { return; }
-    if save { save_worksheet(st); }
+    if let Some(value) = set_editing { ui.ctx().data_mut(|d| match value { Some(v) => { d.insert_temp(editing_id, v); } None => d.remove::<usize>(editing_id) }); }
+
+    // Adding the approved ones: its progress, then what happened, under the set.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some((batch, number)) = pick_for {
+        let mut stop_adding = false;
+        if adding || st.batch_add_note.is_some() {
+            ui.add_space(12.0);
+            pageshell::card(ui, |ui| {
+                pageshell::heading(ui, "Add to MyOpenMath");
+                if adding {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label(theme::text(st.log.last().cloned().unwrap_or_else(|| "Opening MyOpenMath…".into()))); });
+                    stop_adding = crate::kit::secondary(ui, "Stop Adding", 32.0).on_hover_text("Stop before the next question is saved").clicked();
+                } else if let Some((note, ok)) = &st.batch_add_note {
+                    ui.add(egui::Label::new(RichText::new(note).size(13.5).color(if *ok { theme::green() } else { theme::red() })).wrap());
+                }
+            });
+        }
+        if stop_adding { crate::mom::poster::STOP_BEFORE_SAVE.store(true, std::sync::atomic::Ordering::SeqCst); }
+        if add_now {
+            st.batch_add_note = None;
+            let items = to_add.iter().map(|d| (d.id.clone(), MomQuestion::parse(&d.src))).collect();
+            autoadd::start_add_batch(st, ctx, items);
+            return;
+        }
+        if choose_place && let Some(first) = to_add.first() {
+            open_saved(st, first.clone());
+            st.step = Step::Copy;
+            return;
+        }
+    }
+
+    // Done with this set: its questions stay in My Questions and on Sources.
+    if !working {
+        ui.add_space(6.0);
+        if planning {
+            if st.confirm_discard_plan {
+                ui.add(egui::Label::new(theme::muted("Discard this plan? Nothing has been written from it.").size(13.0)).wrap());
+                ui.horizontal(|ui| {
+                    if crate::kit::secondary(ui, "Discard It", 32.0).clicked() { discard = true; }
+                    if crate::kit::secondary(ui, "Keep It", 32.0).clicked() { st.confirm_discard_plan = false; }
+                });
+            }
+        } else if st.confirm_close_worksheet {
+            let waiting = batch_pending_len(st) + failures;
+            let ask = if waiting > 0 { format!("Close this set? Its questions stay in My Questions; the {waiting} not written are dropped.") } else { "Close this set? Its questions stay in My Questions.".into() };
+            ui.add(egui::Label::new(theme::muted(ask).size(13.0)).wrap());
+            ui.horizontal(|ui| {
+                if crate::kit::secondary(ui, "Close It", 32.0).clicked() {
+                    st.library.worksheet = None;
+                    st.confirm_close_worksheet = false;
+                    st.worksheet_mode = false;
+                    save_worksheet(st);
+                }
+                if crate::kit::secondary(ui, "Keep It", 32.0).clicked() { st.confirm_close_worksheet = false; }
+            });
+        } else if crate::kit::quiet_link_h(ui, "I'm done with this set", 28.0).clicked() {
+            st.confirm_close_worksheet = true;
+        }
+    }
+
+    if let Some(batch) = st.library.worksheet.as_mut() {
+        let mut changed = false;
+        if let Some(i) = toggle && let Some(p) = batch.pending.get_mut(i) { p.skip = !p.skip; changed = true; }
+        if let Some((i, text)) = edit_text && let Some(p) = batch.pending.get_mut(i) { p.source.text = text; changed = true; }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(i) = write_new && let Some(p) = batch.pending.get_mut(i) { p.source.reuse_source = None; changed = true; }
+        if let Some(i) = skip_failure && i < batch.failures.len() { batch.failures.remove(i); changed = true; }
+        // Reworded: the failed line goes back into the plan, open for editing, to be written again.
+        if let Some(i) = edit_failure && i < batch.failures.len() {
+            let problem = batch.failures.remove(i).problem;
+            let at = batch.pending.partition_point(|p| p.origin.number < problem.origin.number);
+            batch.pending.insert(at, problem);
+            ui.ctx().data_mut(|d| d.insert_temp(editing_id, at));
+            changed = true;
+        }
+        if changed { save_worksheet(st); }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(number) = pick_for {
             st.proposal_bank_picker = Some(ProposalBankPicker {
-                batch, number, query: String::new(), book: String::new(), concept: String::new(),
+                batch: batch_id.clone(), number, query: String::new(), book: String::new(), concept: String::new(),
                 kind: String::new(), limit: 60, bank: load_proposal_bank(st),
             });
         }
         proposal_bank_picker(ctx, st);
     }
-    if let Some(count) = convert && let Some(batch) = &st.library.worksheet {
-        let questions = batch.pending.iter().filter(|problem| !problem.source.text().is_empty())
-            .take(count).cloned().collect::<Vec<_>>();
+    if discard {
+        st.library.worksheet = None;
+        st.confirm_discard_plan = false;
+        st.worksheet_mode = false;
+        save_worksheet(st);
+        return;
+    }
+    if pause && let Ok(mut job) = st.batch_job.lock() { job.pause_after_current = true; }
+    if stop_now { stop_batch(st); return; }
+    if repair { start_repair_worksheet_drafts(st, ctx, cfg, flagged); return; }
+    if let Some(i) = retry && let Some(problem) = st.library.worksheet.as_ref().and_then(|b| b.failures.get(i)).map(|f| f.problem.clone()) {
+        st.batch_started = now;
+        st.batch_written_before = written;
+        convert_worksheet(st, ctx, cfg, vec![problem]);
+        return;
+    }
+    if write_selected && let Some(batch) = &st.library.worksheet {
+        let questions: Vec<_> = batch.pending.iter().filter(|p| !p.skip && !p.source.text().is_empty()).cloned().collect();
         if !questions.is_empty() {
+            st.batch_started = now;
+            st.batch_written_before = written;
             convert_worksheet(st, ctx, cfg, questions);
             return;
         }
     }
+    // A pressed step pill: Try opens the next one to try (Plan and Add are this page).
+    if let Some(jump) = st.batch_jump.take() && jump == 1 && open.is_none() {
+        open = next_try.clone();
+    }
+    if let Some(saved) = open { open_worksheet_draft(st, saved); }
+}
 
-    let Some(batch) = &st.library.worksheet else { return };
-    let mut retry = None;
-    let mut discard = None;
-    if !batch.failures.is_empty() {
-        ui.add_space(12.0);
-        pageshell::card(ui, |ui| {
-            pageshell::heading(ui, "Problems without a draft");
-            for (index, failure) in batch.failures.iter().enumerate() {
-                ui.push_id(failure.problem.origin.number, |ui| {
-                    ui.add(egui::Label::new(theme::strong(format!("Problem {} · {}", failure.problem.origin.number, failure.problem.source.location))).wrap());
-                    ui.add(egui::Label::new(theme::text(failure.problem.source.text())).wrap());
-                    ui.add(egui::Label::new(theme::muted(&failure.error)).wrap());
-                    ui.horizontal_wrapped(|ui| {
-                        let retry_button = pageshell::outline(ui, "Retry conversion");
-                        retry_button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true,
-                            format!("Retry conversion for problem {}", failure.problem.origin.number)));
-                        if retry_button.clicked() { retry = Some(index); }
-                        if ui.link("Skip problem").clicked() { discard = Some(index); }
-                    });
-                    ui.separator();
-                });
-            }
-        });
-    }
-    if let Some(index) = retry {
-        let problem = batch.failures[index].problem.clone();
-        convert_worksheet(st, ctx, cfg, vec![problem]);
-        return;
-    }
-    if let Some(index) = discard {
-        if let Some(batch) = st.library.worksheet.as_mut() { batch.failures.remove(index); }
-        save_worksheet(st);
-    }
+fn batch_pending_len(st: &State) -> usize {
+    st.library.worksheet.as_ref().map_or(0, |b| b.pending.len())
+}
 
-    if let Some(batch) = &st.library.worksheet {
-        let drafts = worksheet_drafts(&st.library, &batch.id);
-        if !drafts.is_empty() {
-            let mut open = None;
-            let mut repair_flagged = false;
-            let mut finished_open: Option<Saved> = None;
-            if st.published.is_none() { st.published = Some(published_ids()); }
-            ui.add_space(12.0);
-            pageshell::card(ui, |ui| {
-                pageshell::heading(ui, "Review worksheet drafts");
-                let approved = drafts.iter().filter(|(_, draft)| draft.reviewed).count();
-                let published = st.published.clone().unwrap_or_default();
-                let added = drafts.iter().filter(|(_, d)| published.contains(&d.id)).count();
-                let line = if added > 0 { format!("{approved} of {} drafts approved · {added} in MyOpenMath", drafts.len()) } else { format!("{approved} of {} drafts approved", drafts.len()) };
-                ui.label(theme::muted(line));
-                let flagged = drafts.iter().filter(|(_, draft)| needs_worksheet_repair(draft, &published)).count();
-                if flagged > 0 {
-                    repair_flagged = pageshell::outline(ui, &format!("Repair {flagged} flagged draft{}", if flagged == 1 { "" } else { "s" })).clicked();
-                }
-                let mut add_next = None;
-                if let Some((_, next)) = drafts.iter().find(|(_, draft)| !draft.reviewed) {
-                    if pageshell::primary(ui, "Continue reviewing").clicked() { open = Some(((*next).clone(), false)); }
-                } else if let Some((_, next)) = drafts.iter().find(|(_, d)| !published.contains(&d.id)) {
-                    // All approved: the last stretch is adding them, one press each.
-                    if pageshell::primary(ui, "Add the Next One to MyOpenMath").clicked() { add_next = Some((*next).clone()); }
-                } else if added > 0 {
-                    ui.label(RichText::new("✔ Every draft from this worksheet is in MyOpenMath.").color(theme::green()));
-                }
-                if let Some(next) = add_next { open = None; finished_open = Some(next); }
-                egui::CollapsingHeader::new("All worksheet drafts").default_open(true).show(ui, |ui| for (number, draft) in &drafts {
-                    ui.push_id(&draft.id, |ui| {
-                        let title = MomQuestion::parse(&draft.src).name;
-                        let response = ui.link(format!("Problem {number} · {title}"));
-                        if response.clicked() { open = Some(((*draft).clone(), false)); }
-                        let status = if published.contains(&draft.id) { "In MyOpenMath" } else if draft.reviewed { "Ready to add" } else { saved_status(draft) };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::muted(status).size(13.0));
-                            let feedback = ui.link("Give feedback");
-                            feedback.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true,
-                                format!("Give feedback on problem {number}")));
-                            if feedback.clicked() { open = Some(((*draft).clone(), true)); }
-                        });
-                    });
-                });
-            });
-            if repair_flagged {
-                let published = st.published.as_ref().unwrap();
-                let flagged = drafts.into_iter().filter(|(_, draft)| needs_worksheet_repair(draft, published))
-                    .map(|(_, draft)| draft.clone()).collect();
-                start_repair_worksheet_drafts(st, ctx, cfg, flagged);
-                return;
-            }
-            // Finished with this worksheet, whatever is left: the drafts stay in My Questions, and
-            // D.A.D stops opening on Convert for it.
-            ui.add_space(6.0);
-            if st.confirm_close_worksheet {
-                let waiting = st.library.worksheet.as_ref().map_or(0, |b| b.pending.len() + b.failures.len());
-                let ask = if waiting > 0 { format!("Close this worksheet? Its drafts stay in My Questions; the {waiting} problems not converted yet are dropped.") } else { "Close this worksheet? Its drafts stay in My Questions.".into() };
-                ui.add(egui::Label::new(theme::muted(ask).size(13.0)).wrap());
-                ui.horizontal(|ui| {
-                    if crate::kit::secondary(ui, "Close It", 32.0).clicked() {
-                        st.library.worksheet = None;
-                        st.confirm_close_worksheet = false;
-                        st.worksheet_mode = false;
-                        save_worksheet(st);
-                    }
-                    if crate::kit::secondary(ui, "Keep It", 32.0).clicked() { st.confirm_close_worksheet = false; }
-                });
-            } else if crate::kit::link(ui, "I'm done with this worksheet", false).clicked() {
-                st.confirm_close_worksheet = true;
-            }
-            if let Some((saved, feedback)) = open {
-                open_worksheet_draft(st, saved);
-                if feedback { focus_feedback(st); }
-            }
-            if let Some(saved) = finished_open { open_saved(st, saved); st.step = Step::Copy; }
-        }
-    }
+/// A thin bar, filled by `fraction` (0 to 1), as the writing card draws its own.
+fn progress_bar(ui: &mut Ui, fraction: f32) {
+    let w = ui.available_width().min(420.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, theme::field());
+    let mut fill = rect;
+    fill.max.x = rect.min.x + rect.width() * fraction.clamp(0.0, 1.0);
+    ui.painter().rect_filled(fill, 3.0, theme::accent_col());
 }
 
 fn needs_worksheet_repair(draft: &Saved, published: &std::collections::HashSet<String>) -> bool {
@@ -2921,7 +3314,7 @@ fn worksheet_navigation(ui: &mut Ui, st: &mut State) -> bool {
     let mut open = None;
     let mut back = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(theme::strong(format!("Worksheet problem {} · draft {} of {}", origin.number, position + 1, drafts.len())));
+        ui.label(theme::strong(format!("Question {} of the set · draft {} of {}", origin.number, position + 1, drafts.len())));
         if let Some(previous) = position.checked_sub(1).and_then(|index| drafts.get(index))
             && pageshell::outline(ui, "Previous draft").clicked()
         {
@@ -2933,7 +3326,7 @@ fn worksheet_navigation(ui: &mut Ui, st: &mut State) -> bool {
             open = Some(next.1.clone());
         }
         if st.library.worksheet.as_ref().is_some_and(|batch| batch.id == origin.batch) {
-            back = ui.link("Back to worksheet").clicked();
+            back = ui.link("Back to the set").clicked();
         }
     });
     ui.add_space(8.0);
@@ -3148,7 +3541,7 @@ fn ai_card(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg, chosen: bool) {
         }
         // On Convert, which AI reads the worksheet, said where the AI is named (Claude can't read
         // pages as pictures, so Codex reads them when it is installed).
-        if st.worksheet_mode && st.step == Step::Describe && cfg.provider == "claude-cli" && ready {
+        if !st.worksheet_files.is_empty() && st.step == Step::Describe && cfg.provider == "claude-cli" && ready {
             // Two AIs at work: each named with its job, so Change plainly means the writer.
             let line = if local.contains(&"codex-cli") { "Claude writes the questions. Codex, also on this computer, reads the worksheet pages." } else { "Claude can't read PDFs or photos: upload Word or text, or change AI." };
             ui.add(egui::Label::new(theme::muted(line).size(12.5)).wrap());
@@ -3525,32 +3918,159 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
         }
         ui.add_space(12.0);
     }
+    // A set left open (the teacher pressed New Question, or came back later): one line back to it.
+    if let Some(batch) = st.library.worksheet.as_ref().filter(|_| !working) {
+        let written = st.library.questions.iter().filter(|q| q.worksheet_origin.as_ref().is_some_and(|o| o.batch == batch.id)).count();
+        let waiting = batch.pending.len() + batch.failures.len();
+        let title = if batch.title.is_empty() { batch.pending.first().or(batch.failures.first().map(|f| &f.problem)).map(|p| source_name(&p.source.location)).unwrap_or_else(|| "your set".into()) } else { batch.title.clone() };
+        let line = if waiting > 0 { format!("Open set: {title} · {written} written, {waiting} not yet") } else { format!("Open set: {title} · {written} written") };
+        let mut back = false;
+        egui::Frame::new().fill(theme::field()).stroke(egui::Stroke::new(1.0, theme::border())).corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(theme::strong(&line).size(13.5)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        back = crate::kit::secondary(ui, "Back to It", 32.0).clicked();
+                    });
+                });
+            });
+        if back { st.worksheet_mode = true; return; }
+        ui.add_space(12.0);
+    }
     pageshell::card(ui, |ui| {
         control_edges(ui);
-        pageshell::heading(ui, "What question do you need?");
-        ui.add(egui::Label::new(theme::muted("Describe it in your own words. The AI decides anything you leave open.").size(13.0)).wrap());
+        pageshell::heading(ui, "What should D.A.D write?");
+        ui.add(egui::Label::new(theme::muted("One question or a set: type it, name a book section, or drop a worksheet anywhere on this window.").size(13.0)).wrap());
         ui.add_space(8.0);
-        let f = &mut st.form;
-        // Inset like the dropdowns' text below it.
-        let hint = if cfg!(target_arch = "wasm32") {
-            "For example: Ask students to compare two linear graphs."
+        let picture_blocked = cfg.provider == "claude-cli";
+        let mut picked = crate::platform::take_question_image();
+        // Files from the composer's Attach (or Sources' "Bring in a worksheet").
+        let mut attach = std::mem::take(&mut st.attach_now);
+        let worksheet_job = batch_busy(st) || st.job.lock().map(|j| j.busy && matches!(j.what, "Reading worksheet" | "Planning questions" | "Planning assignment from ebook")).unwrap_or(false);
+        let count = compose_count(st);
+        // What the one button does follows what is in the box: files are read into a plan, a
+        // book section is found, a count is planned, and anything else is one question.
+        let action = compose_action(st, count);
+        let missing = if worksheet_job {
+            Some("D.A.D is working on a set. Write is free when it finishes.")
+        } else if !ai_ready(cfg) {
+            Some(if !st.ai_chosen { "Pick an AI in the Your AI card first." }
+                else if cfg.provider != "openrouter" && crate::ai::key_owner(&crate::ai::clean_key(&st.ai_card_key)) == Some("OpenRouter") {
+                    "Use your pasted key with OpenRouter in the Your AI card to start writing."
+                }
+                else if cfg.provider == "account" { "Sign in to D.A.D in the Your AI card first." }
+                else if cfg.provider == "cloud" { "Paste your Ollama Cloud key in the Your AI card first." }
+                else if cfg.provider == "openrouter" { "Paste your OpenRouter key in the Your AI card first." }
+                else { "Your AI isn't ready yet: finish it in the Your AI card." })
+        } else if st.topic_image.is_some() && action == ComposeAction::Write {
+            picture_blocked.then_some("Choose an AI that can read uploaded pictures, or describe the topic in words.")
+        } else if action == ComposeAction::Write {
+            st.form.missing()
+        } else if action == ComposeAction::Book && book_brief_empty(st) {
+            Some(BOOK_HINT)
         } else {
-            "For example: Compare two linear graphs, or Integrated Math 1, section 3.1 homework."
+            None
         };
-        let description = ui.add(egui::TextEdit::multiline(&mut f.topic_text).desired_width(f32::INFINITY)
-            .margin(egui::Margin::symmetric(12, 8))
-            .desired_rows(3).hint_text(hint));
-        description.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Describe the question"));
-        // Enter stays a new line (it is a paragraph box); Ctrl+Enter (⌘Enter on a Mac) sends it, as
-        // in chat and mail apps, and says so under the box, where the hands already are.
-        let send_key = description.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let mut send_key = false;
+        let mut press = false;
+        let mut wrap_primary: Option<String> = None;
+        // One box, framed like a chat composer: what is attached, the words, then its controls.
+        let frame = egui::Frame::new().fill(theme::card()).stroke(egui::Stroke::new(1.5, theme::edge()))
+            .corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 });
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            compose_chips(ui, st, picture_blocked);
+            if st.compose_book {
+                compose_book_field(ui, st, &mut send_key);
+            }
+            let f = &mut st.form;
+            let book_open = st.compose_book;
+            let hint = if cfg!(target_arch = "wasm32") {
+                "For example: Compare two linear graphs, or 5 questions on slope, getting harder."
+            } else {
+                "For example: Slope from two points · 5 questions on slope, getting harder · Integrated Math 1, 3.1 homework"
+            };
+            // With a book section open, the box stays for anything to add to it.
+            let hint = if book_open { "Anything to add? For example: make them harder, or word problems only (optional)" } else { hint };
+            {
+                let description = ui.add(egui::TextEdit::multiline(&mut f.topic_text).desired_width(f32::INFINITY)
+                    .frame(egui::Frame::NONE).margin(egui::Margin::symmetric(2, 4))
+                    .desired_rows(if book_open { 2 } else { 3 }).hint_text(hint));
+                description.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Describe the question or the set"));
+                // Enter stays a new line (it is a paragraph box); Ctrl+Enter (⌘Enter on a Mac) sends it.
+                send_key |= description.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+            }
+            ui.add_space(4.0);
+            let r = ui.separator();
+            let _ = r;
+            ui.horizontal_wrapped(|ui| {
+                attach |= crate::kit::tertiary(ui, egui_phosphor::regular::PAPERCLIP, "Attach", 32.0)
+                    .on_hover_text(if picture_blocked {
+                        "A worksheet (PDF, Word, text or photos) to turn into a set. This AI can't read a picture as a reference for one question."
+                    } else {
+                        "A worksheet (PDF, Word, text or photos) to turn into a set, or a picture to write one question from"
+                    })
+                    .clicked();
+                #[cfg(not(target_arch = "wasm32"))]
+                if !book_open && crate::kit::tertiary(ui, egui_phosphor::regular::BOOK_OPEN, "Book section", 32.0)
+                    .on_hover_text("Plan a set from a section of your ebook").clicked() {
+                    st.compose_book = true;
+                    st.focus_book = true;
+                }
+                ui.add_space(8.0);
+                ui.label(theme::muted("How many").size(12.5));
+                compose_count_picker(ui, st, count);
+                // The button sits at the row's end when it fits; otherwise on its own line below,
+                // never over the count.
+                let label = action.label(st, count);
+                let need = 48.0 + label.chars().count() as f32 * 9.0;
+                // A wrapping row reports its whole width as available; measure from the cursor.
+                let room = ui.max_rect().right() - ui.cursor().min.x - 8.0;
+                if room >= need {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        press = pageshell::primary_on(ui, &label, missing.is_none() && !working).clicked();
+                    });
+                } else {
+                    wrap_primary = Some(label);
+                }
+            });
+            if let Some(label) = wrap_primary.take() {
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    press = pageshell::primary_on(ui, &label, missing.is_none() && !working).clicked();
+                });
+            }
+        });
         let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            ui.label(theme::muted(format!("{shortcut} writes it")).size(11.5));
+            let verb = match action { ComposeAction::Write => "writes it", ComposeAction::Plan => "plans the set", ComposeAction::Read => "reads the files", ComposeAction::Book | ComposeAction::Cpm => "finds the section" };
+            ui.label(theme::muted(format!("{shortcut} {verb}")).size(11.5));
         });
+        if attach {
+            let mut offered: Vec<&str> = worksheet::EXTENSIONS.iter().chain(worksheet::IPHONE_PHOTOS).copied().collect();
+            offered.dedup();
+            if let Some(paths) = crate::platform::pick_files("Worksheets or a picture", &offered) {
+                for path in paths {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    if let Some(help) = worksheet::iphone_photo_help(&name) { st.topic_image_error = Some(help); continue; }
+                    match crate::platform::read(&path) {
+                        // One picture beside a one-question request is a reference picture; a
+                        // file, or a picture for a set, is a worksheet to read.
+                        Ok(bytes) if is_picture(&name) && count == 1 && !picture_blocked && st.topic_image.is_none()
+                            && !st.form.topic_text.trim().is_empty() && st.worksheet_files.is_empty() => {
+                            picked = Some(PickedFile { name, bytes });
+                        }
+                        Ok(bytes) => st.worksheet_files.push(PickedFile { name, bytes }),
+                        Err(error) => st.topic_image_error = Some(format!("Could not open {name}: {error}")),
+                    }
+                }
+            }
+        }
+        let f = &mut st.form;
         // Question code pasted here would go to the AI as a description; Import is where it belongs.
         if matches!(not_a_question(&f.topic_text), NotAQuestion::Link(_)) {
-            ui.add(egui::Label::new(theme::muted("That's a link: the AI can't open web pages. Describe the question in words, or bring a MyOpenMath question in with Import.").size(12.0)).wrap());
+            ui.add(egui::Label::new(theme::muted("That's a link: the AI can't open web pages. Describe the question in words, use Book section for an ebook link, or bring a MyOpenMath question in with Import.").size(12.0)).wrap());
         }
         let code_here = f.topic_text.trim().len() > 12 && looks_like_question_code(&f.topic_text);
         if code_here && crate::kit::link(ui, "This looks like MyOpenMath code. Bring it in with Import instead", true).clicked() {
@@ -3561,15 +4081,39 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             request_destination(ui.ctx(), Destination::Import);
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(section) = crate::mom::ebook::cpm_homework_section(&f.topic_text) {
-            let brief = f.topic_text.clone();
-            if !working && (pageshell::primary(ui, "Find CPM section").clicked() || send_key) {
-                let _ = crate::store::save_json(FORM, &st.form);
-                begin_cpm_assignment(st, ctx, brief, section);
+        let go = (press || send_key) && missing.is_none() && !working;
+        if go && action != ComposeAction::Write {
+            let _ = crate::store::save_json(FORM, &st.form);
+            match action {
+                ComposeAction::Read => {
+                    st.batch_title = Some(st.worksheet_files.iter().map(|file| file.name.clone()).collect::<Vec<_>>().join(", "));
+                    st.worksheet_mode = true;
+                    let cfg = worksheet_ai(cfg);
+                    read_worksheet(st, ctx, &cfg, None);
+                }
+                ComposeAction::Plan => {
+                    let mut request = st.form.topic_text.trim().to_string();
+                    if let Some(course) = st.form.course.and_then(|i| COURSES.get(i)) { request.push_str(&format!("\nCourse level: {}", course.0)); }
+                    plan_from_prompt(st, ctx, cfg, request, count);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ComposeAction::Cpm => {
+                    let brief = st.form.topic_text.clone();
+                    if let Some(section) = crate::mom::ebook::cpm_section(&brief) {
+                        st.compose_book = true;
+                        st.ebook_question_count = Some(count.max(if st.compose_count.is_some() { 1 } else { 10 }));
+                        begin_cpm_assignment(st, ctx, brief, section);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ComposeAction::Book => find_book_section(st, ctx, cfg, count),
+                _ => {}
             }
             return;
         }
+        // A set is planned from the box (or a book): its course level applies to every question in
+        // it; Topic and More options shape one question, so they show for one question only.
+        let set_action = action != ComposeAction::Write;
         let f = &mut st.form;
 
         // Course and Topic side by side: two choices that narrow the same thing.
@@ -3598,7 +4142,7 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
                 }
             });
             // Without a course the Topic menu has nothing to list: it appears once a course is picked.
-            if f.course.is_none() { return; }
+            if f.course.is_none() || set_action { return; }
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.x = spacing;
@@ -3614,69 +4158,15 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             });
         });
 
-        let mut picked = crate::platform::take_question_image();
-        let picture_blocked = cfg.provider == "claude-cli";
-        // The one action of this step sits right under what the teacher typed.
-        ui.add_space(16.0);
-        let worksheet_job = st.job.lock().map(|j| j.busy && matches!(j.what, "Reading worksheet" | "Converting worksheet")).unwrap_or(false);
-        let missing = if worksheet_job {
-            // Write waits for a worksheet job; say which, and where it is.
-            Some("D.A.D is working on your worksheet. Write is free when it finishes; see Convert.")
-        } else if !ai_ready(cfg) {
-            // Nothing chosen yet, there is nothing to finish: the card asks for a pick.
-            Some(if !st.ai_chosen { "Pick an AI in the Your AI card first." }
-                // The card already offers the way forward for an OpenRouter key: point at it.
-                else if cfg.provider != "openrouter" && crate::ai::key_owner(&crate::ai::clean_key(&st.ai_card_key)) == Some("OpenRouter") {
-                    "Use your pasted key with OpenRouter in the Your AI card to start writing."
-                }
-                else if cfg.provider == "account" { "Sign in to D.A.D in the Your AI card first." }
-                else if cfg.provider == "cloud" { "Paste your Ollama Cloud key in the Your AI card first." }
-                else if cfg.provider == "openrouter" { "Paste your OpenRouter key in the Your AI card first." }
-                else { "Your AI isn't ready yet: finish it in the Your AI card." })
-        } else if st.topic_image.is_some() {
-            picture_blocked.then_some("Choose an AI that can read uploaded pictures, or describe the topic in words.")
-        } else {
-            st.form.missing()
-        };
-        // Write, then the optional picture beside it, quieter: attach sits next to send.
-        let write = ui.horizontal_wrapped(|ui| {
-            let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
-            let now = std::mem::take(&mut st.write_now);
-            let write = (pageshell::primary_on(ui, "Write My Question", missing.is_none() && !working)
-                .on_hover_text(format!("Or press {shortcut} in the description")).clicked() || send_key || now)
-                && missing.is_none() && !working;
-            ui.add_space(12.0);
-            // Why it can't be used is on the button itself (hover), not a sentence in the main line
-            // of sight on every visit.
-            if ui.add_enabled_ui(!working && !picture_blocked, |ui| crate::kit::tertiary(ui, egui_phosphor::regular::IMAGE, "Add a reference picture", 36.0)).inner
-                .on_disabled_hover_text("Claude on this computer can't read pictures. To use a picture, change Your AI to one that can.")
-                .clicked() {
-                match crate::platform::pick_question_image() {
-                    Ok(file) => picked = file,
-                    Err(error) => st.topic_image_error = Some(error),
-                }
+        if set_action {
+            ui.add_space(8.0);
+            if let Some(why) = missing {
+                if why == BOOK_HINT { crate::kit::gated_hint(ui, why); } else { crate::kit::gated_reason(ui, why); }
             }
-            // A blocked action says why in one short line (the hover has the full sentence).
-            if picture_blocked && st.topic_image.is_none() {
-                ui.label(theme::muted("This AI can't read pictures").size(12.0));
-                // The way forward, not only the reason: Your AI opens with the other choices.
-                if crate::kit::quiet_link_h(ui, "Change AI", 32.0).on_hover_text("Open Your AI to pick one that reads pictures").clicked() {
-                    st.ai_open = true;
-                }
-            }
-            if st.topic_image.is_none() && !picture_blocked && !working && ai_ready(cfg) {
-                // As Convert and Import say: a photo can be dropped here too.
-                ui.label(theme::muted("or drop a photo on this window").size(12.0));
-            }
-            if let Some(image) = &st.topic_image {
-                ui.label(theme::muted(&image.name));
-                if ui.link("Remove picture").clicked() {
-                    st.topic_image = None;
-                    st.topic_image_error = None;
-                }
-            }
-            write
-        }).inner;
+            error_box(ui, st);
+            return;
+        }
+        let write = go;
         if let Some(help) = picked.as_ref().and_then(|image| worksheet::iphone_photo_help(&image.name)) {
             st.topic_image_error = Some(help);
         } else if let Some(image) = picked {
@@ -3759,6 +4249,305 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             }
         });
     });
+}
+
+/// The book field's wait: an ordinary step, said quietly (amber is for real blockers).
+const BOOK_HINT: &str = "Type the book and section first, such as Integrated Math 1, 3.1.";
+
+/// What the composer's one button does, from what is in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum ComposeAction {
+    /// One question from the words (and a reference picture).
+    Write,
+    /// A set of questions planned from the words.
+    Plan,
+    /// Attached worksheets read into a set.
+    Read,
+    /// The book-section field: find the section and plan from it.
+    Book,
+    /// "Integrated Math 1, 3.1 homework" typed in the box: the CPM section is found.
+    Cpm,
+}
+
+impl ComposeAction {
+    fn label(self, st: &State, count: usize) -> String {
+        match self {
+            Self::Write => "Write My Question".into(),
+            Self::Plan => format!("Plan {count} Questions"),
+            Self::Read => if st.worksheet_files.len() == 1 { "Read It and Plan".into() } else { format!("Read {} Files and Plan", st.worksheet_files.len()) },
+            Self::Book => "Find the Section".into(),
+            Self::Cpm => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(section) = crate::mom::ebook::cpm_section(&st.form.topic_text) { return format!("Plan From Section {section}"); }
+                "Find the Section".into()
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn book_brief_empty(st: &State) -> bool { st.ebook_brief.trim().is_empty() && st.ebook_lessons.is_empty() }
+#[cfg(target_arch = "wasm32")]
+fn book_brief_empty(_st: &State) -> bool { true }
+
+fn compose_action(st: &State, count: usize) -> ComposeAction {
+    if !st.worksheet_files.is_empty() { return ComposeAction::Read; }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if st.compose_book { return ComposeAction::Book; }
+        // A section by name plans a set when the teacher asks for homework or more than one; "one
+        // question for section 3.1" stays one question.
+        let text = &st.form.topic_text;
+        if crate::mom::ebook::cpm_homework_section(text).is_some() || (count > 1 && crate::mom::ebook::cpm_section(text).is_some()) {
+            return ComposeAction::Cpm;
+        }
+    }
+    // A set needs words to plan from; a count alone with an empty box still writes nothing.
+    if count > 1 && cfg!(not(target_arch = "wasm32")) { ComposeAction::Plan } else { ComposeAction::Write }
+}
+
+/// The set size: the teacher's pick in "How many", else a count in the request, else one.
+fn compose_count(st: &State) -> usize {
+    st.compose_count.or_else(|| requested_count(&st.form.topic_text)).unwrap_or(1).clamp(1, 20)
+}
+
+/// A count asked for in words: "5 questions", "five practice problems", "a set of 8", "10 more".
+fn requested_count(text: &str) -> Option<usize> {
+    const WORDS: [&str; 20] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase).collect();
+    let number = |w: &str| w.parse::<usize>().ok().or_else(|| WORDS.iter().position(|n| *n == w).map(|i| i + 1));
+    for (i, word) in words.iter().enumerate() {
+        let Some(n) = number(word) else { continue };
+        if !(2..=20).contains(&n) { continue; }
+        // The noun within three words after it ("5 practice questions", "8 more word problems").
+        let noun = words[i + 1..].iter().take(4).any(|w| matches!(w.as_str(), "questions" | "problems" | "items" | "exercises"));
+        let set = i >= 2 && words[i - 2] == "set" && words[i - 1] == "of";
+        if noun || set { return Some(n); }
+    }
+    None
+}
+
+fn is_picture(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| ["png", "jpg", "jpeg", "webp", "gif"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+/// "How many": 1, 5, 10, or any number up to 20.
+fn compose_count_picker(ui: &mut Ui, st: &mut State, count: usize) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let book = st.compose_book;
+    for n in [1usize, 5, 10] {
+        let on = count == n;
+        // For a book section, "1" means as many as the section needs.
+        let text = if book && n == 1 { "Auto".to_string() } else { n.to_string() };
+        let r = ui.add(egui::Button::new(theme::strong(text).size(13.0))
+            .fill(if on { theme::accent_faded() } else { theme::card() })
+            .stroke(egui::Stroke::new(1.0, if on { theme::accent_col() } else { theme::edge() }))
+            .corner_radius(egui::CornerRadius::ZERO).min_size(egui::vec2(36.0, 32.0)))
+            .on_hover_text(if n == 1 { "One question".to_string() } else { format!("A set of {n}, planned first so you can choose") });
+        if r.clicked() { st.compose_count = Some(n); }
+    }
+    // Any other number: typed here, or in the request ("7 questions").
+    let mut other = if [1, 5, 10].contains(&count) { 0 } else { count };
+    let on = other > 0;
+    let r = ui.add_sized([52.0, 32.0], egui::DragValue::new(&mut other).range(0..=20).speed(0.1)
+        .custom_formatter(|v, _| if v < 1.0 { "other".into() } else { format!("{v}") }))
+        .on_hover_text("Another number, up to 20: drag, or click and type it");
+    if on { ui.painter().rect_stroke(r.rect, 0.0, egui::Stroke::new(1.0, theme::accent_col()), egui::StrokeKind::Inside); }
+    if r.changed() && other >= 1 { st.compose_count = Some(other); }
+    ui.spacing_mut().item_spacing.x = 8.0;
+}
+
+/// What is attached to the composer, as chips with their own ×.
+fn compose_chips(ui: &mut Ui, st: &mut State, picture_blocked: bool) {
+    if st.worksheet_files.is_empty() && st.topic_image.is_none() { return; }
+    let mut drop_file = None;
+    let mut drop_picture = false;
+    let mut as_worksheet = false;
+    ui.horizontal_wrapped(|ui| {
+        for (i, file) in st.worksheet_files.iter().enumerate() {
+            if chip(ui, egui_phosphor::regular::FILE_TEXT, &file.name, "worksheet") { drop_file = Some(i); }
+        }
+        if let Some(image) = &st.topic_image {
+            if chip(ui, egui_phosphor::regular::IMAGE, &image.name, "reference picture") { drop_picture = true; }
+            if !picture_blocked && crate::kit::quiet_link_h(ui, "Read it as a worksheet", 28.0).clicked() { as_worksheet = true; }
+        }
+    });
+    // A picture that this AI can't use as a reference is read as a worksheet; say why, with the way out.
+    if picture_blocked && st.worksheet_files.iter().any(|f| is_picture(&f.name)) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::muted("This AI can't read pictures, so a picture is read as a worksheet.").size(12.0));
+            if crate::kit::quiet_link_h(ui, "Change AI", 28.0).on_hover_text("Open Your AI to pick one that reads pictures").clicked() {
+                st.ai_open = true;
+            }
+        });
+    }
+    if let Some(i) = drop_file { st.worksheet_files.remove(i); }
+    if drop_picture { st.topic_image = None; st.topic_image_error = None; }
+    if as_worksheet && let Some(image) = st.topic_image.take() { st.worksheet_files.push(image); }
+    ui.add_space(4.0);
+}
+
+/// One attachment: icon, name, what it is, and ×. True when × was pressed.
+fn chip(ui: &mut Ui, icon: &str, name: &str, kind: &str) -> bool {
+    let mut remove = false;
+    egui::Frame::new().fill(theme::field()).stroke(egui::Stroke::new(1.0, theme::border()))
+        .corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon).size(15.0).color(theme::accent_col()));
+                ui.label(theme::strong(name).size(13.0));
+                ui.label(theme::muted(format!("· {kind}")).size(12.0));
+                remove = ui.add(egui::Button::new(RichText::new(egui_phosphor::regular::X).size(13.0)).frame(false).min_size(egui::vec2(24.0, 24.0)))
+                    .on_hover_text(format!("Remove {name}")).clicked();
+            });
+        });
+    remove
+}
+
+/// The composer's book-section field: a section by name, or its link. The other ways to bring in
+/// a book (a saved site, a signed-in chapter) are folded under it.
+#[cfg(not(target_arch = "wasm32"))]
+fn compose_book_field(ui: &mut Ui, st: &mut State, send_key: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(egui_phosphor::regular::BOOK_OPEN).size(15.0).color(theme::accent_col()));
+        ui.label(theme::strong("Book section").size(13.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new(egui_phosphor::regular::X).size(13.0)).frame(false).min_size(egui::vec2(24.0, 24.0)))
+                .on_hover_text("Close the book section").clicked() { st.compose_book = false; }
+        });
+    });
+    let field = ui.add(egui::TextEdit::singleline(&mut st.ebook_brief).desired_width(f32::INFINITY)
+        .margin(egui::Margin::symmetric(10, 7))
+        .hint_text("Integrated Math 1, 3.1 — or paste the section's link"));
+    if std::mem::take(&mut st.focus_book) { field.request_focus(); }
+    field.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Book section"));
+    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { *send_key = true; }
+    if st.ebook_waiting_for_cpm {
+        ui.add(egui::Label::new(theme::muted("Sign in to CPM in the browser panel; D.A.D finds the section when you're in.").size(12.5)).wrap());
+    }
+    // The lessons of a CPM section, once found: tick the ones the set covers.
+    if !st.ebook_lessons.is_empty() {
+        ui.add_space(4.0);
+        ui.label(theme::strong("Which lessons should the set cover?").size(13.0));
+        ui.horizontal_wrapped(|ui| {
+            for lesson in &mut st.ebook_lessons { ui.checkbox(&mut lesson.included, &lesson.label); }
+        });
+    }
+    ui.add_space(2.0);
+    egui::CollapsingHeader::new(theme::muted("Not CPM, or not found? Another book site or a signed-in chapter").size(12.0)).id_salt("mom_book_more").show(ui, |ui| {
+        ebook_space_picker(ui, st);
+        if ui.link("Use saved ebook site").clicked() {
+            match crate::mom::ebook::saved_login(st.ebook_space) {
+                Ok(Some(login)) => { st.ebook_brief.clone_from(&login.site); st.error = None; }
+                Ok(None) => st.error = Some("Add an ebook site in Settings → Saved logins first.".into()),
+                Err(error) => st.error = Some(error),
+            }
+        }
+        ui.add(egui::Label::new(theme::muted("For a signed-in chapter: save the bookmark below in your browser as Send Chapter to D.A.D, open the chapter, click the bookmark, and paste what it copies into the box above.").size(12.0)).wrap());
+        if ui.button("Copy chapter bookmark address").clicked() {
+            ui.ctx().copy_text(crate::mom::ebook::BOOKMARK.lines().map(str::trim).collect::<Vec<_>>().join(" "));
+        }
+        ebook_plan_options(ui, st);
+    });
+    ui.add_space(6.0);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compose_book_field(_ui: &mut Ui, _st: &mut State, _send_key: &mut bool) {}
+
+/// The book-section field's action: a CPM section by name, its lessons once found, an OER
+/// Bookshelf link (its objectives become the plan), a pasted chapter, or another ebook opened.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_book_section(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, count: usize) {
+    use crate::mom::ebook;
+    // What the teacher typed in the box goes with the section, as the set's instructions.
+    st.ebook_instructions = st.form.topic_text.trim().to_string();
+    st.ebook_question_count = Some(if st.compose_count.is_some() || count > 1 { count } else { 10 });
+    let brief = st.ebook_brief.trim().to_string();
+    // The lessons are on screen: plan from the ticked ones.
+    if !st.ebook_lessons.is_empty() {
+        let selected: Vec<_> = st.ebook_lessons.iter().filter(|lesson| lesson.included)
+            .map(|lesson| (lesson.label.clone(), lesson.url.clone())).collect();
+        if selected.is_empty() { st.error = Some("Tick at least one lesson.".into()); return; }
+        let dpr = f64::from(ctx.pixels_per_point());
+        let surface = crate::mom::desktop_browser::Surface::Ebook(st.ebook_space);
+        st.batch_title = Some(brief.clone());
+        plan_ebook_assignment(st, ctx, cfg, brief, move || {
+            let tab = crate::mom::desktop_browser::tab(surface, dpr)?;
+            ebook::read_cpm_lessons(&tab, &selected)
+        });
+        st.worksheet_mode = true;
+        return;
+    }
+    if brief.starts_with("DADEBOOK1") {
+        let Some(chapter) = ebook::captured_chapter(&brief) else {
+            st.error = Some("This chapter could not be read. Open the chapter and copy it again.".into());
+            return;
+        };
+        st.batch_title = Some(chapter.url.clone());
+        plan_ebook_assignment(st, ctx, cfg, String::new(), move || Ok(chapter));
+        st.worksheet_mode = true;
+        return;
+    }
+    if let Some(section) = ebook::cpm_section(&brief) {
+        begin_cpm_assignment(st, ctx, brief, section);
+        return;
+    }
+    let Some(url) = ebook::reader_url(&brief) else {
+        st.error = Some("D.A.D finds CPM Integrated Math 1 sections by name (such as Integrated Math 1, 3.1). For another book, paste the section's link.".into());
+        return;
+    };
+    if ebook::is_bookshelf(&url) {
+        let location = ebook::section_reference(url.clone());
+        st.goals_to_plan = Some(location.clone());
+        st.batch_title = Some(location);
+        st.worksheet_mode = true;
+        st.batch_started = ctx.input(|i| i.time);
+        let job = start(st, "Reading ebook section");
+        let ctx = ctx.clone();
+        run_bg(async move { finish(&job, &ctx, Outcome::EbookGoals(ebook::bookshelf_goals(&url))); });
+    } else {
+        st.ebook_url = brief;
+        open_ebook(st, ctx, url);
+    }
+}
+
+
+/// A set planned from the teacher's own words: the plan is the same checklist a worksheet or a
+/// book section makes, so nothing is written until the teacher picks.
+#[cfg(not(target_arch = "wasm32"))]
+fn plan_from_prompt(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, request: String, count: usize) {
+    use crate::mom::ebook;
+    let saved: Vec<_> = st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
+        .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect();
+    let reuse_target = saved.len().min(count / 2);
+    let first_line = request.lines().next().unwrap_or(&request).to_string();
+    st.batch_title = Some(format!("“{first_line}”"));
+    st.worksheet_mode = true;
+    st.current = None;
+    st.preview_html = None;
+    st.batch_started = ctx.input(|i| i.time);
+    let job = start(st, "Planning questions");
+    let (ctx, cfg) = (ctx.clone(), cfg.clone());
+    run_bg(async move {
+        // Each goal carries the request it came from, so Sources and Try it can name it.
+        let first = request.lines().next().unwrap_or(&request);
+        let short: String = first.chars().take(80).collect();
+        let location = if first.chars().count() > 80 { format!("“{short}…”") } else { format!("“{short}”") };
+        let result = ebook::prompt_plan(&request, &cfg, count, reuse_target, &saved)
+            .map(|goals| goals.into_iter().map(|mut goal| { goal.location.clone_from(&location); goal }).collect());
+        finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target: 0 });
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn plan_from_prompt(_st: &mut State, _ctx: &egui::Context, _cfg: &crate::ai::AiCfg, _request: String, _count: usize) {}
+
+/// A set's source as the teacher would name it: "slope-worksheet.pdf", not "…, page 1".
+fn source_name(location: &str) -> String {
+    location.split(", page").next().unwrap_or(location).trim().to_string()
 }
 
 /// How many of the "More options" differ from their defaults, so a closed section still says it holds choices.
@@ -4364,6 +5153,7 @@ fn follow_up_context(current: &Current) -> String {
     context
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn focus_feedback(st: &mut State) {
     st.focus_question_feedback = true;
     #[cfg(not(target_arch = "wasm32"))]
@@ -4510,6 +5300,7 @@ fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &c
 
 fn show_worksheet_source(ui: &mut Ui, current: &Current) {
     if let Some((_, source)) = current.request.split_once("\n\nSource worksheet problem:\n")
+        .or_else(|| current.request.split_once("\n\nSource learning goal:\n"))
         .or_else(|| current.request.split_once("\n\nSource ebook learning goal:\n"))
     {
         egui::ScrollArea::vertical().id_salt("worksheet_source_text").max_height(125.0).show(ui, |ui| {
@@ -4604,11 +5395,17 @@ fn browser_layout_keeps_both_panes_visible_in_split_view() {
 fn browser_layout_buttons(ui: &mut Ui, browser: &mut crate::mom::desktop_browser::Panel) {
     use crate::mom::desktop_browser::Layout;
     for (mode, label, hint) in [
-        (Layout::Floating, "PiP", "Float the browser over your workspace"),
+        (Layout::Floating, "Float", "Float the browser over your workspace"),
         (Layout::Split, "Split", "Show the browser beside your workspace"),
         (Layout::Full, "Full", "Fill the workspace with the browser"),
     ] {
-        if ui.selectable_label(browser.layout() == mode, label).on_hover_text(hint).clicked() {
+        // 32 px targets, like every other control (the bare labels were about 20 px).
+        let on = browser.layout() == mode;
+        let r = ui.add(egui::Button::new(theme::strong(label).size(13.0)).selected(on)
+            .fill(if on { theme::accent_faded() } else { theme::card() })
+            .stroke(egui::Stroke::new(1.0, if on { theme::accent_col() } else { theme::edge() }))
+            .min_size(egui::vec2(52.0, 32.0)));
+        if r.on_hover_text(hint).clicked() {
             browser.set_layout(mode);
             ui.ctx().request_repaint();
         }
@@ -4646,7 +5443,7 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
     let mut back = false;
     let mut capture = false;
     ui.horizontal_wrapped(|ui| {
-        let back_label = if from_settings { "Back to settings" } else { "Back to Convert" };
+        let back_label = if from_settings { "Back to settings" } else { "Back to Questions" };
         back = ui.add_enabled(!working, egui::Button::new(back_label)).clicked();
         ui.label(theme::serif("Ebook browser").size(22.0));
         ui.add_enabled_ui(!working && st.ebook_login_form.is_none(), |ui| {
@@ -4835,7 +5632,7 @@ fn ebook_login_prompt(ctx: &egui::Context, st: &mut State) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn switch_student_draft(st: &mut State, ctx: &egui::Context, draft: Saved) {
-    let layout = st.browser.layout();
+    let layout = if st.browser.surface() == Some(crate::mom::desktop_browser::Surface::Student) { st.browser.layout() } else { crate::mom::desktop_browser::Layout::Full };
     open_worksheet_draft(st, draft);
     st.student_url = None;
     st.student_text = None;
@@ -4963,10 +5760,11 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
         ui.add(egui::Label::new(theme::text(&c.q.name)).wrap());
     }
     if student {
+        let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
         let guidance = if st.current.as_ref().is_some_and(|current| current.passed == Some(true)) {
-            "Check the answer and any student help before approving. Esc to return. Ctrl/⌘+Enter to approve."
+            format!("Check the answer and any student help before approving. Esc to return. {shortcut} approves.")
         } else {
-            "Inspect the question and worked solution. Esc returns to review."
+            "Inspect the question and worked solution. Esc returns to review.".to_string()
         };
         ui.label(theme::muted(guidance));
         let (feedback, capture) = ui.horizontal_wrapped(|ui| {
@@ -5108,7 +5906,8 @@ fn open_sandbox(st: &mut State, ctx: &egui::Context, text_mode: bool) {
         st.student_text = None;
         st.student_url = None;
         st.log.clear();
-        let layout = st.browser.layout();
+        // Kept when the preview is reopened; a first preview fills the workspace.
+        let layout = if st.browser.surface() == Some(Surface::Student) { st.browser.layout() } else { crate::mom::desktop_browser::Layout::Full };
         st.browser.close();
         st.browser.open(Surface::Student);
         st.browser.set_layout(layout);
@@ -5494,8 +6293,11 @@ fn side(ui: &mut Ui, ctx: &egui::Context, st: &mut State) {
         if busy(st) && !st.library.questions.is_empty() {
             ui.add_space(4.0);
             let what = st.job.lock().map(|j| j.what).unwrap_or("");
-            let job = match what { "Writing" => "the question being written is done", "Revising" => "the rewrite is done", "MyOpenMath" => "the add to MyOpenMath is done", _ => "the worksheet job is done" };
-            ui.add(egui::Label::new(theme::muted(format!("Open and Delete wait until {job}. To stop it, press Show, then Stop.")).size(12.0)).wrap());
+            let job = match what { "Writing" => "the question being written is done", "Revising" => "the rewrite is done", "MyOpenMath" => "the add to MyOpenMath is done",
+                "Planning questions" | "Planning assignment from ebook" => "the plan is ready", "Reading worksheet" | "Reading ebook section" => "the reading is done", "Converting worksheet" => "the set is written", "Repairing worksheet" => "the fixes are done", _ => "this is done" };
+            // Where Stop is: on the job's own card. Away from Questions, Show goes there.
+            let stop = if st.tool_page.is_none() { "Stop is on the left." } else { "To stop it, press Show, then Stop." };
+            ui.add(egui::Label::new(theme::muted(format!("Open and Delete wait until {job}. {stop}")).size(12.0)).wrap());
         }
         // What needs the teacher comes first (to fix, to review, ready to add), finished work last:
         // the question most in need of a look is never the one under the fold. Saved order within each.
@@ -5990,10 +6792,11 @@ mod tests {
         let problem = |number| WorksheetProblem {
             source: worksheet::SourceQuestion { location: "Worksheet.txt".into(), text: "Find x.".into(), original: None, learning_goal: false, reuse_source: None },
             origin: WorksheetOrigin { batch: "active".into(), number, original: None },
+            skip: false,
         };
         let mut library = Library {
             worksheet: Some(WorksheetBatch {
-                id: "active".into(), pending: vec![problem(1), problem(2), problem(3)],
+                id: "active".into(), title: String::new(), pending: vec![problem(1), problem(2), problem(3)],
                 notes: Vec::new(), failures: Vec::new(),
             }),
             ..Default::default()
@@ -6024,7 +6827,7 @@ mod tests {
             worksheet_mode: true,
             library: Library {
                 worksheet: Some(WorksheetBatch {
-                    id: "active".into(), pending: Vec::new(), notes: Vec::new(), failures: Vec::new(),
+                    id: "active".into(), title: String::new(), pending: Vec::new(), notes: Vec::new(), failures: Vec::new(),
                 }),
                 questions: vec![
                     draft("active", 5, true, false),
@@ -6422,6 +7225,57 @@ mod autoadd {
         });
     }
 
+    /// "Add N approved questions": each to the place last added to, one after another, keeping
+    /// going past a failure, with its own receipt so each row reads In MyOpenMath.
+    pub(super) fn start_add_batch(st: &mut State, ctx: &egui::Context, items: Vec<(String, MomQuestion)>) {
+        st.poster.load();
+        let Some((cid, aid, _)) = st.poster.prefs.place.clone() else { return };
+        if items.iter().any(|(id, _)| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric())) { return; }
+        st.log.clear();
+        st.poster.result = None;
+        st.browser.open(Surface::Transfer);
+        poster::STOP_BEFORE_SAVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let job = start(st, "MyOpenMath");
+        let ctx = ctx.clone();
+        run_bg(async move {
+            let total = items.len();
+            let r = tab(&ctx).and_then(|mut t| {
+                ensure_signed_in(&mut t, &job, &ctx)?;
+                let mut done = Vec::new();
+                for (k, (id, q)) in items.into_iter().enumerate() {
+                    if poster::STOP_BEFORE_SAVE.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                    let path = format!("mom/publications/{id}-{cid}-{aid}.json");
+                    let name = q.name.clone();
+                    let (j, c) = (job.clone(), ctx.clone());
+                    let mut progress = |l: &str| log(&j, &c, &format!("{} of {total} · {name}: {l}", k + 1));
+                    let result = poster::publish_question(&mut t, cid, aid, &q, &path, &mut progress, &poster::STOP_BEFORE_SAVE);
+                    done.push((name, result));
+                }
+                Ok(done)
+            });
+            finish(&job, &ctx, Outcome::BatchPosted(r));
+        });
+    }
+
+    pub fn batch_posted(st: &mut State, r: Result<Vec<(String, Result<Added, String>)>, String>) {
+        st.published = None;
+        st.browser.close();
+        let place = st.poster.last_place().unwrap_or_else(|| "MyOpenMath".into());
+        st.batch_add_note = Some(match r {
+            Err(error) => (form::plain_error(&error), false),
+            Ok(done) => {
+                let saved = done.iter().filter(|(_, r)| matches!(r, Ok(Added::Saved(_)))).count();
+                let missed: Vec<String> = done.iter().filter(|(_, r)| !matches!(r, Ok(Added::Saved(_))))
+                    .map(|(name, r)| match r { Err(e) => format!("{name} ({})", form::plain_error(e)), _ => format!("{name} (not confirmed)") }).collect();
+                if missed.is_empty() {
+                    (format!("✔ Added {saved} question{} to {}. They're also kept in My Questions, marked In MyOpenMath.", if saved == 1 { "" } else { "s" }, place.replace(" · ", " → ")), true)
+                } else {
+                    (format!("Added {saved} of {} to {}. Left for you: {}.", done.len(), place.replace(" · ", " → "), missed.join("; ")), false)
+                }
+            }
+        });
+    }
+
     /// Open the signed-in MyOpenMath panel on the assessment's question list.
     pub(super) fn see_in_mom(st: &mut State, ctx: &egui::Context, cid: u64, aid: u64) {
         st.browser.open(Surface::Transfer);
@@ -6638,7 +7492,7 @@ mod autoadd {
 
     pub(super) fn connection(ui: &mut Ui, st: &mut State) {
         pageshell::card(ui, |ui| {
-            pageshell::heading(ui, "Password manager");
+            pageshell::heading(ui, "Saved logins");
             ui.label(theme::muted("Save a direct MyOpenMath login in this computer’s keychain for automatic sign-in."));
             let p = &mut st.poster;
             if p.has_login.is_none() || (p.has_login == Some(true) && p.saved_username.is_none()) {
@@ -6897,4 +7751,31 @@ pub fn connection_settings(ui: &mut Ui) {
         ui.add_space(8.0);
         myopenmath_web_actions(ui);
     });
+}
+
+#[cfg(test)]
+mod compose_tests {
+    use super::{plan_line, requested_count};
+
+    #[test]
+    fn a_count_in_the_request_is_read() {
+        assert_eq!(requested_count("Write 5 practice questions on slope from two points, getting harder"), Some(5));
+        assert_eq!(requested_count("five word problems about area"), Some(5));
+        assert_eq!(requested_count("a set of 8 on factoring"), Some(8));
+        assert_eq!(requested_count("10 more questions"), Some(10));
+    }
+
+    #[test]
+    fn numbers_that_are_maths_are_not_a_count() {
+        assert_eq!(requested_count("Find the slope through (2, 3) and (6, 11)"), None);
+        assert_eq!(requested_count("A car travels 150 miles in 3 hours"), None);
+        assert_eq!(requested_count("Integrated Math 1, section 3.1 homework"), None);
+        assert_eq!(requested_count("1 question on slope"), None);
+    }
+
+    #[test]
+    fn a_plan_line_has_a_title_and_a_rest() {
+        assert_eq!(plan_line("Slope as a fraction: the answer is a reduced fraction."), ("Slope as a fraction".into(), "the answer is a reduced fraction.".into()));
+        assert_eq!(plan_line("Find the slope of the line through (2, 3) and (6, 11).").1, "");
+    }
 }

@@ -176,7 +176,10 @@ impl Panel {
     pub fn open(&mut self, surface: Surface) {
         if self.surface == Some(surface) { return; }
         self.close();
-        *self = Self { surface: Some(surface), focus_browser: true, ..Self::default() };
+        // Trying a question as a student is its own task: the page fills the workspace (floating, it
+        // covered the revise card; split, the workspace was too narrow for its controls).
+        let layout = if surface == Surface::Student { Layout::Full } else { Layout::default() };
+        *self = Self { surface: Some(surface), focus_browser: true, layout, ..Self::default() };
     }
 
     pub fn surface(&self) -> Option<Surface> { self.surface }
