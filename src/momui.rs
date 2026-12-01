@@ -754,6 +754,7 @@ struct Current {
 struct FeedbackScreenshot {
     bytes: Vec<u8>,
     thumbnail: egui::TextureHandle,
+    layout_issues: Vec<String>,
 }
 
 enum Outcome {
@@ -4001,7 +4002,7 @@ fn error_box(ui: &mut Ui, st: &State) {
 /// How far a write has got, from its log: 0 writing, 1 testing (or fixing), 2 passed.
 fn write_stage(st: &State) -> usize {
     let said: Vec<String> = st.log.iter().filter_map(|line| form::plain_progress(line, MAX_TRIES)).collect();
-    if said.iter().any(|p| p.starts_with("It works")) { 2 }
+    if said.iter().any(|p| p.starts_with("The layout and grading checks passed")) { 2 }
     else if said.iter().any(|p| p.starts_with("Testing") || p.starts_with("Found a problem")) { 1 }
     else { 0 }
 }
@@ -4030,7 +4031,7 @@ fn writing(ui: &mut Ui, st: &State) -> bool {
         // Every stage from the start, the done ones ticked and the next ones still to come, so the
         // teacher sees how far along it is and what is left, not one line that changes.
         let stage = write_stage(st);
-        let names = [if revising { "Rewrite it" } else { "Write it" }, "Test it with 3 sets of random numbers", "Ready to try"];
+        let names = [if revising { "Rewrite it" } else { "Write it" }, "Check layout and grading", "Ready to try"];
         // A bar for how much is done (not "Step 1 of 3", which the page's own steps already say).
         // Within a stage the bar creeps on with time (never past 85 % of the stage), so a long first
         // stage doesn't sit at one dot looking stalled; the words stay exact.
@@ -4064,7 +4065,7 @@ fn writing(ui: &mut Ui, st: &State) -> bool {
         }
         // What is happening inside the current stage, when it says more than the stage's name.
         if let Some(detail) = said.last()
-            && !detail.starts_with("Writing your question") && !detail.starts_with("Testing it with")
+            && !detail.starts_with("Writing your question")
         {
             ui.add(egui::Label::new(theme::muted(detail).size(13.0)).wrap());
         }
@@ -4145,7 +4146,7 @@ fn try_it(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiC
                 } else if c.worksheet_source.is_some() {
                     "✔ Passed the MyOpenMath checker. Compare it with the worksheet before approving."
                 } else {
-                    "✔ Passed 3 automated MyOpenMath checks."
+                    "✔ Passed the automated MyOpenMath checks."
                 };
                 ui.add(egui::Label::new(RichText::new(verdict).color(theme::green()).size(14.0)).wrap());
             }
@@ -4406,6 +4407,13 @@ fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &c
                     ui.label("Student preview screenshot attached");
                     ui.link("Remove screenshot").clicked()
                 }).inner;
+                if screenshot.layout_issues.is_empty() {
+                    ui.label(theme::muted("No overflow or broken images detected in this preview."));
+                } else {
+                    for issue in &screenshot.layout_issues {
+                        ui.add(egui::Label::new(theme::text(issue)).wrap());
+                    }
+                }
                 if remove { current.feedback_screenshot = None; }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -4459,6 +4467,13 @@ fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &c
                 let mut request = form::change_request(&follow_up_context(current), &current.q.emit(), change, &message);
                 if has_screenshot {
                     request.push_str("\n\nThe attached screenshot shows the current student preview. Use it as visual feedback for the requested changes.");
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(image) = &current.feedback_screenshot {
+                        for issue in &image.layout_issues {
+                            request.push('\n');
+                            request.push_str(issue);
+                        }
+                    }
                 }
                 current.follow_up_failed = false;
                 #[cfg(not(target_arch = "wasm32"))]
@@ -4957,7 +4972,7 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
         let (feedback, capture) = ui.horizontal_wrapped(|ui| {
             let feedback = ui.add_enabled(!working, egui::Button::new("Give feedback").frame(false)).clicked();
             let capture = ui.add_enabled(!working && !st.student_text_mode && player_visible && st.student_url.is_some(),
-                egui::Button::new("Capture preview for feedback")).clicked();
+                egui::Button::new("Check layout and capture")).on_hover_text("Check the rendered question and attach a screenshot to feedback").clicked();
             (feedback, capture)
         }).inner;
         if capture {
@@ -5024,13 +5039,30 @@ fn capture_student_feedback(st: &mut State, ctx: &egui::Context) {
     use crate::mom::desktop_browser::{self, Surface};
     let (Some(current), Some(url)) = (&st.current, st.student_url.clone()) else { return };
     let (source, saved_id) = (current.q.emit(), current.saved_id.clone());
-    let job = start(st, "Capturing student preview");
+    let job = start(st, "Checking preview layout");
     let ctx = ctx.clone();
     run_bg(async move {
         let result = (|| {
             let tab = desktop_browser::tab(Surface::Student, f64::from(ctx.pixels_per_point()))?;
             tab.flush_input()?;
             if tab.url().split('#').next() != Some(&url) { return Err("Reopen the student preview to capture it.".into()); }
+            let layout = tab.eval(r#"(() => {
+                const question = document.querySelector('#questionwrap0 > .question');
+                if (!question || !question.getClientRects().length) return null;
+                const issues = [];
+                if (question.clientWidth > 0 && question.scrollWidth > question.clientWidth + 2) {
+                    issues.push('Question content overflows horizontally at this preview width.');
+                }
+                const brokenImages = [...question.querySelectorAll('img')].filter(image =>
+                    image.getClientRects().length && image.complete && image.naturalWidth === 0
+                    && (image.getAttribute('src') || image.getAttribute('srcset'))).length;
+                if (brokenImages > 0) issues.push(brokenImages === 1
+                    ? 'An image in the question failed to load.'
+                    : brokenImages + ' images in the question failed to load.');
+                return issues;
+            })()"#)?;
+            if layout.is_null() { return Err("Start the student preview before checking layout.".into()); }
+            let layout_issues = serde_json::from_value(layout).map_err(|_| "Could not read the preview layout.")?;
             let bytes = tab.screenshot()?;
             if tab.url().split('#').next() != Some(&url) { return Err("The student preview changed during capture.".into()); }
             let preview = image::load_from_memory(&bytes).map_err(|_| "Could not read the preview screenshot.")?
@@ -5038,7 +5070,7 @@ fn capture_student_feedback(st: &mut State, ctx: &egui::Context) {
             let size = [preview.width() as usize, preview.height() as usize];
             let thumbnail = ctx.load_texture("feedback screenshot",
                 egui::ColorImage::from_rgba_unmultiplied(size, preview.as_raw()), egui::TextureOptions::LINEAR);
-            Ok(FeedbackScreenshot { bytes, thumbnail })
+            Ok(FeedbackScreenshot { bytes, thumbnail, layout_issues })
         })();
         finish(&job, &ctx, Outcome::FeedbackScreenshot { source, saved_id, url, result });
     });

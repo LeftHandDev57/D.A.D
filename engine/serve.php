@@ -7,8 +7,8 @@
  *                         ?seed=N picks the seed (default 4242).
  *   POST /api/render      {"src", "seed"?, "showans"?}              -> {html, jsparams, answers, answeights, errors}
  *   POST /api/score       {"src", "seed"?, "answers": {pn: value}}  -> {scores, raw, total, answeights, errors}
- *   POST /api/selftest    {"src", "seeds"?: [..]}                   -> per seed: the question's own correct
- *                         answers scored (should be full marks) and blanks scored (should be 0).
+ *   POST /api/selftest    {"src", "seeds"?: [..]}                   -> per seed: layout and grading checks
+ *                         for correct, blank, known wrong, and supported equivalent answers.
  *
  * "src" is the mom format (see momformat.php). Instead of "src", a body may carry "question":
  * {"qtype", "control", "qtext", "answer"?} in IMathAS's own fields.
@@ -172,7 +172,8 @@ function dad_raw_vars(array $qdata, int $seed): array {
     }
     ob_end_clean();
     $out = [];
-    foreach (['answer', 'answers', 'anstypes', 'questions', 'answersize', 'answerformat', 'displayformat'] as $v) {
+    foreach (['answer', 'answers', 'anstypes', 'questions', 'answersize', 'answerformat', 'displayformat',
+              'requiretimes', 'reqdecimals', 'reqsigfigs', 'abstolerance', 'reltolerance', 'scoremethod'] as $v) {
         if (array_key_exists($v, $vars)) $out[$v] = $vars[$v];
     }
     if (isset($out['anstypes']) && !is_array($out['anstypes'])) {
@@ -286,13 +287,13 @@ const DAD_MANUAL_TYPES = ['essay', 'file', 'draw'];
 
 /**
  * For each part, the form fields a student would try, best guess first, from the rendered page,
- * IMathAS's displayed answers and the question's own variables. Returns [candidates, problems,
- * untested]: candidates[pn] is a list of field maps. Parts a machine cannot judge (essay, upload,
+ * IMathAS's displayed answers and the question's own variables. Returns candidates, layout
+ * problems, manual parts, answer types, and known distractors. Parts a machine cannot judge (essay, upload,
  * drawing, options that are only pictures) are untested: a teacher must look, but they are not
  * failures. A part we should be able to answer but cannot is a problem.
  */
 function dad_student_candidates(array $render, bool $multi, string $qtype, array $raw = []): array {
-    $cands = []; $problems = []; $untested = [];
+    $cands = []; $problems = []; $untested = []; $types = []; $distractors = [];
     $doc = new DOMDocument();
     libxml_use_internal_errors(true);
     // A "<" that cannot start a tag ("X <= k" in an option) is text. libxml versions disagree on it
@@ -325,6 +326,13 @@ function dad_student_candidates(array $render, bool $multi, string $qtype, array
         $type = $render['jsparams'][$key]['qtype'] ?? $render['jsparams'][(string)$key]['qtype']
              ?? ($multi ? ($raw['anstypes'][$pn] ?? null) : null) ?? $qtype;
         if (in_array($type, DAD_MANUAL_TYPES, true)) { $untested[] = $pn; continue; }
+        $types[$pn] = $type;
+
+        $laterStep = !empty($render['jsparams']['hasseqnext']) && !isset($render['jsparams'][$key]);
+        if (!$laterStep && in_array($type, ['number', 'calculated', 'numfunc', 'string', 'choices', 'multans'], true)
+            && !$xp->query("//input[@name='$name' or starts-with(@name,'{$name}[')] | //select[@name='$name'] | //textarea[@name='$name']")->length) {
+            $problems[] = "part $pn ($type): the rendered question has no answer control; check the answerbox placeholder";
+        }
 
         if ($type === 'choices' || $type === 'multans') {
             $inputs = iterator_to_array($xp->query("//input[@name='$name' or starts-with(@name,'{$name}[')]"));
@@ -352,6 +360,10 @@ function dad_student_candidates(array $render, bool $multi, string $qtype, array
             // With raw access, the answer index maps straight to the option whose text is $questions[$answer].
             if ($value === null) { $problems[] = "part $pn (choices): no option matches the correct answer"; continue; }
             $cands[$pn] = [[$name => $value]];
+            foreach (array_merge($inputs, $options) as $option) {
+                $other = $option->getAttribute('value');
+                if ($other !== '' && $other !== $value) { $distractors[$pn] = [$name => $other]; break; }
+            }
         } elseif ($type === 'multans') {
             $want = array_values(array_filter(array_map('dad_norm', preg_split('/<br\s*\/?>|\n/i', (string)$ans))));
             $picked = [];
@@ -362,6 +374,13 @@ function dad_student_candidates(array $render, bool $multi, string $qtype, array
             }
             if (!$want || count($picked) !== count($want)) { $problems[] = "part $pn (multans): matched " . count($picked) . " of " . count($want) . " correct options"; continue; }
             $cands[$pn] = [[$name => $picked]];
+            foreach ($inputs as $in) {
+                $i = (int)substr($in->getAttribute('name'), strlen($name) + 1);
+                if (!isset($picked[$i])) {
+                    $distractors[$pn] = [$name => $picked + [$i => $in->getAttribute('value')]];
+                    break;
+                }
+            }
         } elseif ($type === 'matching') {
             $letters = preg_split('/\s+/', trim(dad_norm((string)$ans)));
             $fields = [];
@@ -402,7 +421,76 @@ function dad_student_candidates(array $render, bool $multi, string $qtype, array
             $cands[$pn] = array_map(fn($t) => [$name => $t], array_slice($tries, 0, 4));
         }
     }
-    return [$cands, $problems, $untested];
+    return [$cands, $problems, $untested, $types, $distractors];
+}
+
+/** Derive only probes whose expected scores follow from the configured answer rules. */
+function dad_answer_probes(array $post, array $types, array $raw, bool $multi, array $wrong): array {
+    $equivalent = [];
+    foreach ($types as $pn => $type) {
+        $name = $multi ? 'qn' . (1000 + $pn) : 'qn0';
+        $part = fn($key) => $multi && is_array($raw[$key] ?? null) ? ($raw[$key][$pn] ?? null) : ($raw[$key] ?? null);
+        $value = $post[$name] ?? null;
+        if ($part('scoremethod') || ($type === 'multans' && str_contains((string)$part('answers'), ' or '))) {
+            unset($wrong[$pn]);
+            continue;
+        }
+        if (!is_string($value)) continue;
+        $answer = $part('answer');
+        if (!is_scalar($answer)) continue;
+        $answer = trim((string)$answer);
+        $restricted = $part('answerformat') || $part('requiretimes')
+            || !in_array($part('reqdecimals'), [null, ''], true)
+            || !in_array($part('reqsigfigs'), [null, ''], true);
+        // Check an explicitly accepted alternative using the author's own spelling.
+        if (in_array($type, ['number', 'calculated', 'numfunc'], true)) {
+            $alternatives = preg_split('/\s+or\s+/', $answer);
+            if (count($alternatives) > 1 && $alternatives[1] !== $value) {
+                $equivalent[$pn] = [$name => trim($alternatives[1])];
+                continue;
+            }
+        }
+        if ($restricted || $value !== $answer) continue;
+        $defaultTolerance = in_array($part('abstolerance'), [null, ''], true)
+            && in_array($part('reltolerance'), [null, ''], true);
+        if (in_array($type, ['number', 'calculated'], true)
+            && preg_match('/^-?\d{1,6}(?:\.\d{1,10})?$/D', $value)) {
+            $equivalent[$pn] = [$name => $value . (str_contains($value, '.') ? '0' : '.0')];
+            if ($defaultTolerance) {
+                $wrong[$pn] = [$name => (string)((float)$value + abs((float)$value) + 10)];
+            }
+        } elseif ($type === 'calculated' && preg_match('/^(-?\d{1,6})\/([1-9]\d{0,5})$/D', $value, $fraction)) {
+            $equivalent[$pn] = [$name => (2 * (int)$fraction[1]) . '/' . (2 * (int)$fraction[2])];
+            if ($defaultTolerance) $wrong[$pn] = [$name => ((int)$fraction[1] + 10 * (int)$fraction[2]) . '/' . $fraction[2]];
+        } elseif ($type === 'numfunc' && preg_match('/^[a-zA-Z0-9 .+*\/^()-]+$/D', $value)
+            && preg_match('/\d|\b[xyt]\b/', $value)) {
+            $equivalent[$pn] = [$name => "($value)+0"];
+            if ($defaultTolerance) {
+                $wrong[$pn] = [$name => is_numeric($value)
+                    ? (string)((float)$value + abs((float)$value) + 10)
+                    : "($value)+100"];
+            }
+        }
+    }
+    return [$wrong, $equivalent];
+}
+
+function dad_check_probes(PDO $dbh, array $qdata, int $seed, bool $multi, array $correctPost,
+                          array $probes, bool $expectFull, array &$problems): array {
+    if (!$probes) return [];
+    $post = $correctPost;
+    foreach ($probes as $fields) $post = array_replace($post, $fields);
+    $result = dad_score($dbh, $qdata, $seed, [], $multi, $post);
+    $kind = $expectFull ? 'equivalent correct' : 'incorrect';
+    foreach ($result['errors'] as $error) $problems[] = "$kind answer check: $error";
+    foreach ($probes as $pn => $_) {
+        $score = $result['raw'][$pn] ?? null;
+        if ($score === null) $problems[] = "part $pn: no score returned for an $kind answer";
+        elseif (((float)$score >= 0.98) !== $expectFull) {
+            $problems[] = "part $pn: $kind answer scored " . round((float)$score, 3);
+        }
+    }
+    return array_keys($probes);
 }
 
 /** The interactive preview page (see /api/preview). Everything it needs is inline. */
@@ -576,7 +664,7 @@ if ($path === '/api/selftest') {
         $render = dad_render($dbh, $qdata, $seed);
         $multi = dad_is_multipart($qdata, $render['answeights']);
         $raw = dad_raw_vars($qdata, $seed);
-        [$cands, $problems, $untested] = dad_student_candidates($render, $multi, $qdata['qtype'], $raw);
+        [$cands, $problems, $untested, $types, $distractors] = dad_student_candidates($render, $multi, $qdata['qtype'], $raw);
         if (isset($raw['_error'])) $problems[] = 'could not read the question variables: ' . $raw['_error'];
         // "///" splits a multipart question into sequential steps, but only alone in its own paragraph
         // (<p>///</p>) or between double line breaks; IMathAS removes it then. Written any other way it
@@ -605,13 +693,21 @@ if ($path === '/api/selftest') {
         if ($correct['errors']) $problems[] = 'score errors';
         if (!$render['answers']) $problems[] = 'no correct answers exposed';
         // Judge each machine-gradable part on its own; essay/file/draw parts are left to the teacher.
-        foreach ((array)$correct['raw'] as $pn => $raw) {
+        foreach ((array)$correct['raw'] as $pn => $partScore) {
             if (in_array((int)$pn, $untested, true)) continue;
-            if ((float)$raw < 0.98) $problems[] = "part $pn: correct answer scored " . round((float)$raw, 3);
+            if ((float)$partScore < 0.98) $problems[] = "part $pn: correct answer scored " . round((float)$partScore, 3);
         }
-        foreach ((array)$blank['raw'] as $pn => $raw) {
+        foreach ((array)$blank['raw'] as $pn => $partScore) {
             if (in_array((int)$pn, $untested, true)) continue;
-            if ((float)$raw > 0.001) $problems[] = "part $pn: blank answer scored " . round((float)$raw, 3);
+            if ((float)$partScore > 0.001) $problems[] = "part $pn: blank answer scored " . round((float)$partScore, 3);
+        }
+        $wrongTested = $equivalentTested = [];
+        // A dependent part can change its expected answer based on another submission.
+        if (!$problems && $qdata['qtype'] !== 'conditional'
+            && !preg_match('/\$(?:stuanswers(?:val)?|scoreiscorrect|scorenonzero)\b/', $qdata['control'])) {
+            [$wrong, $equivalent] = dad_answer_probes($post, $types, $raw, $multi, $distractors);
+            $wrongTested = dad_check_probes($dbh, $qdata, $seed, $multi, $post, $wrong, false, $problems);
+            $equivalentTested = dad_check_probes($dbh, $qdata, $seed, $multi, $post, $equivalent, true, $problems);
         }
         if ($problems) $pass = false;
         $untestedAll = array_values(array_unique(array_merge($untestedAll, $untested)));
@@ -623,6 +719,8 @@ if ($path === '/api/selftest') {
             'submitted' => $post,
             'correct' => $correct,
             'blank' => ['total' => $blank['total'], 'raw' => $blank['raw']],
+            'wrong_tested' => $wrongTested,
+            'equivalent_tested' => $equivalentTested,
             'render_errors' => $render['errors'],
         ];
     }

@@ -5,8 +5,8 @@
     python3 engine/regress.py <bank> --only annuity --seeds 4242,7,99 --out /tmp/regress.json
     python3 engine/regress.py <bank> --check engine/baseline.json   # fail on regressions
 
-For each question, the engine renders it at each seed, submits the question's own correct
-answers the way a student would (expects full marks) and a blank attempt (expects 0).
+For each question and seed, the engine checks the rendered layout and tries correct
+and blank submissions, plus supported wrong and equivalent answers.
 Standard library only.
 """
 import argparse

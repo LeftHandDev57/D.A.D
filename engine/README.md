@@ -15,7 +15,7 @@ python3 engine/triage.py <mom-content folder>   # rewrite docs/dad/bank-triage.m
 | `POST /` | mom question as text, `?seed=` | an HTML page (the old VPS sandbox's contract) |
 | `POST /api/render` | `{src, seed?, showans?}` | `html`, `jsparams`, `answers` (displayed correct answers), `answeights`, `errors` |
 | `POST /api/score` | `{src, seed?, answers: {part: value}}` | `scores`, `raw`, `total`, `errors` |
-| `POST /api/selftest` | `{src, seeds?}` | per seed: the correct answers submitted the way a student would (each part must score 1) and a blank attempt (each part must score 0) |
+| `POST /api/selftest` | `{src, seeds?}` | Layout diagnostics and per-seed scores for correct and blank submissions. `wrong_tested` and `equivalent_tested` list the parts checked with a distractor or a valid alternative format. |
 | `POST /api/vars` | `{src, seed?}` | the question's variables after its code runs (`answer`, `anstypes`, `questions`, ...) |
 | `POST /api/student` | `{src, seed?, static, engine, post?}` | the sandbox: MyOpenMath's own one-question student view (a port of IMathAS's `embedq2.php`, through its real `header.php`/`footer.php`); with `post`, its Submit / Try a similar question answers (`student.php`) |
 | `GET /javascript/…`, `/mathquill/…`, `/assess2/vue/…`, `/*.css` … | | IMathAS's scripts, styles and images for that page, with CORS (never PHP source) |

@@ -489,11 +489,11 @@ pub fn plain_progress(line: &str, max_tries: usize) -> Option<String> {
     if l.starts_with("starting over") || l.starts_with("restart") { return Some("Starting over with a fresh attempt…".into()); }
     if let Some(rest) = l.strip_prefix("try ") {
         let n: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if l.contains("passes") || l.contains("passed") { return Some("It works with every set of numbers.".into()); }
+        if l.contains("passes") || l.contains("passed") { return Some("The layout and grading checks passed.".into()); }
         if l.contains("problem") || l.contains("caught") {
             return Some(format!("Found a problem. Fixing it (attempt {} of {max_tries})…", n.parse::<usize>().unwrap_or(1) + 1));
         }
-        return Some("Testing it with 3 sets of random numbers…".into());
+        return Some("Testing layout and grading. Trying blank, wrong, correct, and equivalent answers where supported…".into());
     }
     None
 }
@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn progress_and_errors_are_plain() {
         assert_eq!(plain_progress("try 1: \"x\" has 2 problem(s)", 4).as_deref(), Some("Found a problem. Fixing it (attempt 2 of 4)…"));
-        assert_eq!(plain_progress("try 2: \"x\" passes at seeds 4242, 7, 99", 4).as_deref(), Some("It works with every set of numbers."));
+        assert_eq!(plain_progress("try 2: \"x\" passes at seeds 4242, 7, 99", 4).as_deref(), Some("The layout and grading checks passed."));
         assert_eq!(plain_progress("    Caught error while evaluating", 4), None);
         assert!(plain_error("The AI did not answer: OpenRouter needs an API key").contains("Settings"));
         // Codex's own words, 2026-11-24: a usage limit, not a missing sign-in or a credit top-up.

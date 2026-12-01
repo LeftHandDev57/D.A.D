@@ -173,6 +173,9 @@ function dad_assess_question(AssessStandalone $a2, array $st, bool $withHtml): a
     if (!$withHtml) {
         return $q + ['gbscore' => 0, 'gbrawscore' => 0, 'status' => 'unattempted', 'score' => 0, 'rawscore' => 0, 'html' => null];
     }
+    // The live player sets this from assessment settings before rendering. The standalone
+    // sandbox opts in so IMathAS can expose its editor on the answer types that support it.
+    $GLOBALS['useeqnhelper'] = true;
     $disp = $a2->displayQuestion($qn, ['maxtries' => DAD_ASSESS_TRIES, 'showansafter' => 1]);
     $answeights = $a2->getQuestion() ? $a2->getQuestion()->getAnswerPartWeights() : [1];
     $wsum = array_sum($answeights) ?: 1;
