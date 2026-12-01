@@ -1656,6 +1656,13 @@ fn take(st: &mut State, outcome: Outcome) {
                     location: location.clone(), text, original: None, learning_goal: true, reuse_source: None,
                 }).collect();
                 take(st, Outcome::WorksheetRead { questions, notes: Vec::new(), retry_files: Vec::new() });
+                // Asked for fewer than the section has: all of them shown, only that many ticked.
+                if let Some(wanted) = st.compose_count.filter(|n| *n > 1)
+                    && let Some(batch) = st.library.worksheet.as_mut()
+                    && batch.pending.len() > wanted {
+                    for problem in batch.pending.iter_mut().skip(wanted) { problem.skip = true; }
+                    save_worksheet(st);
+                }
             }
             Ok(goals) => st.ebook_text = goals.join("\n"),
             Err(error) => { st.goals_to_plan = None; st.worksheet_mode = false; st.error = Some(error); }
@@ -2914,6 +2921,8 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
     let mut write_new: Option<usize> = None;
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut batch_place: Option<String> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut stop_adding = false;
     let mut add_now = false;
     let mut choose_place = false;
     let mut edit_failure: Option<usize> = None;
@@ -2987,6 +2996,27 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
             {
                 st.poster.load();
                 batch_place = st.poster.last_place();
+            }
+            // Adding, and then what happened, sit here in place of the buttons, where the press was.
+            #[cfg(not(target_arch = "wasm32"))]
+            if adding {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add(egui::Label::new(theme::text(st.log.last().cloned().unwrap_or_else(|| "Opening MyOpenMath…".into()))).wrap());
+                });
+                ui.add_space(4.0);
+                stop_adding = crate::kit::secondary(ui, "Stop Adding", 32.0).on_hover_text("Stop before the next question is saved").clicked();
+            } else if let Some((note, ok)) = st.batch_add_note.clone() {
+                egui::Frame::new().fill(theme::field()).stroke(egui::Stroke::new(1.0, if ok { theme::green() } else { theme::red() }))
+                    .corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&note).size(13.5).color(if ok { theme::green() } else { theme::red() })).wrap());
+                        ui.horizontal(|ui| {
+                            if crate::kit::link(ui, if note.contains("Added 1 question") { "See It in MyOpenMath" } else { "See Them in MyOpenMath" }, true).clicked() { autoadd::see_last_place(st, ui.ctx()); }
+                            if crate::kit::quiet_link_h(ui, "Dismiss", 28.0).clicked() { st.batch_add_note = None; }
+                        });
+                    });
+                ui.add_space(8.0);
             }
             if !adding {
                 ui.horizontal_wrapped(|ui| {
@@ -3137,22 +3167,9 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
     });
     if let Some(value) = set_editing { ui.ctx().data_mut(|d| match value { Some(v) => { d.insert_temp(editing_id, v); } None => d.remove::<usize>(editing_id) }); }
 
-    // Adding the approved ones: its progress, then what happened, under the set.
+    // Adding the approved ones (its progress and result are drawn under the set's bar).
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut stop_adding = false;
-        if adding || st.batch_add_note.is_some() {
-            ui.add_space(12.0);
-            pageshell::card(ui, |ui| {
-                pageshell::heading(ui, "Add to MyOpenMath");
-                if adding {
-                    ui.horizontal(|ui| { ui.spinner(); ui.label(theme::text(st.log.last().cloned().unwrap_or_else(|| "Opening MyOpenMath…".into()))); });
-                    stop_adding = crate::kit::secondary(ui, "Stop Adding", 32.0).on_hover_text("Stop before the next question is saved").clicked();
-                } else if let Some((note, ok)) = &st.batch_add_note {
-                    ui.add(egui::Label::new(RichText::new(note).size(13.5).color(if *ok { theme::green() } else { theme::red() })).wrap());
-                }
-            });
-        }
         if stop_adding { crate::mom::poster::STOP_BEFORE_SAVE.store(true, std::sync::atomic::Ordering::SeqCst); }
         if add_now {
             st.batch_add_note = None;
@@ -4501,8 +4518,8 @@ fn find_book_section(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
     };
     if ebook::is_bookshelf(&url) {
         let location = ebook::section_reference(url.clone());
-        st.goals_to_plan = Some(location.clone());
-        st.batch_title = Some(location);
+        st.batch_title = Some(ebook::bookshelf_title(&location));
+        st.goals_to_plan = Some(location);
         st.worksheet_mode = true;
         st.batch_started = ctx.input(|i| i.time);
         let job = start(st, "Reading ebook section");
@@ -7274,6 +7291,11 @@ mod autoadd {
                 }
             }
         });
+    }
+
+    /// Open the assessment a set was just added to.
+    pub(super) fn see_last_place(st: &mut State, ctx: &egui::Context) {
+        if let Some((cid, aid, _)) = st.poster.prefs.place.clone() { see_in_mom(st, ctx, cid, aid); }
     }
 
     /// Open the signed-in MyOpenMath panel on the assessment's question list.

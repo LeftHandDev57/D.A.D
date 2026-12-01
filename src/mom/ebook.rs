@@ -494,6 +494,44 @@ pub fn bookshelf_goals(section: &Url) -> Result<Vec<String>, String> {
     Err("The section address did not resolve to an OER Bookshelf page.".into())
 }
 
+/// A learning objective as a plan line: no Markdown emphasis, a capital first letter, and no
+/// list punctuation ("…their slopes;", "…; and") left at the end.
+fn tidy_goal(text: &str) -> String {
+    let mut goal = text.replace("**", "").replace("__", "");
+    goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let trimmed = goal.trim_end_matches([';', ',', ' ']);
+        let trimmed = trimmed.strip_suffix(" and").or_else(|| trimmed.strip_suffix(" or")).unwrap_or(trimmed);
+        if trimmed.len() == goal.len() { break; }
+        goal = trimmed.to_string();
+    }
+    let mut chars = goal.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The name of an OER Bookshelf section from its address:
+/// ".../integrated-math-1/chapter-3-…/3.2_slopes_of_parallel_lines.html" is
+/// "Integrated Math 1 · 3.2 Slopes of parallel lines". The address itself when it has no such shape.
+pub fn bookshelf_title(location: &str) -> String {
+    let Ok(url) = Url::parse(location) else { return location.to_string() };
+    let parts: Vec<&str> = url.path_segments().map(|p| p.filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    let Some(page) = parts.last().map(|p| p.trim_end_matches(".html")) else { return location.to_string() };
+    let Some((number, words)) = page.split_once('_') else { return location.to_string() };
+    if !number.chars().next().is_some_and(|c| c.is_ascii_digit()) { return location.to_string(); }
+    let section = tidy_goal(&words.replace('_', " "));
+    let book = parts.first().filter(|_| parts.len() > 1).map(|b| b.split('-').map(|w| {
+        let mut c = w.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+    }).collect::<Vec<_>>().join(" "));
+    match book {
+        Some(book) => format!("{book} · {number} {section}"),
+        None => format!("{number} {section}"),
+    }
+}
+
 fn extract_goals(html: &str) -> Vec<String> {
     html.split_once("id=\"learning-objectives\"")
         .and_then(|(_, tail)| tail.split_once("</h2>"))
@@ -504,8 +542,8 @@ fn extract_goals(html: &str) -> Vec<String> {
             list.split("<li").skip(1).filter_map(|item| {
                 let (_, text) = item.split_once('>')?;
                 let (text, _) = text.split_once("</li>")?;
-                let goal = crate::formats::html_inline(text);
-                (!goal.trim().is_empty()).then_some(goal)
+                let goal = tidy_goal(&crate::formats::html_inline(text));
+                (!goal.is_empty()).then_some(goal)
             }).collect()
         })
 }
@@ -566,6 +604,10 @@ mod tests {
         let url = reader_url("https://oerbookshelf.app/section?session=private#aims").unwrap();
         assert!(is_bookshelf(&url));
         assert_eq!(section_reference(url), "https://oerbookshelf.app/section");
+        assert_eq!(bookshelf_title("https://oerbookshelf.app/integrated-math-1/chapter-3-transformations-and-solving/3.2_slopes_of_parallel_and_perpendicular_lines.html"),
+            "Integrated Math 1 · 3.2 Slopes of parallel and perpendicular lines");
+        assert_eq!(bookshelf_title("https://oerbookshelf.app/section"), "https://oerbookshelf.app/section");
+        assert_eq!(tidy_goal("decide whether two lines are **parallel** from their slopes; and"), "Decide whether two lines are parallel from their slopes");
         assert!(!is_bookshelf(&reader_url("https://oerbookshelf.app.example.org/").unwrap()));
     }
 
