@@ -911,6 +911,9 @@ enum Outcome {
     EbookOpened(Result<(), String>),
     #[cfg(not(target_arch = "wasm32"))]
     EbookCaptured(Result<String, String>),
+    /// Cookies copied from the teacher's Chrome: how many, from which profile, for which site.
+    #[cfg(not(target_arch = "wasm32"))]
+    ChromeImported(Result<ChromeImport, String>),
     Tested { source: String, saved_id: Option<String>, result: Result<SelftestResponse, String>, then_save: bool },
     Preview { source: String, result: Result<String, String> },
     VideoSearched { source: String, result: Result<question_help::VideoSuggestion, String> },
@@ -1046,6 +1049,14 @@ struct State {
     ebook_find_section: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_waiting_for_cpm: bool,
+    /// The teacher's Chrome profiles, read once when the ebook browser first shows its sign-in steps.
+    #[cfg(not(target_arch = "wasm32"))]
+    chrome_profiles: Option<Vec<crate::mom::chrome_import::ChromeProfile>>,
+    /// The Chrome profile to sign in with and import from, by folder name.
+    #[cfg(not(target_arch = "wasm32"))]
+    chrome_profile: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    chrome_import_note: Option<Result<String, String>>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_lessons: Vec<crate::mom::ebook::CpmLesson>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1669,6 +1680,18 @@ fn take(st: &mut State, outcome: Outcome) {
         },
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookOpened(result) => st.error = result.err(),
+        #[cfg(not(target_arch = "wasm32"))]
+        Outcome::ChromeImported(result) => st.chrome_import_note = Some(result.and_then(|import| {
+            let ChromeImport { count, profile, name, signed_in } = import;
+            let cookies = if count == 1 { "1 cookie".to_string() } else { format!("{count} cookies") };
+            if signed_in {
+                Ok(format!("Signed in: imported your {name} sign-in from Chrome ({profile}, {cookies})."))
+            } else {
+                // Some sites (CPM among them) accept a saved sign-in only once, so an old one is refused.
+                Err(format!("Imported {cookies} from Chrome ({profile}), but {name} still asks you to sign in. \
+                    In that Chrome profile, sign out of {name} and sign in again, wait about 30 seconds, then import again."))
+            }
+        })),
         #[cfg(not(target_arch = "wasm32"))]
         Outcome::EbookLessons(result) => match result {
             Ok(crate::mom::ebook::CpmDiscovery::Lessons(lessons)) => {
@@ -5480,6 +5503,7 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
         st.settings_browser = None;
         st.ebook_find_section = None;
         st.ebook_waiting_for_cpm = false;
+        st.chrome_import_note = None;
         ui.ctx().request_repaint();
         return;
     }
@@ -5541,16 +5565,7 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
         });
     });
     if let Some(url) = ebook::reader_url(&st.ebook_url) {
-        let cpm = url.host_str().is_some_and(|host| host == "cpm.org" || host.ends_with(".cpm.org"));
-        ui.horizontal_wrapped(|ui| {
-            let label = if cpm { "Continue CPM sign-in in your browser" } else { "Open in regular browser for sign-in" };
-            if ui.link(label).clicked() {
-                crate::platform::open_url(url.as_str());
-            }
-            if cpm {
-                ui.label(theme::muted("For Google sign-in, open the chapter there and use Send Chapter to D.A.D."));
-            }
-        });
+        chrome_sign_in(ui, st, surface, &url, working);
     }
     if capture {
         let job = start(st, "Reading open chapter…");
@@ -5584,6 +5599,87 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
     }
     st.browser.show(ui, working || st.ebook_login_form.is_some(), status);
     ebook_login_prompt(ui.ctx(), st);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ChromeImport { count: usize, profile: String, name: String, signed_in: bool }
+
+/// Signing in with the teacher's own Chrome. Google refuses sign-in inside a browser another
+/// program drives, so the teacher signs in to the site in Chrome, then D.A.D copies that one
+/// site's cookies into its browser and reopens the page (CPM's section lookup then carries on).
+#[cfg(not(target_arch = "wasm32"))]
+fn chrome_sign_in(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_browser::Surface, url: &url::Url, working: bool) {
+    use crate::mom::{chrome_import, desktop_browser};
+    let host = url.host_str().unwrap_or_default();
+    let site = chrome_import::site(host);
+    let name = if site == "cpm.org" { "CPM".to_string() } else { site.clone() };
+    let profiles = st.chrome_profiles.get_or_insert_with(chrome_import::profiles).clone();
+    if st.chrome_profile.as_ref().is_none_or(|dir| !profiles.iter().any(|p| &p.directory == dir)) {
+        st.chrome_profile = chrome_import::likely_profile(&profiles, &site).map(|p| p.directory.clone());
+    }
+    let chosen = profiles.iter().find(|p| Some(&p.directory) == st.chrome_profile.as_ref()).cloned();
+    let mut import = false;
+    egui::Frame::new().fill(theme::card()).stroke(egui::Stroke::new(1.0, theme::edge()))
+        .corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::strong(format!("Sign in to {name} with your own Chrome")).size(14.0));
+        ui.label(theme::muted("Use this for Google sign-in. Google blocks it inside D.A.D's browser.").size(12.5));
+        let Some(profile) = chosen else {
+            ui.label(theme::muted("D.A.D found no Google Chrome profile on this computer. Install Chrome and sign in there to use this."));
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::strong("1."));
+            if profiles.len() > 1 {
+                egui::ComboBox::from_id_salt("chrome_profile").selected_text(format!("Chrome · {}", profile.label()))
+                    .show_ui(ui, |ui| for p in &profiles {
+                        ui.selectable_value(&mut st.chrome_profile, Some(p.directory.clone()), p.label());
+                    });
+            }
+            if ui.button(format!("Open {name} in Chrome")).on_hover_text(format!("Opens {host} in your Chrome ({})", profile.label())).clicked() {
+                st.chrome_import_note = profile.open(url.as_str()).err().map(Err);
+            }
+            ui.label(theme::muted("and sign in there, with Google or your password."));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::strong("2."));
+            import = ui.add_enabled(!working, egui::Button::new("Import Sign-in from Chrome"))
+                .on_hover_text(format!("Copies only the {site} cookies from Chrome ({}) into this browser", profile.label())).clicked();
+            ui.label(theme::muted(format!("Come back here once {name} shows you're signed in.")));
+        });
+        match &st.chrome_import_note {
+            Some(Ok(note)) => { ui.label(theme::strong(note.as_str()).size(13.0)); }
+            Some(Err(error)) => { ui.colored_label(theme::red(), error); }
+            None => {}
+        }
+        if import {
+            st.chrome_import_note = None;
+            let job = start(st, "Importing your sign-in from Chrome…");
+            let ctx = ui.ctx().clone();
+            let reopen = url.clone();
+            let (site, name) = (site.clone(), name.clone());
+            run_bg(async move {
+                let label = profile.label();
+                let result = chrome_import::read_site_cookies(&profile, std::slice::from_ref(&site)).and_then(|cookies| {
+                    if cookies.is_empty() {
+                        return Err(format!("Chrome ({label}) isn't signed in to {name} yet. Sign in there, wait about 30 seconds \
+                            (Chrome saves a new sign-in every 30 seconds or so), then import again."));
+                    }
+                    let tab = desktop_browser::tab(surface, f64::from(ctx.pixels_per_point()))?;
+                    chrome_import::set_cookies(&tab, &cookies)?;
+                    tab.call("Page.navigate", serde_json::json!({"url": reopen.as_str()}))?;
+                    // A page that still needs a sign-in sends the browser to its login host.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let _ = tab.wait_for("document.readyState === 'complete'", std::time::Duration::from_secs(15));
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let landed = tab.page_address().and_then(|address| url::Url::parse(&address).ok());
+                    let signed_in = landed.is_some_and(|landed| landed.host_str() == reopen.host_str());
+                    Ok(ChromeImport { count: cookies.len(), profile: label, name, signed_in })
+                });
+                finish(&job, &ctx, Outcome::ChromeImported(result));
+            });
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]

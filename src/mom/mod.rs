@@ -7,6 +7,8 @@ pub mod browserd;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod chrome;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod chrome_import;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod desktop_browser;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod ebook;

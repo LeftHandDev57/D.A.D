@@ -443,13 +443,12 @@ The owner allowed a unified composer to reopen earlier locks as long as the prop
 - **From run 4 (A and G plateaued at 7.8):**
   - Approve and continue at the bottom of the student preview, beside the answer (A04; both members, every round).
   - Rewriting one failed problem should keep the set's count and bar (E09).
-  - Book section: suggest books and sections as you type (E01). The CPM and Bookshelf paths from the book field were not tested end to end.
+  - Book section: suggest books and sections as you type (E01).
   - Course level and the AI chip inside the composer's bottom row, as in T3 (A02).
   - Reading a worksheet: show page N of M (E02).
   - Sources rows: name the tasks behind "N need you" (B07).
   - Each plan line could show the worksheet's original problem, to catch a misread number (E03).
   - Fetch a question from a MyOpenMath link.
-  - Add N Approved was not run against real MyOpenMath in this run.
 
 ## Builder notes
 
@@ -570,6 +569,18 @@ Open:
 - ~~A revision has the same name as its original, so My Questions shows two identical titles told apart only by their chips.~~ Fixed on `dad/revision-titles`, see below.
 - In a worktree the checker files (`engine/browser/dist`) are missing; point `DAD_ENGINE_FILES` at the installed copy.
 - ~~Test leftovers: questions 1992176, 1992209 and 1992297 in "D.A.D test", and three test rows in My Questions.~~ Deleted 2026-11-26 at the owner's request: the three questions on MyOpenMath (each ID searched again and gone) and the three rows and their publication records in the local My Questions store.
+
+### End-to-end, run 4 (2026-12-01, `dad/council4`): what was tried for real and what changed
+
+The run used scratch stores in `/tmp/dad-e2e4/` under Xvfb, driven with xdotool. The app used the MyOpenMath login saved in the keychain. Screenshots are in `/tmp/dad-e2e4/shots/`.
+- **Add N Approved works.** Two approved worksheet drafts went to Global Question Class → D.A.D test in about 10 s, as questions 2001224 and 2001225. A third run added 2001254. All three were seen in the assessment's question list. **Fixed in `64956d3b`:** the add's progress and result were drawn under every row, out of view. They now sit under the set's bar, where Add was pressed, with "See It/Them in MyOpenMath" and Dismiss.
+- **The OER Bookshelf link from the book field works without the AI.** The section's learning objectives become the plan in about 4 s. **Fixed in `64956d3b`:**
+  - The lines kept Markdown `**` and list punctuation, and started lower-case.
+  - The set was named by its web address; it is now named "Integrated Math 1 · 3.2 Slopes of …".
+  - A count of 5 was ignored on a 7-goal section; now all 7 are shown and 5 are ticked.
+  - Still raw: `$y$` maths in a line.
+- **The CPM section from the book field** stops at CPM's login in a new browser profile, with "Sign in to CPM. D.A.D will open section 3.1 automatically." The saved ebook login is never filled in by itself; the app only offers to copy the username and password.
+- **The browser panel's back button** reads "Back to transfer", a word the rest of the app no longer uses.
 
 ### Revision titles (`dad/revision-titles`): owner decision (2026-11-25) and what changed
 

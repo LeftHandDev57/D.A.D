@@ -71,14 +71,20 @@ pub fn find_executable() -> Option<PathBuf> {
 impl Chrome {
     /// Starts Chrome on `profile` (created if missing). `headless`: no window (the server browser).
     pub fn launch(profile: &Path, headless: bool) -> Result<Chrome, String> {
-        Self::launch_with_options(profile, headless, false)
+        Self::launch_with_options(profile, headless, false, None)
+    }
+
+    /// A hidden Chrome that unlocks cookies with a named Linux keyring ("kwallet6",
+    /// "gnome-libsecret"), for a session that doesn't say which desktop it is.
+    pub(crate) fn launch_with_password_store(profile: &Path, store: &str) -> Result<Chrome, String> {
+        Self::launch_with_options(profile, true, false, Some(store))
     }
 
     pub(crate) fn launch_student_preview(profile: &Path) -> Result<Chrome, String> {
-        Self::launch_with_options(profile, true, true)
+        Self::launch_with_options(profile, true, true, None)
     }
 
-    fn launch_with_options(profile: &Path, headless: bool, student_preview: bool) -> Result<Chrome, String> {
+    fn launch_with_options(profile: &Path, headless: bool, student_preview: bool, password_store: Option<&str>) -> Result<Chrome, String> {
         let exe = find_executable().ok_or("Chrome or Edge isn't installed on this computer. Install Google Chrome, then try again.")?;
         std::fs::create_dir_all(profile).map_err(|e| format!("Could not make the browser folder: {e}"))?;
         let port_file = profile.join("DevToolsActivePort");
@@ -103,6 +109,8 @@ impl Chrome {
         if student_preview && cfg!(target_os = "linux") {
             // The local student player never signs in. Don't ask for the desktop wallet.
             cmd.arg("--password-store=basic");
+        } else if let Some(store) = password_store {
+            cmd.arg(format!("--password-store={store}"));
         }
         let mut child = cmd.spawn().map_err(|e| format!("Could not start {}: {e}", exe.display()))?;
         let start = Instant::now();
