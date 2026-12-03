@@ -4,7 +4,7 @@
 //! The picker that reuses a question in a worksheet is this list with its reuse rule on top
 //! (`ebook::proposal_bank`), so the two never disagree about which book a question is in.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,6 +22,8 @@ pub enum Status {
     Broken,
     /// An essay or file answer: the teacher marks it.
     NotAutoGraded,
+    /// In MyOpenMath and in an assignment, but its code has not been copied here.
+    InMyOpenMath,
 }
 
 impl Status {
@@ -31,6 +33,7 @@ impl Status {
             Status::NeedsCheck => "Needs check",
             Status::Broken => "Broken",
             Status::NotAutoGraded => "Not auto-graded",
+            Status::InMyOpenMath => "In MyOpenMath only",
         }
     }
 }
@@ -62,6 +65,11 @@ pub struct Entry {
     pub problem: Option<String>,
     /// Its status comes from a self-test run in D.A.D, not from the bank's index.
     pub checked_here: bool,
+    /// MyOpenMath's id and the course to open it from, for a question that came from an assignment.
+    pub qid: Option<String>,
+    pub cid: Option<String>,
+    /// A thing to know before using it ("its picture is not copied").
+    pub warning: Option<String>,
     haystack: String,
 }
 
@@ -74,8 +82,8 @@ impl Entry {
             title, section, source, path, books, topic, kind, status,
             levels: usage.levels.into_iter().collect(),
             used_in: usage.kinds.into_iter().collect(),
-            assignments: usage.assignments, mine, reusable, haystack,
-            key: String::new(), problem: None, checked_here: false,
+            assignments: usage.assignments.len(), mine, reusable, haystack,
+            key: String::new(), problem: None, checked_here: false, qid: None, cid: None, warning: None,
         }
     }
 }
@@ -143,6 +151,56 @@ pub fn run_checks(items: Vec<(String, String)>, engine: &str, done: &AtomicUsize
     save_checks(checks)
 }
 
+/// A question's code as MyOpenMath's "View Question Code" page shows it, copied for the library.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Fetched {
+    pub cid: String,
+    pub title: String,
+    pub qtype: String,
+    pub control: String,
+    #[serde(default)]
+    pub qcontrol: String,
+    pub qtext: String,
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub solution: String,
+    /// The image variables it uses (`$fractool`). Pictures are not copied with the code.
+    #[serde(default)]
+    pub images: Vec<String>,
+    /// Seconds since 1970.
+    #[serde(default)]
+    pub fetched_at: u64,
+}
+
+impl Fetched {
+    /// The question as a D.A.D question file. A separate question control and answer box (older
+    /// questions have them) go after the common control and into the answer code.
+    pub fn source(&self) -> String {
+        let control = [self.control.trim(), self.qcontrol.trim()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join("\n");
+        super::MomQuestion {
+            name: self.title.clone(), qtype: self.qtype.clone(), control, qtext: self.qtext.clone(),
+            answer_code: self.answer.clone(), solution: self.solution.clone(),
+        }.emit()
+    }
+}
+
+/// What was copied from MyOpenMath, by question id, and the ids it would not show.
+#[derive(Serialize, Deserialize, Default)]
+pub struct FetchFile {
+    #[serde(default)]
+    pub questions: HashMap<String, Fetched>,
+    /// Question id to why it was left (not allowed, not found).
+    #[serde(default)]
+    pub refused: HashMap<String, String>,
+}
+
+const FETCHED: &str = "mom/library-fetched.json";
+
+pub fn load_fetched() -> FetchFile { crate::store::load_json(FETCHED).unwrap_or_default() }
+
+pub fn save_fetched(file: &FetchFile) -> Result<(), String> { crate::store::save_json(FETCHED, file) }
+
 /// A question the teacher wrote in D.A.D.
 pub struct Mine {
     pub source: String,
@@ -200,7 +258,18 @@ struct Usage {
     kinds: BTreeSet<String>,
     levels: BTreeSet<String>,
     sections: Vec<String>,
-    assignments: usize,
+    /// The manifests it is in, so one reached by file and by id counts once.
+    assignments: BTreeSet<String>,
+}
+
+impl Usage {
+    fn merge(&mut self, other: &Usage) {
+        self.books.extend(other.books.iter().cloned());
+        self.kinds.extend(other.kinds.iter().cloned());
+        self.levels.extend(other.levels.iter().cloned());
+        self.assignments.extend(other.assignments.iter().cloned());
+        for section in &other.sections { if !self.sections.contains(section) { self.sections.push(section.clone()); } }
+    }
 }
 
 fn kind_label(kind: &str) -> Option<&'static str> {
@@ -230,11 +299,27 @@ fn level_of(slug: &str, track: &str) -> Option<&'static str> {
     }
 }
 
-fn book_usage(books_dir: &Path) -> HashMap<PathBuf, Usage> {
+/// A question slot of an assignment that names a MyOpenMath question by id.
+struct Slot {
+    qid: String,
+    cid: Option<String>,
+    title: String,
+    kind: String,
+    file: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Manifests {
+    by_path: HashMap<PathBuf, Usage>,
+    by_qid: HashMap<String, Usage>,
+    slots: Vec<Slot>,
+}
+
+fn book_usage(books_dir: &Path) -> Manifests {
     let registry = std::fs::read(books_dir.join("_books.json")).ok()
         .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
-    let mut usage: HashMap<PathBuf, Usage> = HashMap::new();
-    let Ok(books) = std::fs::read_dir(books_dir) else { return usage };
+    let mut found = Manifests::default();
+    let Ok(books) = std::fs::read_dir(books_dir) else { return found };
     for book in books.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())) {
         let slug = book.file_name().to_string_lossy().into_owned();
         if slug == "question-home" { continue; }
@@ -242,18 +327,22 @@ fn book_usage(books_dir: &Path) -> HashMap<PathBuf, Usage> {
             .and_then(|books| books.iter().find(|book| book["slug"].as_str() == Some(&slug)))
             .and_then(|book| book["title"].as_str())
             .map_or_else(|| bank_label(&slug), str::to_owned);
-        walk_manifests(&book.path(), &book.path(), &slug, &title, &mut usage);
+        walk_manifests(&book.path(), &book.path(), &slug, &title, &mut found);
     }
-    usage
+    found
 }
 
-fn walk_manifests(root: &Path, dir: &Path, slug: &str, title: &str, usage: &mut HashMap<PathBuf, Usage>) {
+fn text_or_number(value: &serde_json::Value) -> Option<String> {
+    value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(|number| number.to_string())).filter(|text| !text.trim().is_empty())
+}
+
+fn walk_manifests(root: &Path, dir: &Path, slug: &str, title: &str, found: &mut Manifests) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };
         let path = entry.path();
         if kind.is_dir() {
-            walk_manifests(root, &path, slug, title, usage);
+            walk_manifests(root, &path, slug, title, found);
             continue;
         }
         if !kind.is_file() || path.extension().is_none_or(|ext| ext != "json") { continue; }
@@ -264,19 +353,28 @@ fn walk_manifests(root: &Path, dir: &Path, slug: &str, title: &str, usage: &mut 
             .and_then(|part| part.as_os_str().to_str()).unwrap_or("");
         let level = level_of(slug, track);
         let used = manifest["kind"].as_str().and_then(kind_label);
-        let mut seen = BTreeSet::new();
+        let manifest_id = path.strip_prefix(root.parent().unwrap_or(root)).unwrap_or(&path).to_string_lossy().into_owned();
+        let cid = text_or_number(&manifest["target"]["cid"]).or_else(|| text_or_number(&manifest["filing"]["cid"]));
         for question in questions {
-            let Some(file) = question["file_path"].as_str() else { continue };
-            let item = usage.entry(PathBuf::from(file)).or_default();
-            item.books.insert(title.to_owned());
-            item.levels.extend(level.map(str::to_owned));
-            item.kinds.extend(used.map(str::to_owned));
-            if let Some(section) = question["sub_topic"].as_str().map(str::trim).filter(|text| !text.is_empty())
-                && !item.sections.iter().any(|known| known == section)
-            {
-                item.sections.push(section.to_owned());
+            let file = question["file_path"].as_str().filter(|file| !file.is_empty());
+            let qid = text_or_number(&question["qid"]);
+            if file.is_none() && qid.is_none() { continue; }
+            let mut here = Usage { assignments: BTreeSet::from([manifest_id.clone()]), ..Usage::default() };
+            here.books.insert(title.to_owned());
+            here.levels.extend(level.map(str::to_owned));
+            here.kinds.extend(used.map(str::to_owned));
+            if let Some(section) = question["sub_topic"].as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                here.sections.push(section.to_owned());
             }
-            if seen.insert(file.to_owned()) { item.assignments += 1; }
+            if let Some(file) = file { found.by_path.entry(PathBuf::from(file)).or_default().merge(&here); }
+            if let Some(qid) = qid {
+                found.by_qid.entry(qid.clone()).or_default().merge(&here);
+                found.slots.push(Slot {
+                    qid, cid: cid.clone(), file: file.map(PathBuf::from),
+                    title: question["title"].as_str().unwrap_or("").trim().to_owned(),
+                    kind: question["qtype"].as_str().unwrap_or("").trim().to_owned(),
+                });
+            }
         }
     }
 }
@@ -302,9 +400,43 @@ fn status_of(auto_graded: bool, passed: bool, checked: bool) -> Status {
     if !auto_graded { Status::NotAutoGraded } else if !passed { Status::Broken } else if checked { Status::Ready } else { Status::NeedsCheck }
 }
 
+/// A question an assignment names by MyOpenMath id that has no file in the bank: listed from what
+/// the assignment says, and complete once its code has been copied.
+fn mom_only(slot: &Slot, used: Usage, checks: &Checks, fetched: &FetchFile) -> Entry {
+    let topic = used.books.iter().next().cloned().unwrap_or_else(|| "General".into());
+    let section = used.sections.join(", ");
+    let copy = fetched.questions.get(&slot.qid);
+    let title = copy.map(|copy| copy.title.as_str()).filter(|title| !title.is_empty()).unwrap_or(&slot.title);
+    let title = if title.is_empty() { format!("MyOpenMath question {}", slot.qid) } else { title.to_owned() };
+    let kind = copy.map(|copy| copy.qtype.clone()).filter(|kind| !kind.is_empty()).or_else(|| Some(slot.kind.clone()).filter(|kind| !kind.is_empty())).unwrap_or_else(|| "?".into());
+    let mut entry = Entry::new(title, section, String::new(), None, topic, kind, Status::InMyOpenMath, used, false, false);
+    entry.qid = Some(slot.qid.clone());
+    entry.cid = copy.map(|copy| copy.cid.clone()).or_else(|| slot.cid.clone());
+    entry.key = check_key(&format!("qid:{}", slot.qid), "");
+    if let Some(copy) = copy {
+        let source = copy.source();
+        let question = super::MomQuestion::parse(&source);
+        entry.key = check_key(&format!("qid:{}", slot.qid), &source);
+        entry.status = status_of(auto_graded_kind(&entry.kind), true, false);
+        if let Some(check) = checks.get(&entry.key) {
+            entry.status = if check.pass { Status::Ready } else { Status::Broken };
+            entry.problem = check.problem.clone();
+            entry.checked_here = true;
+        }
+        if !copy.images.is_empty() {
+            entry.warning = Some(format!("It uses a picture ({}) that is not copied, so the copy shows without it.", copy.images.join(", ")));
+        }
+        entry.reusable = copy.images.is_empty() && auto_graded_kind(&entry.kind) && valid_reuse_question(&question);
+        entry.source = source;
+    } else if let Some(why) = fetched.refused.get(&slot.qid) {
+        entry.warning = Some(format!("MyOpenMath would not show its code: {why}"));
+    }
+    entry
+}
+
 /// Every question in the bank at `index` (its `reference/question-index.json`) and in `mine`.
 /// A bank that cannot be read is an error; a missing one is just My Questions.
-pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks) -> Result<Vec<Entry>, String> {
+pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks, fetched: &FetchFile) -> Result<Vec<Entry>, String> {
     let mut entries: Vec<Entry> = mine.into_iter().filter_map(|saved| {
         let question = super::MomQuestion::parse(&saved.source);
         if question.qtext.trim().is_empty() { return None; }
@@ -319,7 +451,9 @@ pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks) -> Result<Ve
     }).collect();
     if let Some(index) = index {
         let (root, questions, rows) = read_question_index(index)?;
-        let usage = book_usage(&root.join("books"));
+        let manifests = book_usage(&root.join("books"));
+        let mut known_files: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut known_ids: BTreeSet<String> = BTreeSet::new();
         for row in rows {
             let Some(source) = read_indexed_source(&root, &questions, &row.path) else { continue };
             let question = super::MomQuestion::parse(&source);
@@ -330,7 +464,12 @@ pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks) -> Result<Ve
             };
             let kind = if matches!(row.qtype.trim(), "" | "?") { question.qtype.clone() } else { row.qtype.clone() };
             let kind = if kind.trim().is_empty() { "?".to_owned() } else { kind };
-            let mut used = usage.get(&row.path).cloned().unwrap_or_default();
+            known_files.insert(row.path.clone());
+            let qsetid = row.qsetid.as_ref().and_then(text_or_number);
+            known_ids.extend(qsetid.clone());
+            // Used by file, and by MyOpenMath id where an assignment names it only by id.
+            let mut used = manifests.by_path.get(&row.path).cloned().unwrap_or_default();
+            if let Some(qsetid) = &qsetid && let Some(by_id) = manifests.by_qid.get(qsetid) { used.merge(by_id); }
             if row.path.components().nth(1).is_some_and(|part| part.as_os_str() == "im1") { used.books.insert("Integrated Math 1".into()); }
             if row.path.components().nth(1).is_some_and(|part| part.as_os_str() == "im3") { used.books.insert("Integrated Math 3".into()); }
             if row.path.components().nth(1).is_some_and(|part| matches!(part.as_os_str().to_str(), Some("im1" | "im3"))) { used.levels.insert("High school".into()); }
@@ -351,6 +490,19 @@ pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks) -> Result<Ve
             }
             entry.key = key;
             entries.push(entry);
+        }
+        // A slot's id that the index reaches by its file is that row, not a question of its own.
+        known_ids.extend(manifests.slots.iter().filter(|slot| slot.file.as_ref().is_some_and(|file| known_files.contains(file))).map(|slot| slot.qid.clone()));
+        let mut listed: BTreeMap<&str, Slot> = BTreeMap::new();
+        for slot in manifests.slots.iter().filter(|slot| !known_ids.contains(&slot.qid)) {
+            // One question can be in several assignments; each says a little of what it is.
+            let merged = listed.entry(slot.qid.as_str()).or_insert_with(|| Slot { qid: slot.qid.clone(), cid: None, title: String::new(), kind: String::new(), file: None });
+            if merged.cid.is_none() { merged.cid.clone_from(&slot.cid); }
+            if merged.title.is_empty() { merged.title.clone_from(&slot.title); }
+            if merged.kind.is_empty() { merged.kind.clone_from(&slot.kind); }
+        }
+        for (qid, slot) in listed {
+            entries.push(mom_only(&slot, manifests.by_qid.get(qid).cloned().unwrap_or_default(), checks, fetched));
         }
     }
     entries.sort_by_cached_key(|entry| entry.title.to_lowercase());
@@ -380,7 +532,7 @@ mod tests {
         write("reference/question-index.json", &serde_json::json!([
             {"path": "questions/sets/q1-subsets.php", "desc": "Subsets of a set", "qtype": "multipart", "used_by": [], "qsetid": null, "health": "ok"},
             {"path": "questions/im1/1-10-substituting-values.php", "desc": "", "qtype": "number", "used_by": [], "qsetid": null, "health": "unchecked"},
-            {"path": "questions/im1/adding-terms.php", "desc": "Adding terms", "qtype": "number", "used_by": [], "qsetid": null, "health": "ok"},
+            {"path": "questions/im1/adding-terms.php", "desc": "Adding terms", "qtype": "number", "used_by": [], "qsetid": "777", "health": "ok"},
             {"path": "questions/frq/essay.php", "desc": "Explain", "qtype": "essay", "used_by": [], "qsetid": null, "health": "ok"},
             {"path": "questions/stats/broken.php", "desc": "Broken one", "qtype": "number", "used_by": [], "qsetid": null, "health": "BROKEN"},
             {"path": "questions/stats/missing.php", "desc": "No file", "qtype": "number", "used_by": [], "qsetid": null, "health": "ok"},
@@ -390,6 +542,9 @@ mod tests {
         write("books/introduction-to-stats/college/group/wk1.json", r#"{"kind":"group","questions":[{"file_path":"questions/sets/q1-subsets.php"},{"file_path":null,"qid":"1"}]}"#);
         write("books/introduction-to-stats/high-school/practice/p1.json", r#"{"kind":"practice","questions":[{"file_path":"questions/stats/broken.php"}]}"#);
         write("books/integrated-math-1/hw/a.json", r#"{"kind":"hw","questions":[{"file_path":"questions/im1/adding-terms.php"}]}"#);
+        write("books/integrated-math-1/practice/b.json", r#"{"kind":"practice","target":{"cid":"42"},"questions":[{"file_path":null,"qid":"777","title":"Adding terms (id only)"}]}"#);
+        write("books/integrated-math-3/lab/c.json", r#"{"kind":"lab","target":{"cid":"99"},"questions":[{"file_path":null,"qid":"555","title":"Only in MyOpenMath","qtype":"number","sub_topic":"2.1 Logs"}]}"#);
+        write("books/integrated-math-3/practice/d.json", r#"{"kind":"practice","questions":[{"qid":555,"title":"Only in MyOpenMath"}]}"#);
         dir.join("reference/question-index.json")
     }
 
@@ -400,7 +555,7 @@ mod tests {
     #[test]
     fn a_question_knows_its_books_levels_uses_and_section() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new(), &FetchFile::default()).unwrap();
         let sets = entry(&entries, "Subsets of a set");
         assert_eq!(sets.books, ["Applied Finite Math", "Introduction to Stats"]);
         assert_eq!(sets.levels, ["College"]);
@@ -416,7 +571,7 @@ mod tests {
     #[test]
     fn integrated_math_files_get_a_chapter_the_course_and_a_level() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new(), &FetchFile::default()).unwrap();
         let first = entry(&entries, "Substituting values");
         assert_eq!(first.topic, "Integrated Math 1, chapter 1");
         assert_eq!(first.books, ["Integrated Math 1"]);
@@ -433,26 +588,67 @@ mod tests {
         let source = std::fs::read_to_string(dir.path().join(place)).unwrap();
         let mut checks = Checks::new();
         checks.insert(check_key(place, &source), Check { pass: false, problem: Some("part 1: no answer box".into()) });
-        let entries = load(Some(&index), Vec::new(), &checks).unwrap();
+        let entries = load(Some(&index), Vec::new(), &checks, &FetchFile::default()).unwrap();
         let first = entry(&entries, "Substituting values");
         assert_eq!((first.status, first.problem.as_deref(), first.checked_here), (Status::Broken, Some("part 1: no answer box"), true));
-        assert_eq!(unchecked(&entries).len(), 1, "only the broken one the bank marked, not looked at again here");
+        assert_eq!(unchecked(&entries).len(), 1, "only the broken one the bank marked, not looked at again here (the id-only one has no code yet)");
         // Edited code is a different question: its old result no longer applies.
         std::fs::write(dir.path().join(place), format!("{source}\n// edited\n")).unwrap();
-        let entries = load(Some(&index), Vec::new(), &checks).unwrap();
+        let entries = load(Some(&index), Vec::new(), &checks, &FetchFile::default()).unwrap();
         assert_eq!(entry(&entries, "Substituting values").status, Status::NeedsCheck);
         // The bank's own "ok" is not overruled.
         checks.insert(check_key("questions/im1/adding-terms.php", &std::fs::read_to_string(dir.path().join("questions/im1/adding-terms.php")).unwrap()), Check { pass: false, problem: None });
-        assert_eq!(entry(&load(Some(&index), Vec::new(), &checks).unwrap(), "Adding terms").status, Status::Ready);
+        assert_eq!(entry(&load(Some(&index), Vec::new(), &checks, &FetchFile::default()).unwrap(), "Adding terms").status, Status::Ready);
+    }
+
+    #[test]
+    fn a_question_an_assignment_names_only_by_id_is_listed_once_or_joined_to_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = bank(dir.path());
+        let entries = load(Some(&index), Vec::new(), &Checks::new(), &FetchFile::default()).unwrap();
+        // 777 is the file "Adding terms" under another name: no row of its own, and it gains that use.
+        assert_eq!(entries.iter().filter(|entry| entry.qid.as_deref() == Some("777")).count(), 0);
+        let terms = entry(&entries, "Adding terms");
+        assert_eq!(terms.used_in, ["Homework", "Practice"]);
+        assert_eq!(terms.assignments, 2);
+        // 555 is in two assignments but is one question.
+        let only = entry(&entries, "Only in MyOpenMath");
+        assert_eq!((only.status, only.qid.as_deref(), only.cid.as_deref(), only.source.is_empty()), (Status::InMyOpenMath, Some("555"), Some("99"), true));
+        assert_eq!((only.books.as_slice(), only.topic.as_str(), only.section.as_str(), only.assignments), (["Integrated Math 3".to_owned()].as_slice(), "Integrated Math 3", "2.1 Logs", 2));
+        assert_eq!(only.used_in, ["Lab", "Practice"]);
+        assert_eq!(only.levels, ["High school"]);
+    }
+
+    #[test]
+    fn copied_code_makes_a_full_question_and_a_picture_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = bank(dir.path());
+        let mut fetched = FetchFile::default();
+        fetched.questions.insert("555".into(), Fetched {
+            cid: "99".into(), title: "Only in MyOpenMath".into(), qtype: "number".into(),
+            control: "$a = 2\n$answer = $a".into(), qtext: "What is `$a`? $answerbox".into(), images: vec!["$fractool".into()], ..Fetched::default()
+        });
+        fetched.refused.insert("999".into(), "not allowed".into());
+        let entries = load(Some(&index), Vec::new(), &Checks::new(), &fetched).unwrap();
+        let copy = entry(&entries, "Only in MyOpenMath");
+        assert_eq!(copy.status, Status::NeedsCheck);
+        assert!(copy.source.contains("What is `$a`?"));
+        assert!(!copy.reusable, "a question with a picture that is not copied is not offered for reuse");
+        assert!(copy.warning.as_deref().is_some_and(|text| text.contains("$fractool")));
+        assert_eq!(unchecked(&entries).len(), 3, "the copied one, the broken one and the one the bank never checked");
+        // The copy's self-test result is found under its id and code.
+        let mut checks = Checks::new();
+        checks.insert(copy.key.clone(), Check { pass: true, problem: None });
+        assert_eq!(entry(&load(Some(&index), Vec::new(), &checks, &fetched).unwrap(), "Only in MyOpenMath").status, Status::Ready);
     }
 
     #[test]
     fn essays_are_not_auto_graded_and_a_missing_file_is_left_out() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new(), &FetchFile::default()).unwrap();
         assert_eq!(entry(&entries, "Explain").status, Status::NotAutoGraded);
         assert!(entries.iter().all(|entry| entry.title != "No file"));
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 7, "the five with files, and two only in MyOpenMath");
     }
 
     #[test]
@@ -462,7 +658,7 @@ mod tests {
             Mine { source: question("Half done", "number"), passed: false, needs_check: false },
             Mine { source: String::new(), passed: true, needs_check: false },
         ];
-        let entries = load(None, mine, &Checks::new()).unwrap();
+        let entries = load(None, mine, &Checks::new(), &FetchFile::default()).unwrap();
         assert_eq!(entries.len(), 2, "an empty one is left out");
         let slope = entry(&entries, "Slope from two points");
         assert!(slope.mine && slope.path.is_none());
@@ -473,9 +669,9 @@ mod tests {
     #[test]
     fn filters_combine_and_search_reads_every_field() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new(), &FetchFile::default()).unwrap();
         let find = |filter: Filter| entries.iter().filter(|entry| filter.matches(entry)).map(|entry| entry.title.as_str()).collect::<Vec<_>>();
-        assert_eq!(find(Filter { level: "College".into(), ..Filter::default() }), ["Subsets of a set"]);
+        assert_eq!(find(Filter { level: "College".into(), ..Filter::default() }), ["MyOpenMath question 1", "Subsets of a set"], "the college track's id-only question is college too");
         assert_eq!(find(Filter { used: "Homework".into(), book: "Integrated Math 1".into(), ..Filter::default() }), ["Adding terms"]);
         assert_eq!(find(Filter { status: "Broken".into(), ..Filter::default() }), ["Broken one"]);
         assert_eq!(find(Filter { query: "7.1 SETS".into(), ..Filter::default() }), ["Subsets of a set"]);
@@ -490,7 +686,7 @@ mod tests {
     fn the_real_bank_loads() {
         let index = super::super::ebook::steve_index().expect("steve-desktop beside this repo");
         let started = std::time::Instant::now();
-        let entries = load(Some(&index), Vec::new(), &load_checks()).unwrap();
+        let entries = load(Some(&index), Vec::new(), &load_checks(), &load_fetched()).unwrap();
         println!("{} questions in {:?}", entries.len(), started.elapsed());
         for (name, values) in [
             ("books", options(&entries, |e| e.books.iter().map(String::as_str).collect())),
@@ -501,7 +697,7 @@ mod tests {
         ] {
             println!("{name} ({}): {}", values.len(), values.iter().take(14).copied().collect::<Vec<_>>().join(" | "));
         }
-        for status in ["Ready", "Needs check", "Broken", "Not auto-graded"] {
+        for status in ["Ready", "Needs check", "Broken", "Not auto-graded", "In MyOpenMath only"] {
             println!("{status}: {}", entries.iter().filter(|e| e.status.label() == status).count());
         }
         println!("no book: {}, no level: {}", entries.iter().filter(|e| e.books.is_empty()).count(), entries.iter().filter(|e| e.levels.is_empty()).count());
@@ -513,7 +709,7 @@ mod tests {
     #[ignore]
     fn check_the_real_bank() {
         let index = super::super::ebook::steve_index().expect("steve-desktop beside this repo");
-        let entries = load(Some(&index), Vec::new(), &load_checks()).unwrap();
+        let entries = load(Some(&index), Vec::new(), &load_checks(), &load_fetched()).unwrap();
         let waiting = unchecked(&entries);
         println!("{} waiting", waiting.len());
         let items: Vec<(String, String)> = waiting.iter().map(|entry| (entry.key.clone(), entry.source.clone())).collect();
@@ -522,7 +718,7 @@ mod tests {
         let started = std::time::Instant::now();
         run_checks(items, "local", &done, &|| false, &mut checks).unwrap();
         println!("checked {} in {:?}", done.load(Ordering::Relaxed), started.elapsed());
-        let after = load(Some(&index), Vec::new(), &load_checks()).unwrap();
+        let after = load(Some(&index), Vec::new(), &load_checks(), &load_fetched()).unwrap();
         for status in ["Ready", "Needs check", "Broken", "Not auto-graded"] {
             println!("{status}: {}", after.iter().filter(|entry| entry.status.label() == status).count());
         }
@@ -534,7 +730,7 @@ mod tests {
     #[test]
     fn options_count_the_way_a_person_does() {
         let dir = tempfile::tempdir().unwrap();
-        let mut entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
+        let mut entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new(), &FetchFile::default()).unwrap();
         for (i, chapter) in ["Chapter 10", "Chapter 2", "Chapter 1"].iter().enumerate() { entries[i].topic = (*chapter).into(); }
         let topics = options(&entries[..3], |entry| vec![entry.topic.as_str()]);
         assert_eq!(topics, ["Chapter 1", "Chapter 2", "Chapter 10"]);

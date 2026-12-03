@@ -65,7 +65,7 @@ impl Page {
         self.loading = Some(slot.clone());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let loaded = library::load(index.as_deref(), mine, &library::load_checks());
+            let loaded = library::load(index.as_deref(), mine, &library::load_checks(), &library::load_fetched());
             if let Ok(mut slot) = slot.lock() { *slot = Some(loaded); }
             ctx.request_repaint();
         });
@@ -131,6 +131,7 @@ fn filter_box(ui: &mut Ui, label: &str, value: &mut String, options: &[&str]) {
 }
 
 fn file_name(entry: &Entry) -> String {
+    if let Some(qid) = &entry.qid { return format!("myopenmath-{qid}.php"); }
     let stem = entry.path.as_ref().and_then(|path| path.file_stem()).and_then(|name| name.to_str()).unwrap_or("question");
     format!("{stem}.php")
 }
@@ -138,7 +139,7 @@ fn file_name(entry: &Entry) -> String {
 fn status_color(status: Status) -> egui::Color32 {
     match status {
         Status::Ready => theme::accent_col(),
-        Status::NeedsCheck | Status::NotAutoGraded => theme::muted_col(),
+        Status::NeedsCheck | Status::NotAutoGraded | Status::InMyOpenMath => theme::muted_col(),
         Status::Broken => theme::red(),
     }
 }
@@ -206,7 +207,7 @@ fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry]) -> bool {
         filter_box(ui, "All types", &mut filter.kind, &library::options(entries, |e| vec![e.kind.as_str()]));
         filter_box(ui, "All levels", &mut filter.level, &LEVEL_CHOICES);
         filter_box(ui, "Used in anything", &mut filter.used, &library::options(entries, |e| e.used_in.iter().map(String::as_str).collect()));
-        filter_box(ui, "Any status", &mut filter.status, &["Ready", "Needs check", "Broken", "Not auto-graded"]);
+        filter_box(ui, "Any status", &mut filter.status, &["Ready", "Needs check", "Broken", "Not auto-graded", "In MyOpenMath only"]);
     });
     page.filter = filter;
     let matches: Vec<usize> = entries.iter().enumerate().filter(|(_, entry)| page.matches(entry)).map(|(i, _)| i).collect();
@@ -317,8 +318,12 @@ fn preview(ctx: &egui::Context, entry: &Entry) -> (bool, Option<Act>) {
         if let Some(problem) = &entry.problem {
             ui.add(egui::Label::new(egui::RichText::new(format!("Its check found: {problem}")).size(12.5).color(theme::red())).wrap());
         }
+        if let Some(warning) = &entry.warning {
+            ui.add(egui::Label::new(egui::RichText::new(warning.as_str()).size(12.5).color(theme::red())).wrap());
+        }
         ui.add_space(6.0);
         let text = crate::mom::MomQuestion::parse(&entry.source).qtext;
+        let text = if entry.source.is_empty() { "Its code is in MyOpenMath and has not been copied here yet.".to_owned() } else { text };
         let shown: String = text.chars().take(1800).collect();
         egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 260.0).clamp(80.0, 300.0)).show(ui, |ui| {
             ui.add(egui::Label::new(egui::RichText::new(shown).monospace().size(12.5)).wrap());
@@ -327,6 +332,11 @@ fn preview(ctx: &egui::Context, entry: &Entry) -> (bool, Option<Act>) {
         ui.horizontal(|ui| {
             if entry.mine {
                 if pageshell::primary(ui, "Open in My Questions").clicked() { act = Some(Act::OpenMine(entry.source.clone())); }
+            } else if entry.source.is_empty() {
+                if let Some(qid) = &entry.qid && pageshell::primary(ui, "Open in MyOpenMath").clicked() {
+                    let cid = entry.cid.as_deref().map(|cid| format!("&cid={cid}")).unwrap_or_default();
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://www.myopenmath.com/course/moddataset.php?id={qid}{cid}")));
+                }
             } else if pageshell::primary(ui, "Import into My Questions").clicked() {
                 act = Some(Act::Import(file_name(entry), entry.source.clone()));
             }

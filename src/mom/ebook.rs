@@ -14,6 +14,8 @@ pub(super) struct IndexedQuestion {
     pub(super) desc: String,
     pub(super) qtype: String,
     pub(super) health: String,
+    #[serde(default)]
+    pub(super) qsetid: Option<serde_json::Value>,
 }
 
 pub struct Candidate {
@@ -69,7 +71,7 @@ pub(super) fn read_indexed_source(root: &Path, questions: &Path, relative: &Path
 /// checked go through the checker when the assignment is converted.
 pub fn proposal_bank(index: Option<&Path>, saved: Vec<Candidate>) -> Result<Vec<BankQuestion>, String> {
     let mine = saved.into_iter().map(|candidate| super::library::Mine { source: candidate.source, passed: true, needs_check: false }).collect();
-    let mut bank: Vec<_> = super::library::load(index, mine, &super::library::load_checks())?.into_iter()
+    let mut bank: Vec<_> = super::library::load(index, mine, &super::library::load_checks(), &super::library::load_fetched())?.into_iter()
         .filter(|entry| entry.reusable && matches!(entry.status, super::library::Status::Ready | super::library::Status::NeedsCheck))
         .map(|entry| BankQuestion {
             needs_check: entry.status == super::library::Status::NeedsCheck,
