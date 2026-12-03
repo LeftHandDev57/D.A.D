@@ -13,6 +13,8 @@ pub mod desktop_browser;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod ebook;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod library;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod livecdp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod localengine;

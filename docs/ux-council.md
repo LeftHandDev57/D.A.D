@@ -127,7 +127,7 @@ Push-to-8 run, same panel. It stopped at a plateau (6.7, then 7.3, then 6.95) an
 
 ## Stage B: locked decisions (`648f9c57`)
 
-- **Dock order:** Questions, Convert, Import, Share, Figures, Settings, with Report also in the dock. [Serial position: the main jobs come first.]
+- **Dock order:** Questions, Convert, Import, Share, Figures, Settings, with Report also in the dock. [Serial position: the main jobs come first.] *Changed 2026-12-03 at the owner's choice: Library sits between Share and Figures (see "Question Library" below).*
 - **AI choice in plain words.** `plain_ais()` in `momui.rs` is the one list, used by both the card and Settings:
   - Claude on this computer
   - Codex on this computer
@@ -635,3 +635,12 @@ Left open (small): three Shared states not captured; card layout differences bet
 - The server has a `question` service at 1 credit. The app opens a credit session for every write, rewrite, worksheet problem and worksheet file, and turns server refusals into teacher sentences (`ai::account_message`).
 - Tested locally with an Ollama model: sign-up, sign-in, writing on credits, running out of credits, an ended sign-in and an unreachable server. Worksheet conversion on D.A.D AI was not tested end to end.
 - Open: `AI_RELAY_KEY` must be set, or calls without a sign-in get the AI free. The server's emails still say "verSHion". `VERSHION_LEGAL_URL` is the site root, not `/legal`. The 1-credit price is the builder's choice.
+
+### Question Library (2026-12-03, owner's request)
+
+A **Library** item joins the dock between Share and Figures: the owner chose a dock item over a button inside Questions or Sources, which changes the locked dock order. The page lists every question in the S.T.E.V.E. bank (`../steve-desktop/.../question-index.json`) and in My Questions, and filters by book, topic, type, level, where it is used (Homework, Practice, Group, Individual, Lab) and status (Ready, Needs check, Broken, Not auto-graded), plus a search over title, section, topic and book.
+
+- "Age" was read as the students' **level**, as the owner chose. The bank says a level only for the Integrated Math courses and the Intro to Stats high-school track. Its college track holds only MyOpenMath ids with no question files, so "College" never matches from data. The page has "Set each book's level" so the owner can say it for the rest (kept in `mom/library-levels.json`).
+- The loader is `mom/library.rs`; `ebook::proposal_bank` (the worksheet picker) is now this list with its reuse rule on top, so both agree on books. Rows load on a background thread; only visible rows are drawn.
+- Not included: the roughly 2,900 assignment slots that are MyOpenMath ids with no file in the bank. Questions that were never checked (717) show as "Needs check"; nothing runs the checker on them yet.
+- Not graded by the council.

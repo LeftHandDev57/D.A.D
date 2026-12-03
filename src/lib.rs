@@ -54,6 +54,8 @@ pub mod answer_check;
 pub mod import_eval;
 pub mod importui;
 pub mod kit;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod libraryui;
 pub mod pageshell;
 pub mod layout;
 pub mod model;

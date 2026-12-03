@@ -954,7 +954,7 @@ struct Job {
 enum Step { #[default] Describe, Try, Copy }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Destination { #[default] Questions, Import, Convert, Share }
+pub(crate) enum Destination { #[default] Questions, Import, Convert, Share, Library }
 
 pub(crate) fn request_destination(ctx: &egui::Context, destination: Destination) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("dad_destination_request"), destination));
@@ -1072,6 +1072,8 @@ struct State {
     chrome_profile: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     chrome_import_note: Option<Result<String, String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    library_page: crate::libraryui::Page,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_lessons: Vec<crate::mom::ebook::CpmLesson>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1497,7 +1499,7 @@ fn question_workspace(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &cr
         // Only jobs a page swap would break hold Convert back; a quick check lets it through.
         // A worksheet job lives on Convert, so Convert always opens to it.
         match requested {
-            Some(Destination::Import | Destination::Share) => st.tool_page = requested,
+            Some(Destination::Import | Destination::Share | Destination::Library) => st.tool_page = requested,
             // Sources is a list of what was brought in: it opens over any job, as Import does.
             Some(Destination::Convert) => st.tool_page = requested,
             Some(Destination::Questions) => {
@@ -1518,8 +1520,11 @@ fn question_workspace(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &cr
         Some(Destination::Import) => { import_questions(ui, st); return; }
         Some(Destination::Share) => { share_questions(ui, st); return; }
         Some(Destination::Convert) => { sources_page(ui, st); return; }
+        Some(Destination::Library) => { library_page(ui, st); return; }
         _ => {}
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    st.library_page.leave();
     page(ui, ctx, st, cfg, chosen);
 }
 
@@ -2304,6 +2309,33 @@ fn dropdown_grouped(ui: &mut Ui, id: &str, labels: &[&str], cur: &mut usize, wid
         }
     });
     *cur != before
+}
+
+/// The Library: the bank and My Questions, filtered. The browser was closed to get here, as for Import.
+fn library_page(ui: &mut Ui, st: &mut State) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        pageshell::title(ui, "", "Question Library", "The question library is in the desktop app, where the question bank is.");
+        let _ = st;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::libraryui::Act;
+        let index = st.ebook_index.clone().or_else(crate::mom::ebook::steve_index);
+        let mine = || st.library.questions.iter().map(|saved| crate::mom::library::Mine { source: saved.src.clone(), passed: saved.passed, needs_check: saved.needs_check }).collect();
+        let act = crate::libraryui::show(ui, &mut st.library_page, index, mine);
+        match act {
+            Some(Act::OpenMine(source)) => {
+                if let Some(saved) = st.library.questions.iter().find(|saved| saved.src == source).cloned() { open_saved(st, saved); }
+            }
+            Some(Act::Import(name, source)) => {
+                st.browser.close();
+                st.question_files.push(PickedFile { name, bytes: source.into_bytes() });
+                st.tool_page = Some(Destination::Import);
+            }
+            None => {}
+        }
+    }
 }
 
 fn questions_header(ui: &mut Ui, worksheet: bool) {

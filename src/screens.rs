@@ -1021,19 +1021,19 @@ impl crate::App {
         let who = self.account.model.me.as_ref().map(|m| (initials_of(&m.display_name, &m.email), m.email.clone()));
         use crate::momui::Destination;
         use crate::Screen;
-        let destinations = [Destination::Questions, Destination::Convert, Destination::Import, Destination::Share];
+        let destinations = [Destination::Questions, Destination::Convert, Destination::Import, Destination::Share, Destination::Library];
         let mut active = [false; DOCK_NAV.len()];
         match self.screen {
             Screen::Mom => {
                 let current = crate::momui::active_destination(root.ctx());
                 for (item, destination) in active.iter_mut().zip(destinations) { *item = destination == current; }
             }
-            Screen::Figures => active[4] = true,
+            Screen::Figures => active[5] = true,
             // The older import and sharing pages are reached through Import and Share too: the dock
             // still says where you are.
             Screen::Imports => active[2] = true,
             Screen::Shared => active[3] = true,
-            Screen::Settings | Screen::Account => active[5] = true,
+            Screen::Settings | Screen::Account => active[6] = true,
             _ => {}
         }
         let wants_report = crate::alphanote::wants_dock(root.ctx());
@@ -1046,7 +1046,7 @@ impl crate::App {
                     crate::momui::request_destination(root.ctx(), *destination);
                     Screen::Mom
                 }
-                None if i == 4 => Screen::Figures,
+                None if i == 5 => Screen::Figures,
                 None => Screen::Settings,
             };
         }
@@ -1060,11 +1060,13 @@ impl crate::App {
 
 /// The dock's nav items, in order: icon and visible label (also the accessible name).
 /// The two core jobs (write a question, convert a worksheet) come first.
-const DOCK_NAV: [(NavIcon, &str); 6] = [
+const DOCK_NAV: [(NavIcon, &str); 7] = [
     (NavIcon::Pencil, "Questions"),
     (NavIcon::Exams, "Sources"),
     (NavIcon::Import, "Import"),
     (NavIcon::Shared, "Share"),
+    // The shelf: every question there is, to filter and look through.
+    (NavIcon::Banks, "Library"),
     (NavIcon::Figures, "Figures"),
     // One item for the account and the settings, with the gear every app uses for Settings;
     // signed in, it wears the person's initials in a filled disc, as Google does.

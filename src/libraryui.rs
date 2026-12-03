@@ -1,0 +1,247 @@
+//! The Library page: every question in the S.T.E.V.E. bank and in My Questions, filtered by book,
+//! topic, type, level, where it is used and status. The loading is `mom::library`; this is the page.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{self, Ui};
+
+use crate::mom::library::{self, Entry, Filter, Mine, Status};
+use crate::{kit, pageshell, theme};
+
+/// Where the teacher's own level for each book is kept, since the bank only says it for a few.
+const LEVELS: &str = "mom/library-levels.json";
+const LEVEL_CHOICES: [&str; 2] = ["High school", "College"];
+const ROW_H: f32 = 50.0;
+
+type Loaded = Result<Vec<Entry>, String>;
+
+/// What the teacher did on a row, for the caller to carry out (it owns the rest of the app's state).
+pub enum Act {
+    /// Open a question of My Questions, by its source.
+    OpenMine(String),
+    /// Bring a bank question into My Questions through Import: the file name and its code.
+    Import(String, String),
+}
+
+#[derive(Default)]
+pub struct Page {
+    entries: Option<Loaded>,
+    loading: Option<Arc<Mutex<Option<Loaded>>>>,
+    pub filter: Filter,
+    /// The question being previewed, by index into the entries.
+    preview: Option<usize>,
+    /// The teacher's level for a book, over what the bank says.
+    levels: Option<HashMap<String, String>>,
+    levels_open: bool,
+}
+
+impl Page {
+    /// Leaving the page frees the questions; the filter stays for the next visit.
+    pub fn leave(&mut self) {
+        self.entries = None;
+        self.loading = None;
+        self.preview = None;
+    }
+
+    fn start(&mut self, ctx: &egui::Context, index: Option<std::path::PathBuf>, mine: Vec<Mine>) {
+        let slot = Arc::new(Mutex::new(None));
+        self.loading = Some(slot.clone());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let loaded = library::load(index.as_deref(), mine);
+            if let Ok(mut slot) = slot.lock() { *slot = Some(loaded); }
+            ctx.request_repaint();
+        });
+    }
+
+    fn collect(&mut self) {
+        let done = self.loading.as_ref().and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()));
+        if let Some(done) = done {
+            self.loading = None;
+            self.entries = Some(done);
+        }
+    }
+
+    fn level_of(&self, entry: &Entry) -> Vec<String> {
+        let mut levels = entry.levels.clone();
+        if let Some(chosen) = &self.levels {
+            for book in &entry.books {
+                if let Some(level) = chosen.get(book) && !levels.contains(level) { levels.push(level.clone()); }
+            }
+        }
+        levels
+    }
+
+    fn matches(&self, entry: &Entry) -> bool {
+        let mut plain = self.filter.clone();
+        plain.level.clear();
+        plain.matches(entry) && (self.filter.level.is_empty() || self.level_of(entry).contains(&self.filter.level))
+    }
+}
+
+fn filter_box(ui: &mut Ui, label: &str, value: &mut String, options: &[&str]) {
+    egui::ComboBox::from_id_salt(label).selected_text(if value.is_empty() { label } else { value.as_str() })
+        .width(150.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, String::new(), label);
+            for option in options { ui.selectable_value(value, (*option).to_owned(), *option); }
+        });
+}
+
+fn file_name(entry: &Entry) -> String {
+    let stem = entry.path.as_ref().and_then(|path| path.file_stem()).and_then(|name| name.to_str()).unwrap_or("question");
+    format!("{stem}.php")
+}
+
+fn status_color(status: Status) -> egui::Color32 {
+    match status {
+        Status::Ready => theme::accent_col(),
+        Status::NeedsCheck | Status::NotAutoGraded => theme::muted_col(),
+        Status::Broken => theme::red(),
+    }
+}
+
+/// Draws the page. `index` is the bank's question index, `mine` the teacher's own questions as they
+/// are now. Returns what to do, if a button was pressed.
+pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, mine: impl FnOnce() -> Vec<Mine>) -> Option<Act> {
+    pageshell::title(ui, "", "Question Library",
+        "Every question in your bank and in My Questions. Filter by book, topic, type, level, where it is used or whether it is ready.");
+    ui.add_space(12.0);
+    if page.levels.is_none() { page.levels = Some(crate::store::load_json(LEVELS).unwrap_or_default()); }
+    page.collect();
+    if page.entries.is_none() && page.loading.is_none() { page.start(ui.ctx(), index.clone(), mine()); }
+    let mut act = None;
+    let mut save_levels = false;
+    pageshell::card(ui, |ui| {
+        // Taken out while drawn, so the rows can change the page's filter and preview.
+        let taken = page.entries.take();
+        match &taken {
+            Some(Ok(entries)) => save_levels = body(ui, page, entries, index.is_some()),
+            Some(Err(error)) => { ui.colored_label(theme::red(), error); }
+            None => {
+                ui.horizontal(|ui| { ui.spinner(); ui.label(theme::muted("Reading the bank…")); });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        page.entries = taken;
+    });
+    if save_levels && let Some(levels) = &page.levels { let _ = crate::store::save_json(LEVELS, levels); }
+    if let Some(shown) = page.preview && let Some(Ok(entries)) = &page.entries && let Some(entry) = entries.get(shown) {
+        let (close, picked) = preview(ui.ctx(), entry);
+        if let Some(picked) = picked { act = Some(picked); }
+        if close || act.is_some() { page.preview = None; }
+    }
+    act
+}
+
+/// The filters, the count and the rows. Returns whether a book's level changed.
+fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry], has_bank: bool) -> bool {
+    let mut save_levels = false;
+    if !has_bank {
+        ui.add(egui::Label::new(theme::muted("The S.T.E.V.E. question bank wasn't found, so only My Questions is here.").size(12.5)).wrap());
+    }
+    ui.add(egui::TextEdit::singleline(&mut page.filter.query).hint_text("Search by title, section, topic or book").desired_width(f32::INFINITY));
+    let mut filter = page.filter.clone();
+    ui.horizontal_wrapped(|ui| {
+        filter_box(ui, "All books", &mut filter.book, &library::options(entries, |e| e.books.iter().map(String::as_str).collect()));
+        filter_box(ui, "All topics", &mut filter.topic, &library::options(entries, |e| vec![e.topic.as_str()]));
+        filter_box(ui, "All types", &mut filter.kind, &library::options(entries, |e| vec![e.kind.as_str()]));
+        filter_box(ui, "All levels", &mut filter.level, &LEVEL_CHOICES);
+        filter_box(ui, "Used in anything", &mut filter.used, &library::options(entries, |e| e.used_in.iter().map(String::as_str).collect()));
+        filter_box(ui, "Any status", &mut filter.status, &["Ready", "Needs check", "Broken", "Not auto-graded"]);
+    });
+    page.filter = filter;
+    let matches: Vec<usize> = entries.iter().enumerate().filter(|(_, entry)| page.matches(entry)).map(|(i, _)| i).collect();
+    ui.horizontal(|ui| {
+        ui.label(theme::muted(format!("{} of {} questions", matches.len(), entries.len())));
+        if page.filter != Filter::default() && kit::link(ui, "Clear filters", false).clicked() { page.filter = Filter::default(); }
+    });
+    let open = page.levels_open;
+    if kit::link(ui, if open { "Hide book levels" } else { "Set each book's level" }, false).clicked() { page.levels_open = !open; }
+    if page.levels_open {
+        ui.add(egui::Label::new(theme::muted("The bank only says a level for a few books. Say yours, and the Level filter uses it.").size(12.5)).wrap());
+        let books = library::options(entries, |e| e.books.iter().map(String::as_str).collect());
+        let levels = page.levels.get_or_insert_with(HashMap::new);
+        for book in books {
+            ui.horizontal(|ui| {
+                ui.label(book);
+                let before = levels.get(book).cloned().unwrap_or_default();
+                let mut chosen = before.clone();
+                filter_box(ui, "Not set", &mut chosen, &LEVEL_CHOICES);
+                if chosen != before {
+                    if chosen.is_empty() { levels.remove(book); } else { levels.insert(book.to_owned(), chosen); }
+                    save_levels = true;
+                }
+            });
+        }
+    }
+    ui.separator();
+    if matches.is_empty() {
+        ui.add_space(6.0);
+        ui.label("Nothing matches. Try a different search or clear a filter.");
+        return save_levels;
+    }
+    let height = (ui.available_height() - 8.0).max(ROW_H * 3.0);
+    egui::ScrollArea::vertical().id_salt("library_rows").max_height(height).auto_shrink([false, false])
+        .show_rows(ui, ROW_H, matches.len(), |ui, range| {
+            for at in range {
+                let index = matches[at];
+                ui.push_id(index, |ui| row(ui, page, &entries[index], index));
+            }
+        });
+    save_levels
+}
+
+fn row(ui: &mut Ui, page: &mut Page, entry: &Entry, index: usize) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(4.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+    inner.set_clip_rect(rect.intersect(ui.clip_rect()));
+    inner.spacing_mut().item_spacing.y = 1.0;
+    inner.add(egui::Label::new(theme::strong(&entry.title)).truncate());
+    inner.horizontal(|ui| {
+        ui.label(egui::RichText::new(entry.status.label()).size(12.5).color(status_color(entry.status)));
+        let mut parts: Vec<String> = vec![entry.topic.clone(), entry.kind.clone()];
+        // A book the topic already names ("Integrated Math 1, chapter 1") is not said twice.
+        parts.extend(entry.books.iter().filter(|book| !entry.topic.starts_with(book.as_str())).take(2).cloned());
+        let levels = page.level_of(entry);
+        parts.extend(levels);
+        parts.extend(entry.used_in.iter().cloned());
+        ui.add(egui::Label::new(theme::muted(parts.join(" · ")).size(12.5)).truncate());
+    });
+    if response.clicked() { page.preview = Some(index); }
+    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, theme::border()));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+/// The question's text and what it can be used for. Returns (closed, action).
+fn preview(ctx: &egui::Context, entry: &Entry) -> (bool, Option<Act>) {
+    let mut act = None;
+    let dialog = egui::Modal::new(egui::Id::new("library_preview")).show(ctx, |ui| {
+        ui.set_width(520.0_f32.min(ctx.content_rect().width() - 80.0));
+        pageshell::heading(ui, &entry.title);
+        let mut facts = vec![entry.status.label().to_owned(), entry.kind.clone(), entry.topic.clone()];
+        if !entry.section.is_empty() { facts.push(entry.section.clone()); }
+        ui.add(egui::Label::new(theme::muted(facts.join(" · "))).wrap());
+        if !entry.books.is_empty() {
+            let used = match entry.assignments { 0 => String::new(), 1 => ", in 1 assignment".into(), n => format!(", in {n} assignments") };
+            ui.add(egui::Label::new(theme::muted(format!("{}{used}", entry.books.join(", ")))).wrap());
+        }
+        ui.add_space(6.0);
+        let text = crate::mom::MomQuestion::parse(&entry.source).qtext;
+        let shown: String = text.chars().take(1800).collect();
+        egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 260.0).clamp(80.0, 300.0)).show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(shown).monospace().size(12.5)).wrap());
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if entry.mine {
+                if pageshell::primary(ui, "Open in My Questions").clicked() { act = Some(Act::OpenMine(entry.source.clone())); }
+            } else if pageshell::primary(ui, "Import into My Questions").clicked() {
+                act = Some(Act::Import(file_name(entry), entry.source.clone()));
+            }
+            ui.button("Close").clicked()
+        }).inner
+    });
+    (dialog.inner || dialog.should_close(), act)
+}

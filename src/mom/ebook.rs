@@ -9,11 +9,11 @@ use super::{desktop_browser::EbookSpace, worksheet::SourceQuestion};
 pub const BOOKMARK: &str = include_str!("ebook_bookmark.js");
 
 #[derive(Debug, serde::Deserialize)]
-struct IndexedQuestion {
-    path: PathBuf,
-    desc: String,
-    qtype: String,
-    health: String,
+pub(super) struct IndexedQuestion {
+    pub(super) path: PathBuf,
+    pub(super) desc: String,
+    pub(super) qtype: String,
+    pub(super) health: String,
 }
 
 pub struct Candidate {
@@ -42,36 +42,14 @@ impl BankQuestion {
     }
 }
 
-fn bank_label(slug: &str) -> String {
+pub(super) fn bank_label(slug: &str) -> String {
     slug.split(['-', '_']).filter(|word| !word.is_empty()).map(|word| {
         let mut chars = word.chars();
         chars.next().map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), chars.as_str()))
     }).collect::<Vec<_>>().join(" ")
 }
 
-fn manifest_book_memberships(dir: &Path, book: &str, memberships: &mut std::collections::HashMap<PathBuf, Vec<String>>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
-        let path = entry.path();
-        if kind.is_dir() {
-            manifest_book_memberships(&path, book, memberships);
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "json")
-            && let Ok(data) = std::fs::read(path)
-            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data)
-            && let Some(questions) = value["questions"].as_array()
-        {
-            for question in questions {
-                if let Some(path) = question["file_path"].as_str() {
-                    let books = memberships.entry(PathBuf::from(path)).or_default();
-                    if !books.iter().any(|label| label == book) { books.push(book.into()); }
-                }
-            }
-        }
-    }
-}
-
-fn read_question_index(index: &Path) -> Result<(PathBuf, PathBuf, Vec<IndexedQuestion>), String> {
+pub(super) fn read_question_index(index: &Path) -> Result<(PathBuf, PathBuf, Vec<IndexedQuestion>), String> {
     let root = index.parent().and_then(Path::parent).and_then(|root| root.canonicalize().ok())
         .ok_or("Select a question-index.json from the bank’s reference folder.")?;
     let questions = root.join("questions").canonicalize()
@@ -81,74 +59,28 @@ fn read_question_index(index: &Path) -> Result<(PathBuf, PathBuf, Vec<IndexedQue
     Ok((root, questions, rows))
 }
 
-fn read_indexed_source(root: &Path, questions: &Path, relative: &Path) -> Option<String> {
+pub(super) fn read_indexed_source(root: &Path, questions: &Path, relative: &Path) -> Option<String> {
     let path = root.join(relative).canonicalize().ok()?;
     if !path.starts_with(questions) || path.extension().is_none_or(|ext| ext != "php") { return None; }
     std::fs::read_to_string(path).ok()
 }
 
+/// What a worksheet question can be swapped for: the library's reusable questions. Ones never
+/// checked go through the checker when the assignment is converted.
 pub fn proposal_bank(index: Option<&Path>, saved: Vec<Candidate>) -> Result<Vec<BankQuestion>, String> {
-    let mut bank: Vec<_> = saved.into_iter().filter_map(|mut candidate| {
-        let question = super::MomQuestion::parse(&candidate.source);
-        if !valid_reuse_question(&question) { return None; }
-        if candidate.title.trim().is_empty() { candidate.title = "Untitled question".into(); }
-        Some(BankQuestion {
-            candidate, books: Vec::new(), concept: "My Questions".into(), kind: question.qtype, needs_check: false,
-        })
-    }).collect();
-    if let Some(index) = index {
-        let (root, questions, rows) = read_question_index(index)?;
-        let books_dir = root.join("books");
-        let registry = std::fs::read(books_dir.join("_books.json")).ok()
-            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
-        let mut memberships = std::collections::HashMap::new();
-        if let Ok(books) = std::fs::read_dir(books_dir) {
-            for book in books.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())) {
-                let slug = book.file_name();
-                let slug = slug.to_string_lossy();
-                if slug != "question-home" {
-                    let title = registry.as_ref().and_then(|value| value["books"].as_array())
-                        .and_then(|books| books.iter().find(|book| book["slug"].as_str() == Some(&slug)))
-                        .and_then(|book| book["title"].as_str())
-                        .map_or_else(|| bank_label(&slug), str::to_owned);
-                    manifest_book_memberships(&book.path(), &title, &mut memberships);
-                }
-            }
-        }
-        // Manually selected questions go through the checker when the assignment is converted.
-        for row in rows.into_iter().filter(|row| matches!(row.health.as_str(), "ok" | "unchecked") && auto_graded_kind(&row.qtype)) {
-            let Some(source) = read_indexed_source(&root, &questions, &row.path) else { continue };
-            let question = super::MomQuestion::parse(&source);
-            if !valid_reuse_question(&question) { continue; }
-            let title = if !row.desc.trim().is_empty() { row.desc } else if !question.name.trim().is_empty() {
-                question.name
-            } else {
-                row.path.file_stem().and_then(|name| name.to_str()).map_or_else(|| "Untitled question".into(), bank_label)
-            };
-            let candidate = Candidate { title, source };
-            let folder = row.path.parent().and_then(|dir| dir.components().nth(1)).and_then(|part| part.as_os_str().to_str());
-            let concept = match folder {
-                Some("im1") => "IM1".into(),
-                Some("im3") => "IM3".into(),
-                Some(folder) => bank_label(folder),
-                None => "General".into(),
-            };
-            let mut books = memberships.get(&row.path).cloned().unwrap_or_default();
-            let course = match folder {
-                Some("im1") => Some("Integrated Math 1"),
-                Some("im3") => Some("Integrated Math 3"),
-                _ => None,
-            };
-            if let Some(course) = course && !books.iter().any(|book| book == course) { books.push(course.into()); }
-            books.sort();
-            bank.push(BankQuestion { candidate, books, concept, kind: row.qtype, needs_check: row.health == "unchecked" });
-        }
-    }
+    let mine = saved.into_iter().map(|candidate| super::library::Mine { source: candidate.source, passed: true, needs_check: false }).collect();
+    let mut bank: Vec<_> = super::library::load(index, mine)?.into_iter()
+        .filter(|entry| entry.reusable && matches!(entry.status, super::library::Status::Ready | super::library::Status::NeedsCheck))
+        .map(|entry| BankQuestion {
+            needs_check: entry.status == super::library::Status::NeedsCheck,
+            candidate: Candidate { title: entry.title, source: entry.source },
+            books: entry.books, concept: entry.topic, kind: entry.kind,
+        }).collect();
     bank.sort_by_cached_key(|question| question.candidate.title.to_lowercase());
     Ok(bank)
 }
 
-fn valid_reuse_question(question: &super::MomQuestion) -> bool {
+pub(super) fn valid_reuse_question(question: &super::MomQuestion) -> bool {
     !question.qtext.trim().is_empty() && auto_graded_kind(&question.qtype)
         && !question.control.to_ascii_lowercase().contains("\"essay\"")
         && !question.control.to_ascii_lowercase().contains("'essay'")
@@ -579,7 +511,7 @@ pub fn reuse_candidates(index: Option<&Path>, brief: &str, chapter: &str, mut sa
     Ok(saved)
 }
 
-fn auto_graded_kind(kind: &str) -> bool {
+pub(super) fn auto_graded_kind(kind: &str) -> bool {
     !matches!(kind.trim().to_ascii_lowercase().as_str(), "" | "?" | "essay" | "file")
 }
 
