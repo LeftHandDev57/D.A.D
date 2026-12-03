@@ -1049,6 +1049,21 @@ struct State {
     ebook_find_section: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_waiting_for_cpm: bool,
+    /// The saved books being looked in for `ebook_find_section`; empty when it is CPM's own lookup.
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_search_books: Vec<crate::mom::ebook::SavedBook>,
+    /// The page the browser was on when a sign-in was asked for; a different page means signed in.
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_wait_address: Option<String>,
+    /// The saved books of the current space as the settings card lists them.
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_books: Option<(crate::mom::desktop_browser::EbookSpace, Vec<crate::mom::ebook::SavedBook>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_book_name: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_book_link: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    ebook_books_status: Option<Result<String, String>>,
     /// The teacher's Chrome profiles, read once when the ebook browser first shows its sign-in steps.
     #[cfg(not(target_arch = "wasm32"))]
     chrome_profiles: Option<Vec<crate::mom::chrome_import::ChromeProfile>>,
@@ -2616,9 +2631,74 @@ fn begin_cpm_assignment(st: &mut State, ctx: &egui::Context, brief: String, sect
     find_cpm_section(st, ctx, section);
 }
 
+const NO_SAVED_BOOK: &str = "No book is saved yet. Open your book in the Ebook browser and choose Save as my book, or add its link under Settings → Saved logins.";
+
+/// "Section 3.1.1 from the ebook": the section is looked for in the saved books, first saved first.
+#[cfg(not(target_arch = "wasm32"))]
+fn begin_saved_book_section(st: &mut State, ctx: &egui::Context, brief: String, section: String) {
+    let books = crate::mom::ebook::books_to_search(st.ebook_space);
+    if books.is_empty() {
+        st.error = Some(NO_SAVED_BOOK.into());
+        ctx.request_repaint();
+        return;
+    }
+    // The lessons come back into the composer's book field, where they are ticked.
+    st.compose_book = true;
+    st.ebook_brief = brief;
+    st.ebook_lessons.clear();
+    if st.library.worksheet.as_ref().is_some_and(|batch| !batch.pending.is_empty() || !batch.failures.is_empty()) {
+        st.error = Some("Finish or close the set that's open before starting another.".into());
+        ctx.request_repaint();
+        return;
+    }
+    find_saved_section(st, ctx, section, books);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_saved_section(st: &mut State, ctx: &egui::Context, section: String, books: Vec<crate::mom::ebook::SavedBook>) {
+    use crate::mom::{desktop_browser::{self, Layout, Surface}, ebook};
+    // The browser opens on the first book, so a sign-in lands where the lookup starts.
+    if let Some(first) = books.first() {
+        st.ebook_url.clone_from(&first.link);
+        st.ebook_address.clone_from(&first.link);
+    }
+    st.ebook_find_section = Some(section.clone());
+    st.ebook_search_books.clone_from(&books);
+    st.ebook_waiting_for_cpm = false;
+    st.ebook_wait_address = None;
+    let surface = Surface::Ebook(st.ebook_space);
+    st.browser.open(surface);
+    st.browser.set_layout(Layout::Full);
+    let job = start(st, "Finding the section…");
+    ctx.request_repaint();
+    let ctx = ctx.clone();
+    run_bg(async move {
+        let result = desktop_browser::tab(surface, f64::from(ctx.pixels_per_point())).and_then(|tab| {
+            let mut missing = Vec::new();
+            for book in &books {
+                match ebook::find_in_book(&tab, book, &section)? {
+                    ebook::BookSearch::Found(lessons) => return Ok(ebook::CpmDiscovery::Lessons(lessons)),
+                    ebook::BookSearch::AwaitingSignIn => return Ok(ebook::CpmDiscovery::AwaitingSignIn),
+                    ebook::BookSearch::NotFound(why) => missing.push(why),
+                }
+            }
+            Err(format!("{} Open the section yourself in this browser, then choose Read open chapter.", missing.join(" ")))
+        });
+        finish(&job, &ctx, Outcome::EbookLessons(result));
+    });
+}
+
+/// Looks the section up again, in the saved books or CPM's own library, whichever began it.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_section_again(st: &mut State, ctx: &egui::Context, section: String) {
+    let books = st.ebook_search_books.clone();
+    if books.is_empty() { find_cpm_section(st, ctx, section); } else { find_saved_section(st, ctx, section, books); }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn find_cpm_section(st: &mut State, ctx: &egui::Context, section: String) {
     use crate::mom::{desktop_browser::{self, Layout, Surface}, ebook};
+    st.ebook_search_books.clear();
     st.ebook_url = ebook::CPM_LIBRARY.into();
     st.ebook_address.clone_from(&st.ebook_url);
     st.ebook_find_section = Some(section.clone());
@@ -4084,7 +4164,7 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
         });
         let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            let verb = match action { ComposeAction::Write => "writes it", ComposeAction::Plan => "plans the set", ComposeAction::Read => "reads the files", ComposeAction::Book | ComposeAction::Cpm => "finds the section" };
+            let verb = match action { ComposeAction::Write => "writes it", ComposeAction::Plan => "plans the set", ComposeAction::Read => "reads the files", ComposeAction::Book | ComposeAction::Cpm | ComposeAction::Saved => "finds the section" };
             ui.label(theme::muted(format!("{shortcut} {verb}")).size(11.5));
         });
         if attach {
@@ -4143,6 +4223,14 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
                         st.compose_book = true;
                         st.ebook_question_count = Some(count.max(if st.compose_count.is_some() { 1 } else { 10 }));
                         begin_cpm_assignment(st, ctx, brief, section);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ComposeAction::Saved => {
+                    let brief = st.form.topic_text.clone();
+                    if let Some(section) = crate::mom::ebook::saved_book_section(&brief) {
+                        st.ebook_question_count = Some(if st.compose_count.is_some() || count > 1 { count } else { 10 });
+                        begin_saved_book_section(st, ctx, brief, section);
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -4308,6 +4396,8 @@ enum ComposeAction {
     Book,
     /// "Integrated Math 1, 3.1 homework" typed in the box: the CPM section is found.
     Cpm,
+    /// "Section 3.1.1 from the ebook" typed in the box: the section is found in the saved book.
+    Saved,
 }
 
 impl ComposeAction {
@@ -4320,6 +4410,11 @@ impl ComposeAction {
             Self::Cpm => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(section) = crate::mom::ebook::cpm_section(&st.form.topic_text) { return format!("Plan From Section {section}"); }
+                "Find the Section".into()
+            }
+            Self::Saved => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(section) = crate::mom::ebook::saved_book_section(&st.form.topic_text) { return format!("Plan From Section {section}"); }
                 "Find the Section".into()
             }
         }
@@ -4342,6 +4437,8 @@ fn compose_action(st: &State, count: usize) -> ComposeAction {
         if crate::mom::ebook::cpm_homework_section(text).is_some() || (count > 1 && crate::mom::ebook::cpm_section(text).is_some()) {
             return ComposeAction::Cpm;
         }
+        // "Section 3.1.1 from the ebook": the book is the one saved, so there is no link to paste.
+        if crate::mom::ebook::saved_book_section(text).is_some() { return ComposeAction::Saved; }
     }
     // A set needs words to plan from; a count alone with an empty box still writes nothing.
     if count > 1 && cfg!(not(target_arch = "wasm32")) { ComposeAction::Plan } else { ComposeAction::Write }
@@ -4465,7 +4562,8 @@ fn compose_book_field(ui: &mut Ui, st: &mut State, send_key: &mut bool) {
     field.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Book section"));
     if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { *send_key = true; }
     if st.ebook_waiting_for_cpm {
-        ui.add(egui::Label::new(theme::muted("Sign in to CPM in the browser panel; D.A.D finds the section when you're in.").size(12.5)).wrap());
+        let book = if st.ebook_search_books.is_empty() { "CPM" } else { "your book" };
+        ui.add(egui::Label::new(theme::muted(format!("Sign in to {book} in the browser panel; D.A.D finds the section when you're in.")).size(12.5)).wrap());
     }
     // The lessons of a CPM section, once found: tick the ones the set covers.
     if !st.ebook_lessons.is_empty() {
@@ -4516,7 +4614,7 @@ fn find_book_section(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
         st.batch_title = Some(brief.clone());
         plan_ebook_assignment(st, ctx, cfg, brief, move || {
             let tab = crate::mom::desktop_browser::tab(surface, dpr)?;
-            ebook::read_cpm_lessons(&tab, &selected)
+            ebook::read_book_lessons(&tab, &selected)
         });
         st.worksheet_mode = true;
         return;
@@ -5495,30 +5593,53 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
             if ui.button("Save ebook login").clicked() {
                 open_ebook_login_prompt(st);
             }
+            if ui.add_enabled(ebook::reader_url(&st.ebook_address).is_some(), egui::Button::new("Save as my book"))
+                .on_hover_text("Remember this page as a book. Then say “section 3.1.1 from the ebook” in the composer.").clicked() {
+                let link = st.ebook_address.clone();
+                books_result(st, ebook::save_book(st.ebook_space, "", &link),
+                    "Saved as a book. In the composer, say “section 3.1.1 from the ebook”.");
+            }
         });
         capture = ui.add_enabled(!working && st.browser.has_page(), egui::Button::new("Read open chapter")).clicked();
     });
+    match &st.ebook_books_status {
+        Some(Ok(note)) => { ui.label(theme::strong(note.as_str()).size(13.0)); }
+        Some(Err(error)) => { ui.colored_label(theme::red(), error); }
+        None => {}
+    }
     if back {
         st.browser.close();
         st.settings_browser = None;
         st.ebook_find_section = None;
         st.ebook_waiting_for_cpm = false;
+        st.ebook_books_status = None;
         st.chrome_import_note = None;
         ui.ctx().request_repaint();
         return;
     }
     if let Some(section) = st.ebook_find_section.clone() {
-        if !working && st.ebook_waiting_for_cpm && st.browser.connection().is_some_and(|tab| {
-            tab.page_address().is_some_and(|address| ebook::cpm_sign_in_return(&address))
-        }) {
-            find_cpm_section(st, ui.ctx(), section);
+        let address = st.browser.connection().and_then(|tab| tab.page_address());
+        let saved_books = !st.ebook_search_books.is_empty();
+        if st.ebook_waiting_for_cpm && st.ebook_wait_address.is_none() { st.ebook_wait_address.clone_from(&address); }
+        // CPM: back on its library or portal. A saved book: a new page on the book's own site.
+        let signed_in = address.as_deref().is_some_and(|address| if saved_books {
+            let site = |url: &url::Url| crate::mom::chrome_import::site(url.host_str().unwrap_or_default());
+            st.ebook_wait_address.as_deref() != Some(address)
+                && ebook::reader_url(address).is_some_and(|here| st.ebook_search_books.iter()
+                    .filter_map(|book| ebook::reader_url(&book.link)).any(|book| site(&book) == site(&here)))
+        } else {
+            ebook::cpm_sign_in_return(address)
+        });
+        if !working && st.ebook_waiting_for_cpm && signed_in {
+            find_section_again(st, ui.ctx(), section);
             return;
         }
         if st.ebook_waiting_for_cpm {
-            ui.add(egui::Label::new(theme::muted(format!("Sign in to CPM. D.A.D. will open section {section} automatically."))).wrap());
+            let book = if saved_books { "your book".to_string() } else { "CPM".to_string() };
+            ui.add(egui::Label::new(theme::muted(format!("Sign in to {book}. D.A.D. will open section {section} automatically."))).wrap());
         }
         if !working && st.error.is_some() && ui.button("Retry section lookup").clicked() {
-            find_cpm_section(st, ui.ctx(), section);
+            find_section_again(st, ui.ctx(), section);
             return;
         }
     }
@@ -5599,6 +5720,16 @@ fn ebook_workspace(ui: &mut Ui, st: &mut State, from_settings: bool) {
     }
     st.browser.show(ui, working || st.ebook_login_form.is_some(), status);
     ebook_login_prompt(ui.ctx(), st);
+}
+
+/// Keeps the saved-books list the settings card shows in step with what was just saved or removed.
+#[cfg(not(target_arch = "wasm32"))]
+fn books_result(st: &mut State, result: Result<Vec<crate::mom::ebook::SavedBook>, String>, done: &str) {
+    let space = st.ebook_space;
+    st.ebook_books_status = Some(result.map(|books| {
+        st.ebook_books = Some((space, books));
+        done.to_string()
+    }));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7692,6 +7823,53 @@ mod autoadd {
         });
         ui.add_space(12.0);
         ebook_login_card(ui, st);
+        ui.add_space(12.0);
+        ebook_books_card(ui, st);
+    }
+
+    /// The books "section 3.1.1 from the ebook" looks in, first saved first.
+    fn ebook_books_card(ui: &mut Ui, st: &mut State) {
+        use crate::mom::ebook;
+        let space = st.ebook_space;
+        if st.ebook_books.as_ref().is_none_or(|(shown, _)| *shown != space) {
+            st.ebook_books = Some((space, ebook::saved_books(space)));
+        }
+        let books = st.ebook_books.as_ref().map(|(_, books)| books.clone()).unwrap_or_default();
+        let (mut remove, mut first, mut save) = (None, None, false);
+        pageshell::card(ui, |ui| {
+            pageshell::heading(ui, "Saved books");
+            ui.add(egui::Label::new(theme::muted("Save the link to a book's table of contents. In the composer, say “section 3.1.1 from the ebook” and D.A.D looks in the first book saved, then the next. The space chosen above applies.")).wrap());
+            for (at, book) in books.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::strong(book.name.clone()));
+                    ui.label(theme::muted(book.link.clone()).size(12.0));
+                    if at > 0 && ui.link("Look here first").clicked() { first = Some(book.link.clone()); }
+                    if ui.link("Remove").clicked() { remove = Some(book.link.clone()); }
+                });
+            }
+            if books.is_empty() {
+                ui.label(theme::muted("No book saved yet. Add one here, or open it in the Ebook browser and choose Save as my book."));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut st.ebook_book_name).hint_text("Name (optional)").desired_width(150.0));
+                ui.add(egui::TextEdit::singleline(&mut st.ebook_book_link).hint_text("https://… the book's table of contents").desired_width(320.0));
+                save = ui.add_enabled(!st.ebook_book_link.trim().is_empty(), egui::Button::new("Save book")).clicked();
+            });
+            match &st.ebook_books_status {
+                Some(Ok(note)) => { ui.label(theme::muted(note.clone())); }
+                Some(Err(error)) => { ui.colored_label(theme::red(), error); }
+                None => {}
+            }
+        });
+        if save {
+            let result = ebook::save_book(space, &st.ebook_book_name, &st.ebook_book_link);
+            if result.is_ok() { st.ebook_book_name.clear(); st.ebook_book_link.clear(); }
+            books_result(st, result, "Book saved.");
+        } else if let Some(link) = remove {
+            books_result(st, ebook::forget_book(space, &link), "Book removed.");
+        } else if let Some(link) = first {
+            books_result(st, ebook::book_first(space, &link), "Now looked in first.");
+        }
     }
 
     fn ebook_login_card(ui: &mut Ui, st: &mut State) {
@@ -7889,6 +8067,27 @@ mod compose_tests {
         assert_eq!(requested_count("A car travels 150 miles in 3 hours"), None);
         assert_eq!(requested_count("Integrated Math 1, section 3.1 homework"), None);
         assert_eq!(requested_count("1 question on slope"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_box_routes_a_saved_book_section_a_named_course_and_a_plain_request() {
+        use super::{compose_action, ComposeAction, State};
+        let route = |text: &str, count: usize, book: bool| {
+            let mut st = State::default();
+            st.form.topic_text = text.into();
+            st.compose_book = book;
+            compose_action(&st, count)
+        };
+        assert_eq!(route("section 3.1.1 from the ebook", 1, false), ComposeAction::Saved);
+        assert_eq!(route("Section 3.1.1 of my textbook, word problems only", 1, false), ComposeAction::Saved);
+        assert_eq!(route("section 3.1.1 from the ebook", 5, false), ComposeAction::Saved);
+        // A named course keeps CPM's lookup, the book field keeps its own, and no book is a plain request.
+        assert_eq!(route("Integrated Math 1, 3.1 homework", 1, false), ComposeAction::Cpm);
+        assert_eq!(route("section 3.1.1 from the ebook", 1, true), ComposeAction::Book);
+        assert_eq!(route("5 questions on slope", 5, false), ComposeAction::Plan);
+        assert_eq!(route("one question on slope", 1, false), ComposeAction::Write);
+        assert_eq!(route("section 3.1.1", 1, false), ComposeAction::Write);
     }
 
     #[test]

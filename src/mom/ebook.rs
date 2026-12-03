@@ -1,6 +1,7 @@
 use std::time::Duration;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use url::Url;
 use crate::ai::{AiCfg, Turn};
 use super::{desktop_browser::EbookSpace, worksheet::SourceQuestion};
@@ -267,6 +268,273 @@ pub fn read_cpm_lessons(tab: &super::livecdp::LiveTab, lessons: &[(String, Url)]
     let text = excerpts.join("\n\n");
     if text.len() > 72_000 {
         return Err("Select fewer CPM lessons for one assignment.".into());
+    }
+    let url = lessons.first().ok_or("Choose at least one lesson.")?.1.clone();
+    Ok(Chapter { url: section_reference(url), text })
+}
+
+/// A book the teacher saved: a name and the link to its table of contents. "Section 3.1.1 from
+/// the ebook" looks in the first one saved, then the next.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedBook {
+    pub name: String,
+    pub link: String,
+}
+
+fn books_file(space: EbookSpace) -> String {
+    let space = match space { EbookSpace::Default => "default", EbookSpace::Work => "work", EbookSpace::Personal => "personal" };
+    format!("mom/ebook-books-{space}.json")
+}
+
+pub fn saved_books(space: EbookSpace) -> Vec<SavedBook> {
+    crate::store::load_json(&books_file(space)).unwrap_or_default()
+}
+
+fn store_books(space: EbookSpace, books: Vec<SavedBook>) -> Result<Vec<SavedBook>, String> {
+    crate::store::save_json(&books_file(space), &books).map_err(|error| format!("Could not save the book list: {error}"))?;
+    Ok(books)
+}
+
+/// Saves `link` as a book called `name` (the site's name when blank) and returns the list. A link
+/// that is already saved keeps its place and takes the new name.
+pub fn save_book(space: EbookSpace, name: &str, link: &str) -> Result<Vec<SavedBook>, String> {
+    let mut books = saved_books(space);
+    add_book(&mut books, name, link)?;
+    store_books(space, books)
+}
+
+pub fn forget_book(space: EbookSpace, link: &str) -> Result<Vec<SavedBook>, String> {
+    let mut books = saved_books(space);
+    books.retain(|book| book.link != link);
+    store_books(space, books)
+}
+
+/// Moves a saved book to the front, where it is looked in first.
+pub fn book_first(space: EbookSpace, link: &str) -> Result<Vec<SavedBook>, String> {
+    let mut books = saved_books(space);
+    if let Some(at) = books.iter().position(|book| book.link == link) {
+        let book = books.remove(at);
+        books.insert(0, book);
+    }
+    store_books(space, books)
+}
+
+fn add_book(books: &mut Vec<SavedBook>, name: &str, link: &str) -> Result<(), String> {
+    let mut url = reader_url(link).ok_or("Enter the book's https address, such as https://ebooks.example.com/my-book.")?;
+    // A #fragment is a place in the page, not part of which book it is.
+    url.set_fragment(None);
+    let name = name.trim();
+    let name = if name.is_empty() {
+        url.host_str().unwrap_or("Book").trim_start_matches("www.").to_string()
+    } else {
+        name.chars().take(80).collect()
+    };
+    let link = String::from(url);
+    match books.iter_mut().find(|book| book.link == link) {
+        Some(book) => book.name = name,
+        None => books.push(SavedBook { name, link }),
+    }
+    Ok(())
+}
+
+/// The books to look in, in order: the saved books, else the site saved with the ebook login.
+pub fn books_to_search(space: EbookSpace) -> Vec<SavedBook> {
+    let books = saved_books(space);
+    if !books.is_empty() { return books; }
+    let mut books = Vec::new();
+    if let Ok(Some(login)) = saved_login(space) {
+        let _ = add_book(&mut books, "", &login.site);
+    }
+    books
+}
+
+/// The section asked for of "the ebook": "section 3.1.1 from the ebook", "lesson 4.2 in my book".
+/// A named course ("Integrated Math 1, 3.1") is CPM's, and a pasted link is the book field's.
+pub fn saved_book_section(text: &str) -> Option<String> {
+    if cpm_section(text).is_some() || text.contains("://") { return None; }
+    let lower = text.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric())).collect();
+    if !tokens.iter().any(|token| matches!(*token, "book" | "books" | "ebook" | "ebooks" | "textbook" | "textbooks" | "e-book")) {
+        return None;
+    }
+    tokens.iter().enumerate().find_map(|(at, token)| {
+        let number = number_in(token)?;
+        // "section 3" names a section; a bare 3 is just a number, but 3.1 is not.
+        let named = at > 0 && matches!(tokens[at - 1], "section" | "sections" | "sec" | "lesson" | "chapter" | "unit");
+        (named || number.contains('.')).then_some(number)
+    })
+}
+
+/// "3.1.1" if the whole of `token` is a section number of one to four parts.
+fn number_in(token: &str) -> Option<String> {
+    let parts: Vec<&str> = token.split('.').collect();
+    ((1..=4).contains(&parts.len()) && parts.iter().all(|part| (1..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())))
+        .then(|| token.to_string())
+}
+
+/// The section number a link's text starts with: "Lesson 3.1.1 Graphing" is "3.1.1".
+fn section_number(label: &str) -> Option<String> {
+    let label = label.trim();
+    let rest = ["section", "lesson", "chapter", "unit", "sec."].iter()
+        .find_map(|word| label.get(..word.len()).filter(|head| head.eq_ignore_ascii_case(word)).map(|_| label[word.len()..].trim_start()))
+        .unwrap_or(label);
+    let number: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    number_in(number.trim_end_matches('.'))
+}
+
+/// The section number a page's address starts its last part with: `.../3.2_slopes.html` is "3.2".
+/// Many books number their pages in the address and leave the number out of the link text.
+fn number_in_path(url: &Url) -> Option<String> {
+    let segment = url.path_segments()?.rev().find(|part| !part.is_empty())?.to_ascii_lowercase();
+    const FILES: [&str; 12] = ["pdf", "ppt", "pptx", "doc", "docx", "xls", "xlsx", "zip", "mp3", "mp4", "png", "jpg"];
+    if FILES.iter().any(|extension| segment.rsplit_once('.').is_some_and(|(_, ending)| ending == *extension)) { return None; }
+    let rest = ["section", "lesson", "chapter", "unit", "sec"].iter()
+        .find_map(|word| segment.strip_prefix(word)).map_or(segment.as_str(), |rest| rest.trim_start_matches(['-', '_', ' ']));
+    let number: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    number_in(number.trim_end_matches('.'))
+}
+
+/// `number` is the section asked for or one inside it: 3.1.2 is in 3.1.
+fn section_within(number: &str, section: &str) -> bool {
+    number == section || number.strip_prefix(section).is_some_and(|rest| rest.starts_with('.'))
+}
+
+struct NumberedLink {
+    number: String,
+    label: String,
+    url: Url,
+}
+
+/// The links of a page that are numbered sections of the book's own site.
+fn numbered_links(rows: &Value, start: &Url) -> Vec<NumberedLink> {
+    let site = super::chrome_import::site(start.host_str().unwrap_or_default());
+    rows.as_array().into_iter().flatten().filter_map(|row| {
+        let label = row[0].as_str()?.trim();
+        let url = Url::parse(row[1].as_str()?).ok()?;
+        let own = url.scheme() == start.scheme() && url.host_str().is_some_and(|host| super::chrome_import::site(host) == site);
+        if !own { return None; }
+        // The number in the link's words, else the one in its address (shown with the words).
+        let (number, label) = match section_number(label) {
+            Some(number) => (number, label.to_string()),
+            None => {
+                let number = number_in_path(&url)?;
+                let label = if label.is_empty() { number.clone() } else { format!("{number} {label}") };
+                (number, label)
+            }
+        };
+        Some(NumberedLink { number, label, url })
+    }).collect()
+}
+
+/// The sections that are, or are inside, the one asked for, each once.
+fn sections_found(links: &[NumberedLink], section: &str) -> Vec<CpmLesson> {
+    let mut seen = std::collections::HashSet::new();
+    links.iter().filter(|link| section_within(&link.number, section) && seen.insert(link.number.clone()))
+        .map(|link| CpmLesson { label: link.label.clone(), url: link.url.clone(), included: true }).collect()
+}
+
+/// When the section isn't listed yet, the link to the section that holds it (3.1 for 3.1.1), the
+/// most specific first: a table of contents often lists chapters, and each chapter its sections.
+fn section_holding(links: &[NumberedLink], section: &str) -> Option<Url> {
+    let mut best: Option<&NumberedLink> = None;
+    for link in links {
+        let holds = section.strip_prefix(link.number.as_str()).is_some_and(|rest| rest.starts_with('.'));
+        if holds && best.is_none_or(|current| link.number.len() > current.number.len()) { best = Some(link); }
+    }
+    best.map(|link| link.url.clone())
+}
+
+pub enum BookSearch {
+    Found(Vec<CpmLesson>),
+    AwaitingSignIn,
+    NotFound(String),
+}
+
+/// Looks for a section in a saved book. CPM's own library keeps its dedicated lookup.
+pub fn find_in_book(tab: &super::livecdp::LiveTab, book: &SavedBook, section: &str) -> Result<BookSearch, String> {
+    let start = reader_url(&book.link).ok_or_else(|| format!("The saved address for {} isn't valid.", book.name))?;
+    if start.host_str() == Some("ebooks.cpm.org") {
+        return Ok(match cpm_lessons(tab, section) {
+            Ok(CpmDiscovery::Lessons(lessons)) => BookSearch::Found(lessons),
+            Ok(CpmDiscovery::AwaitingSignIn) => BookSearch::AwaitingSignIn,
+            Err(error) => BookSearch::NotFound(error),
+        });
+    }
+    search_book(tab, &book.name, start, section)
+}
+
+fn search_book(tab: &super::livecdp::LiveTab, name: &str, start: Url, section: &str) -> Result<BookSearch, String> {
+    const NUMBERED_LINKS: &str = r#"(() => [...document.querySelectorAll('a[href]')].map(a => {
+        const text = [a.innerText, a.title, a.getAttribute('aria-label')].map(t => (t || '').replace(/\s+/g, ' ').trim()).find(Boolean) || '';
+        return [text.slice(0, 160), a.href];
+    }).filter(([text, href]) => /^\D{0,10}\d/.test(text) || /(^|\/)\D{0,10}\d[^\/]*$/.test((() => { try { return new URL(href).pathname; } catch { return ''; } })())))()"#;
+    let site = serde_json::to_string(&super::chrome_import::site(start.host_str().unwrap_or_default())).map_err(|error| error.to_string())?;
+    // A page off the book's own site, or one asking for a password, is a sign-in.
+    let sign_in = format!("(!(location.hostname === {site} || location.hostname.endsWith('.' + {site})) \
+        || [...document.querySelectorAll('input[type=password]')].some(input => input.getClientRects().length))");
+    let ready = format!("({sign_in}) || ({NUMBERED_LINKS}).length > 0");
+    let mut address = start.clone();
+    for _ in 0..4 {
+        open_page(tab, address.as_str())?;
+        if !tab.wait_for(&ready, Duration::from_secs(15))? {
+            return Ok(BookSearch::NotFound(format!("{name} showed no numbered sections.")));
+        }
+        if tab.eval(&sign_in)?.as_bool() == Some(true) {
+            return Ok(BookSearch::AwaitingSignIn);
+        }
+        let links = numbered_links(&tab.eval(NUMBERED_LINKS)?, &start);
+        let found = sections_found(&links, section);
+        if !found.is_empty() {
+            return Ok(BookSearch::Found(found));
+        }
+        match section_holding(&links, section) {
+            Some(next) if next != address => address = next,
+            _ => break,
+        }
+    }
+    Ok(BookSearch::NotFound(format!("Section {section} isn't in the table of contents of {name}.")))
+}
+
+fn open_page(tab: &super::livecdp::LiveTab, url: &str) -> Result<(), String> {
+    let response = tab.call("Page.navigate", serde_json::json!({"url": url}))?;
+    match response["errorText"].as_str().filter(|error| *error != "net::ERR_ABORTED") {
+        Some(error) => Err(format!("Could not open the book: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// Reads the text of the sections found: CPM's lessons its own way, any other book from the
+/// page's main text.
+pub fn read_book_lessons(tab: &super::livecdp::LiveTab, lessons: &[(String, Url)]) -> Result<Chapter, String> {
+    if lessons.iter().all(|(_, url)| url.host_str() == Some("ebooks.cpm.org")) {
+        return read_cpm_lessons(tab, lessons);
+    }
+    const TEXT: &str = r#"(() => {
+        if ([...document.querySelectorAll('input[type=password]')].some(input => input.getClientRects().length)) return null;
+        const part = document.querySelector('main, [role=main], article') || document.body;
+        return part ? part.innerText.trim().slice(0, 32001) : null;
+    })()"#;
+    let mut excerpts = Vec::new();
+    let mut before = tab.eval(TEXT).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default();
+    for (label, url) in lessons {
+        open_page(tab, url.as_str())?;
+        // A book that changes sections without reloading keeps the old text for a moment.
+        let changed = format!("(() => {{ const text = {TEXT}; return text && text.length > 80 && text !== {previous}; }})()",
+            previous = serde_json::to_string(&before).map_err(|error| error.to_string())?);
+        if !tab.wait_for(&changed, Duration::from_secs(15))? {
+            return Err(format!("{label} did not show readable text. Check the sign-in and try again."));
+        }
+        let text = tab.eval(TEXT)?.as_str().map(str::to_owned)
+            .ok_or_else(|| format!("{label} did not show readable text. Check the sign-in and try again."))?;
+        if text.encode_utf16().count() > 32_000 {
+            return Err(format!("{label} is too long to read in one pass. Open it and select the relevant passage."));
+        }
+        excerpts.push(format!("{label}\n{text}"));
+        before = text;
+    }
+    let text = excerpts.join("\n\n");
+    if text.len() > 72_000 {
+        return Err("Select fewer sections for one assignment.".into());
     }
     let url = lessons.first().ok_or("Choose at least one lesson.")?.1.clone();
     Ok(Chapter { url: section_reference(url), text })
@@ -609,6 +877,171 @@ mod tests {
         assert_eq!(bookshelf_title("https://oerbookshelf.app/section"), "https://oerbookshelf.app/section");
         assert_eq!(tidy_goal("decide whether two lines are **parallel** from their slopes; and"), "Decide whether two lines are parallel from their slopes");
         assert!(!is_bookshelf(&reader_url("https://oerbookshelf.app.example.org/").unwrap()));
+    }
+
+    #[test]
+    fn a_section_asked_of_the_ebook_is_recognized() {
+        assert_eq!(saved_book_section("section 3.1.1 from the ebook").as_deref(), Some("3.1.1"));
+        assert_eq!(saved_book_section("Make a set from Section 3.1.1 of my e-book, harder please.").as_deref(), Some("3.1.1"));
+        assert_eq!(saved_book_section("lesson 4 in the textbook").as_deref(), Some("4"));
+        assert_eq!(saved_book_section("3.2 from my book").as_deref(), Some("3.2"));
+        assert_eq!(saved_book_section("Chapter 7. from the book").as_deref(), Some("7"));
+        // No book, no section number, a bare number, or a pasted link or named course: not this.
+        assert!(saved_book_section("section 3.1.1").is_none());
+        assert!(saved_book_section("questions from the ebook").is_none());
+        assert!(saved_book_section("5 questions from my book").is_none());
+        assert!(saved_book_section("section 3.1 from https://example.com/book").is_none());
+        assert!(saved_book_section("Integrated Math 1, section 3.1 from the book").is_none());
+        assert!(saved_book_section("section 3.1.1.1.1 from the book").is_none());
+    }
+
+    #[test]
+    fn a_links_text_names_its_section() {
+        assert_eq!(section_number("Lesson 3.1.1 Graphing lines").as_deref(), Some("3.1.1"));
+        assert_eq!(section_number("SECTION 3.1: Slope").as_deref(), Some("3.1"));
+        assert_eq!(section_number("3.1.2. Parallel lines").as_deref(), Some("3.1.2"));
+        assert_eq!(section_number("Chapter 4").as_deref(), Some("4"));
+        assert_eq!(section_number("Sec. 2.3").as_deref(), Some("2.3"));
+        assert!(section_number("Graphing lines").is_none());
+        assert!(section_number("Sections overview").is_none());
+        assert!(section_number("3.1.2.3.4 too deep").is_none());
+        assert!(section_within("3.1.2", "3.1") && section_within("3.1", "3.1"));
+        assert!(!section_within("3.10", "3.1") && !section_within("3", "3.1"));
+    }
+
+    #[test]
+    fn the_section_is_found_in_a_table_of_contents_or_through_the_chapter_that_holds_it() {
+        let start = Url::parse("https://books.example.com/my-book/").unwrap();
+        let rows = serde_json::json!([
+            ["Chapter 3 Linear functions", "https://books.example.com/my-book/ch3"],
+            ["Chapter 4 Systems", "https://books.example.com/my-book/ch4"],
+            ["3.1 Slope", "https://books.example.com/my-book/3.1"],
+            ["Lesson 3.1.1 Rise over run", "https://books.example.com/my-book/3.1.1"],
+            ["Lesson 3.1.1 Rise over run", "https://books.example.com/my-book/3.1.1#again"],
+            ["3.1.2 Run over rise", "https://books.example.com/my-book/3.1.2"],
+            ["3.10 Another", "https://books.example.com/my-book/3.10"],
+            ["Lesson 3.1.3 Elsewhere", "https://ads.example.net/3.1.3"],
+            ["Glossary", "https://books.example.com/my-book/glossary"],
+        ]);
+        let links = numbered_links(&rows, &start);
+        assert_eq!(links.len(), 7, "the off-site link and the text without a number are dropped");
+        let labels = |section: &str| sections_found(&links, section).into_iter().map(|lesson| lesson.label).collect::<Vec<_>>();
+        assert_eq!(labels("3.1.1"), ["Lesson 3.1.1 Rise over run"], "listed twice, read once");
+        assert_eq!(labels("3.1"), ["3.1 Slope", "Lesson 3.1.1 Rise over run", "3.1.2 Run over rise"]);
+        assert!(labels("5.2").is_empty());
+        // Nothing for 3.2 yet; Chapter 3 holds it, and 3.1 is no use for it.
+        assert_eq!(section_holding(&links, "3.2").unwrap().path(), "/my-book/ch3");
+        // 3.1 holds 3.1.4 and is more specific than Chapter 3.
+        assert_eq!(section_holding(&links, "3.1.4").unwrap().path(), "/my-book/3.1");
+        assert!(section_holding(&links, "9.1").is_none());
+    }
+
+    #[test]
+    fn a_book_that_numbers_its_pages_in_the_address_is_found_too() {
+        let start = Url::parse("https://books.example.org/shelf/book/").unwrap();
+        let rows = serde_json::json!([
+            ["Use the Language of Algebra", "https://books.example.org/book/ch0/0.1_use_the_language_of_algebra.html"],
+            ["Text", "https://books.example.org/book/ch0/0.1_use_the_language_of_algebra.html"],
+            ["Slides", "https://books.example.org/book/ch0/decks/0.1_use_the_language_of_algebra.bookshelf.html"],
+            ["Notes", "https://books.example.org/book/ch0/materials/IM1_0.1_Teaching_Packet.pdf"],
+            ["Practice", "https://books.example.org/book/ch0/materials/0.1_practice.pdf"],
+            ["Integers", "https://books.example.org/book/ch0/0.2_integers.html"],
+            ["Lesson 4", "https://books.example.org/book/lesson-4.html"],
+            ["Open the book", "https://books.example.org/shelf/book/#contents"],
+        ]);
+        let links = numbered_links(&rows, &start);
+        let labels = |section: &str| sections_found(&links, section).into_iter().map(|lesson| lesson.label).collect::<Vec<_>>();
+        assert_eq!(labels("0.1"), ["0.1 Use the Language of Algebra"], "the title link, once; no PDFs");
+        assert_eq!(labels("0.2"), ["0.2 Integers"]);
+        assert_eq!(labels("4"), ["Lesson 4"]);
+        assert!(labels("0.3").is_empty());
+        assert_eq!(number_in_path(&Url::parse("https://x.org/a/3.1.1.html").unwrap()).as_deref(), Some("3.1.1"));
+        assert_eq!(number_in_path(&Url::parse("https://x.org/a/section-2.3-slope").unwrap()).as_deref(), Some("2.3"));
+        assert!(number_in_path(&Url::parse("https://x.org/a/glossary.html").unwrap()).is_none());
+    }
+
+    #[test]
+    fn saved_books_keep_their_order_and_one_entry_per_link() {
+        let mut books = Vec::new();
+        add_book(&mut books, "", "https://www.books.example.com/my-book/#chapter-3").unwrap();
+        add_book(&mut books, "Algebra", "https://other.example.org/algebra").unwrap();
+        assert_eq!(books[0], SavedBook { name: "books.example.com".into(), link: "https://www.books.example.com/my-book/".into() });
+        add_book(&mut books, "My book", "https://www.books.example.com/my-book/").unwrap();
+        assert_eq!(books.iter().map(|book| book.name.as_str()).collect::<Vec<_>>(), ["My book", "Algebra"]);
+        assert!(add_book(&mut books, "x", "http://books.example.com/").is_err());
+        assert!(add_book(&mut books, "x", "javascript:alert(1)").is_err());
+        assert!(add_book(&mut books, "x", "not a link").is_err());
+        assert_eq!(books.len(), 2);
+    }
+
+    /// Looks for a section and reads it in a real Chrome, against a small book served from this
+    /// computer. `cargo test --lib saved_book_in_chrome -- --ignored`
+    #[test]
+    #[ignore = "starts Chrome"]
+    fn saved_book_in_chrome() {
+        use std::io::{Read, Write};
+        use crate::mom::chrome::Chrome;
+        let page = |body: &str| format!("<!doctype html><title>x</title>{body}");
+        let long = "This section explains rise over run with several worked examples and a few practice problems for the class. ";
+        let pages: std::collections::HashMap<&'static str, String> = std::collections::HashMap::from([
+            ("/book/", page(r#"<nav><a href="/book/ch3">Chapter 3 Linear functions</a> <a href="/book/ch4">Chapter 4 Systems</a> <a href="/book/glossary">Glossary</a></nav>"#)),
+            ("/book/ch3", page(r#"<main><a href="/book/3.1.1">Lesson 3.1.1 Rise over run</a> <a href="/book/3.1.2">3.1.2 Run over rise</a> <a href="/book/3.2.1">3.2.1 Parallel</a></main>"#)),
+            ("/book/3.1.1", page(&format!("<main><h1>3.1.1 Rise over run</h1><p>{long}{long}</p></main>"))),
+            ("/book/3.1.2", page(&format!("<main><h1>3.1.2 Run over rise</h1><p>Second section. {long}{long}</p></main>"))),
+            ("/locked/", page(r#"<form><input type="password"></form>"#)),
+        ]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut request = [0u8; 2048];
+            let n = stream.read(&mut request).unwrap_or(0);
+            let path = String::from_utf8_lossy(&request[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, body) = pages.get(path.as_str()).map_or(("404 Not Found", String::new()), |body| ("200 OK", body.clone()));
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        let profile = tempfile::tempdir().unwrap();
+        let chrome = Chrome::launch(profile.path(), true).unwrap();
+        let tab = crate::mom::livecdp::LiveTab::connect(&chrome.tab_url().unwrap()).unwrap();
+        let book = |path: &str| Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap();
+        let lessons = |found: BookSearch| match found { BookSearch::Found(lessons) => lessons, BookSearch::AwaitingSignIn => panic!("asked to sign in"), BookSearch::NotFound(why) => panic!("{why}") };
+
+        let one = lessons(search_book(&tab, "Fixture", book("/book/"), "3.1.1").unwrap());
+        assert_eq!(one.iter().map(|lesson| lesson.label.as_str()).collect::<Vec<_>>(), ["Lesson 3.1.1 Rise over run"], "found through Chapter 3");
+        let both = lessons(search_book(&tab, "Fixture", book("/book/"), "3.1").unwrap());
+        assert_eq!(both.len(), 2);
+        let text = read_book_lessons(&tab, &both.iter().map(|lesson| (lesson.label.clone(), lesson.url.clone())).collect::<Vec<_>>()).unwrap();
+        assert!(text.text.contains("Lesson 3.1.1 Rise over run\n3.1.1 Rise over run") && text.text.contains("Second section."), "{}", text.text);
+        match search_book(&tab, "Fixture", book("/book/"), "9.9").unwrap() { BookSearch::NotFound(why) => assert!(why.contains("9.9"), "{why}"), _ => panic!("found 9.9") }
+        assert!(matches!(search_book(&tab, "Fixture", book("/locked/"), "3.1").unwrap(), BookSearch::AwaitingSignIn));
+        chrome.close();
+    }
+
+    /// Looks for a section of a real book and prints the labels it finds and how much text the
+    /// first holds (never the text). `DAD_BOOK_LINK=https://… DAD_BOOK_SECTION=3.2 cargo test --lib
+    /// saved_book_live -- --ignored --nocapture`. A book that needs a sign-in reports that.
+    #[test]
+    #[ignore = "starts Chrome and reads a real site"]
+    fn saved_book_live() {
+        let link = std::env::var("DAD_BOOK_LINK").expect("set DAD_BOOK_LINK");
+        let section = std::env::var("DAD_BOOK_SECTION").unwrap_or_else(|_| "3.1".into());
+        let profile = tempfile::tempdir().unwrap();
+        let chrome = crate::mom::chrome::Chrome::launch(profile.path(), true).unwrap();
+        let tab = crate::mom::livecdp::LiveTab::connect(&chrome.tab_url().unwrap()).unwrap();
+        let book = SavedBook { name: "Live book".into(), link };
+        match find_in_book(&tab, &book, &section).unwrap() {
+            BookSearch::Found(lessons) => {
+                println!("found {} sections: {:?}", lessons.len(), lessons.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+                let chosen: Vec<_> = lessons.iter().take(2).map(|l| (l.label.clone(), l.url.clone())).collect();
+                match read_book_lessons(&tab, &chosen) {
+                    Ok(chapter) => println!("read {} characters from {}", chapter.text.chars().count(), chapter.url),
+                    Err(error) => println!("could not read: {error}"),
+                }
+            }
+            BookSearch::AwaitingSignIn => println!("the book asks for a sign-in"),
+            BookSearch::NotFound(why) => println!("not found: {why}"),
+        }
+        chrome.close();
     }
 
     #[test]
