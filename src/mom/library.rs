@@ -212,6 +212,52 @@ pub fn load_fetched() -> FetchFile { crate::store::load_json(FETCHED).unwrap_or_
 
 pub fn save_fetched(file: &FetchFile) -> Result<(), String> { crate::store::save_json(FETCHED, file) }
 
+/// Questions an assignment names that have not been copied yet: `(question id, course id)`.
+pub fn to_copy(entries: &[Entry]) -> Vec<(String, String)> {
+    entries.iter().filter(|entry| entry.source.is_empty() && entry.warning.is_none())
+        .filter_map(|entry| Some((entry.qid.clone()?, entry.cid.clone()?))).collect()
+}
+
+const COPY_JS: &str = include_str!("library_fetch.js");
+
+/// Copies each question's code from MyOpenMath through a signed-in page (read-only: it opens each
+/// question's "View Question Code" page, as the teacher could), 25 at a time, keeping the results
+/// as it goes. `done` counts questions finished. Stops early on `stop`, and with an error when
+/// MyOpenMath asks to sign in.
+pub fn copy_from_myopenmath(page: &mut impl super::poster::Page, items: Vec<(String, String)>, done: &AtomicUsize, stop: &dyn Fn() -> bool, file: &mut FetchFile) -> Result<(), String> {
+    for chunk in items.chunks(25) {
+        if stop() { break; }
+        let ids = serde_json::to_string(chunk).map_err(|error| error.to_string())?;
+        let reply = page.eval(&format!("({COPY_JS})({ids})"))?;
+        let reply: serde_json::Value = serde_json::from_str(reply.as_str().ok_or("MyOpenMath gave no answer.")?).map_err(|error| error.to_string())?;
+        // Whatever came before a sign-in prompt is kept.
+        let courses: HashMap<&str, &str> = chunk.iter().map(|(qid, cid)| (qid.as_str(), cid.as_str())).collect();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        let mut finished = 0;
+        for (qid, value) in reply["out"].as_object().into_iter().flatten() {
+            finished += 1;
+            if let Some(why) = value["refused"].as_str() {
+                file.refused.insert(qid.clone(), why.to_owned());
+                continue;
+            }
+            let text = |key: &str| value[key].as_str().unwrap_or("").to_owned();
+            let copy = Fetched {
+                cid: courses.get(qid.as_str()).copied().unwrap_or("").to_owned(),
+                title: text("title"), qtype: text("qtype"), control: text("control"), qcontrol: text("qcontrol"),
+                qtext: text("qtext"), answer: text("answer"), solution: text("solution"),
+                images: value["images"].as_array().into_iter().flatten().filter_map(|image| image.as_str().map(str::to_owned)).collect(),
+                fetched_at: now,
+            };
+            file.refused.remove(qid);
+            file.questions.insert(qid.clone(), copy);
+        }
+        done.fetch_add(finished, Ordering::Relaxed);
+        save_fetched(file)?;
+        if reply["login"].as_bool() == Some(true) { return Err("MyOpenMath asked to sign in. Sign in, then copy again.".into()); }
+    }
+    Ok(())
+}
+
 /// A question the teacher wrote in D.A.D.
 pub struct Mine {
     pub source: String,
@@ -651,6 +697,41 @@ mod tests {
         let mut checks = Checks::new();
         checks.insert(copy.key.clone(), Check { pass: true, problem: None });
         assert_eq!(entry(&load(Some(&index), Vec::new(), &checks, &fetched).unwrap(), "Only in MyOpenMath").status, Status::Ready);
+    }
+
+    /// A page that answers the copy script with what MyOpenMath would have shown.
+    struct Shown(Vec<String>);
+    impl super::super::poster::Page for Shown {
+        fn navigate(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+        fn eval(&mut self, js: &str) -> Result<serde_json::Value, String> {
+            assert!(js.contains("moddataset.php?id="), "asks for the question code page");
+            Ok(serde_json::Value::String(self.0.remove(0)))
+        }
+        fn wait_for(&mut self, _: &str, _: std::time::Duration) -> Result<bool, String> { Ok(true) }
+        fn url(&mut self) -> String { String::new() }
+    }
+
+    #[test]
+    fn copying_keeps_what_came_before_a_sign_in_prompt_and_what_was_refused() {
+        let reply = serde_json::json!({"login": false, "out": {
+            "11": {"title": "Slope", "qtype": "number", "control": "$answer = 2", "qcontrol": "", "qtext": "What? $answerbox", "answer": "", "solution": "", "images": ["$pic"]},
+            "12": {"refused": "You do not have access"},
+        }}).to_string();
+        let stopped = serde_json::json!({"login": true, "out": {
+            "13": {"title": "Next", "qtype": "number", "control": "$answer = 3", "qcontrol": "", "qtext": "Again? $answerbox", "answer": "", "solution": "", "images": []},
+        }}).to_string();
+        let items: Vec<(String, String)> = (11..=13 + 25).map(|id| (id.to_string(), "7".into())).collect();
+        let done = AtomicUsize::new(0);
+        let mut file = FetchFile::default();
+        let mut page = Shown(vec![reply, stopped]);
+        let result = copy_from_myopenmath(&mut page, items, &done, &|| false, &mut file);
+        assert!(result.unwrap_err().contains("sign in"));
+        assert_eq!(done.load(Ordering::Relaxed), 3);
+        let slope = &file.questions["11"];
+        assert_eq!((slope.title.as_str(), slope.cid.as_str(), slope.images.as_slice()), ("Slope", "7", ["$pic".to_owned()].as_slice()));
+        assert!(file.questions.contains_key("13") && !file.questions.contains_key("12"));
+        assert_eq!(file.refused["12"], "You do not have access");
+        assert!(slope.source().contains("What? $answerbox"));
     }
 
     #[test]

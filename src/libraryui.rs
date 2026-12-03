@@ -48,13 +48,16 @@ pub struct Page {
     engine: String,
     check: Option<Arc<CheckRun>>,
     check_note: Option<Result<String, String>>,
+    copy: Option<Arc<CheckRun>>,
+    copy_note: Option<Result<String, String>>,
 }
 
 impl Page {
     /// Leaving the page frees the questions; the filter stays for the next visit.
     pub fn leave(&mut self) {
-        if let Some(run) = &self.check { run.stop.store(true, Ordering::Relaxed); }
+        for run in [&self.check, &self.copy].into_iter().flatten() { run.stop.store(true, Ordering::Relaxed); }
         self.check = None;
+        self.copy = None;
         self.entries = None;
         self.loading = None;
         self.preview = None;
@@ -82,6 +85,29 @@ impl Page {
             if let Ok(mut ended) = run.ended.lock() { *ended = Some(result); }
             ctx.request_repaint();
         });
+    }
+
+    fn start_copy(&mut self, ctx: &egui::Context, items: Vec<(String, String)>) {
+        let run = Arc::new(CheckRun { total: items.len(), done: AtomicUsize::new(0), stop: AtomicBool::new(false), ended: Mutex::new(None) });
+        self.copy = Some(run.clone());
+        self.copy_note = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = copy_run(&ctx, items, &run);
+            if let Ok(mut ended) = run.ended.lock() { *ended = Some(result); }
+            ctx.request_repaint();
+        });
+    }
+
+    fn collect_copy(&mut self) {
+        let Some(run) = self.copy.clone() else { return };
+        let ended = run.ended.lock().ok().and_then(|mut ended| ended.take());
+        if let Some(result) = ended {
+            let done = run.done.load(Ordering::Relaxed);
+            self.copy_note = Some(result.map(|()| format!("Copied {done} of {} questions from MyOpenMath.", run.total)));
+            self.copy = None;
+            self.entries = None;
+        }
     }
 
     /// A finished run ends the page's old list, so the new results show.
@@ -149,6 +175,7 @@ fn status_color(status: Status) -> egui::Color32 {
 pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, engine: &str, mine: impl FnOnce() -> Vec<Mine>) -> Option<Act> {
     page.engine = engine.to_owned();
     page.collect_check();
+    page.collect_copy();
     pageshell::title(ui, "", "Question Library",
         "Every question in your bank and in My Questions. Filter by book, topic, type, level, where it is used or whether it is ready.");
     ui.add_space(12.0);
@@ -216,6 +243,7 @@ fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry]) -> bool {
         ui.label(theme::muted(format!("{} of {} questions", matches.len(), entries.len())));
         if page.filter != Filter::default() && kit::link(ui, "Clear filters", false).clicked() { page.filter = Filter::default(); }
     });
+    copy_bar(ui, page, entries);
     check_bar(ui, page, entries);
     let open = page.levels_open;
     if kit::link(ui, if open { "Hide book levels" } else { "Set each book's level" }, false).clicked() { page.levels_open = !open; }
@@ -251,6 +279,50 @@ fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry]) -> bool {
             }
         });
     save_levels
+}
+
+/// On the worker: a signed-in MyOpenMath tab (D.A.D's own browser for adding questions, using the
+/// saved login if there is one), then the copy.
+fn copy_run(ctx: &egui::Context, items: Vec<(String, String)>, run: &CheckRun) -> Result<(), String> {
+    use crate::mom::{desktop_browser, poster};
+    let mut tab = desktop_browser::tab(desktop_browser::Surface::Transfer, f64::from(ctx.pixels_per_point()))?;
+    let mut ready = poster::signed_in(&mut tab)?;
+    if !ready && let Some((user, password)) = poster::saved_login() {
+        ready = poster::sign_in_with(&mut tab, &user, &password)?;
+    }
+    if !ready {
+        return Err("D.A.D isn't signed in to MyOpenMath. Add any question to MyOpenMath once and sign in in its browser, then copy again.".into());
+    }
+    let mut file = library::load_fetched();
+    library::copy_from_myopenmath(&mut tab, items, &run.done, &|| run.stop.load(Ordering::Relaxed), &mut file)
+}
+
+/// The copy of questions an assignment names that are not in the bank: a button, then its progress.
+fn copy_bar(ui: &mut Ui, page: &mut Page, entries: &[Entry]) {
+    if let Some(run) = &page.copy {
+        let done = run.done.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(theme::muted(format!("Copying {done} of {} questions from MyOpenMath…", run.total)));
+            if kit::link(ui, "Stop", false).clicked() { run.stop.store(true, Ordering::Relaxed); }
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        return;
+    }
+    match &page.copy_note {
+        Some(Ok(note)) => { ui.label(theme::muted(note.as_str()).size(12.5)); }
+        Some(Err(error)) => { ui.colored_label(theme::red(), error); }
+        None => {}
+    }
+    let waiting = library::to_copy(entries);
+    if !waiting.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if kit::secondary(ui, &format!("Copy {} from MyOpenMath", waiting.len()), 32.0).clicked() {
+                page.start_copy(ui.ctx(), waiting.clone());
+            }
+            ui.label(theme::muted("Reads each question's code, so you can preview, check and reuse it. Nothing in MyOpenMath changes.").size(12.5));
+        });
+    }
 }
 
 /// The self-test of the questions never checked: a button, then its progress.
