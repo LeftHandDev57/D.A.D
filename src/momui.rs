@@ -5753,14 +5753,14 @@ fn chrome_sign_in(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_brow
     egui::Frame::new().fill(theme::card()).stroke(egui::Stroke::new(1.0, theme::edge()))
         .corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(theme::strong(format!("Sign in to {name} with your own Chrome")).size(14.0));
-        ui.label(theme::muted("Use this for Google sign-in. Google blocks it inside D.A.D's browser.").size(12.5));
+        ui.label(theme::strong(format!("Sign in to {name}")).size(14.0));
+        ui.add(egui::Label::new(theme::muted("This browser can't use Google sign-in, so sign in once in your own Chrome, then bring that sign-in here.").size(12.5)).wrap());
         let Some(profile) = chosen else {
             ui.label(theme::muted("D.A.D found no Google Chrome profile on this computer. Install Chrome and sign in there to use this."));
             return;
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::strong("1."));
+            ui.label(theme::strong("Step 1"));
             if profiles.len() > 1 {
                 egui::ComboBox::from_id_salt("chrome_profile").selected_text(format!("Chrome · {}", profile.label()))
                     .show_ui(ui, |ui| for p in &profiles {
@@ -5770,13 +5770,13 @@ fn chrome_sign_in(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_brow
             if ui.button(format!("Open {name} in Chrome")).on_hover_text(format!("Opens {host} in your Chrome ({})", profile.label())).clicked() {
                 st.chrome_import_note = profile.open(url.as_str()).err().map(Err);
             }
-            ui.label(theme::muted("and sign in there, with Google or your password."));
+            ui.label(theme::muted("Sign in there with Google or your password, then wait about 30 seconds."));
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::strong("2."));
+            ui.label(theme::strong("Step 2"));
             import = ui.add_enabled(!working, egui::Button::new("Import Sign-in from Chrome"))
                 .on_hover_text(format!("Copies only the {site} cookies from Chrome ({}) into this browser", profile.label())).clicked();
-            ui.label(theme::muted(format!("Come back here once {name} shows you're signed in.")));
+            ui.label(theme::muted("Click it once you are signed in. D.A.D then reopens the page."));
         });
         match &st.chrome_import_note {
             Some(Ok(note)) => { ui.label(theme::strong(note.as_str()).size(13.0)); }
@@ -7835,7 +7835,7 @@ mod autoadd {
             st.ebook_books = Some((space, ebook::saved_books(space)));
         }
         let books = st.ebook_books.as_ref().map(|(_, books)| books.clone()).unwrap_or_default();
-        let (mut remove, mut first, mut save) = (None, None, false);
+        let (mut remove, mut first, mut save, mut sign_in) = (None, None, false, None::<String>);
         pageshell::card(ui, |ui| {
             pageshell::heading(ui, "Saved books");
             ui.add(egui::Label::new(theme::muted("Save the link to a book's table of contents. In the composer, say “section 3.1.1 from the ebook” and D.A.D looks in the first book saved, then the next. The space chosen above applies.")).wrap());
@@ -7843,6 +7843,10 @@ mod autoadd {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::strong(book.name.clone()));
                     ui.label(theme::muted(book.link.clone()).size(12.0));
+                    if ui.add_enabled(!busy(st), egui::Button::new("Sign in"))
+                        .on_hover_text("Opens this book in the Ebook browser, with the box for signing in").clicked() {
+                        sign_in = Some(book.link.clone());
+                    }
                     if at > 0 && ui.link("Look here first").clicked() { first = Some(book.link.clone()); }
                     if ui.link("Remove").clicked() { remove = Some(book.link.clone()); }
                 });
@@ -7861,7 +7865,14 @@ mod autoadd {
                 None => {}
             }
         });
-        if save {
+        if let Some(link) = sign_in {
+            // The same page "Open saved ebook site" opens: the sign-in box sits under its address bar.
+            if let Some(url) = ebook::reader_url(&link) {
+                st.ebook_url = link;
+                st.settings_browser = Some(Arc::new(Mutex::new(None)));
+                open_ebook(st, ui.ctx(), url);
+            }
+        } else if save {
             let result = ebook::save_book(space, &st.ebook_book_name, &st.ebook_book_link);
             if result.is_ok() { st.ebook_book_name.clear(); st.ebook_book_link.clear(); }
             books_result(st, result, "Book saved.");
