@@ -131,18 +131,26 @@ pub fn unchecked(entries: &[Entry]) -> Vec<&Entry> {
 /// `stop` returning true. Results already in `checks` are kept.
 pub fn run_checks(items: Vec<(String, String)>, engine: &str, done: &AtomicUsize, stop: &dyn Fn() -> bool, checks: &mut Checks) -> Result<(), String> {
     use super::author::{block_on_ready, resolve_engine, AuthorEngine, HttpEngine};
-    let base = resolve_engine(engine)?;
+    let mut base = resolve_engine(engine)?;
     let mut since_save = 0;
     for (key, source) in items {
         if stop() { break; }
-        let result = block_on_ready(HttpEngine { base: base.clone() }.selftest(&source, &super::engine::DEFAULT_SEEDS));
+        let mut result = block_on_ready(HttpEngine { base: base.clone() }.selftest(&source, &super::engine::DEFAULT_SEEDS));
+        // A question can take the engine down with it. Start it again and give the question one more try.
+        if result.is_err() && engine == super::localengine::LOCAL { super::localengine::stop(); }
+        if result.is_err() && let Ok(again) = resolve_engine(engine) {
+            base = again;
+            result = block_on_ready(HttpEngine { base: base.clone() }.selftest(&source, &super::engine::DEFAULT_SEEDS));
+        }
         match result {
             Ok(result) => {
                 let check = if result.fatal.is_some() || !result.pass { Check { pass: false, problem: first_problem(&result) } } else { Check { pass: true, problem: None } };
                 checks.insert(key, check);
             }
-            Err(error) if checks.is_empty() && done.load(Ordering::Relaxed) == 0 => return Err(error),
-            Err(_) => {}
+            // The engine is not there at all: say so, rather than mark every question.
+            Err(error) if done.load(Ordering::Relaxed) == 0 && checks.is_empty() => return Err(error),
+            // One that takes the engine down again is Broken, so the button does not offer it again.
+            Err(_) => { checks.insert(key, Check { pass: false, problem: Some("The checker stopped when it tried this question, twice.".into()) }); }
         }
         done.fetch_add(1, Ordering::Relaxed);
         since_save += 1;
@@ -179,11 +187,14 @@ impl Fetched {
     pub fn source(&self) -> String {
         let control = [self.control.trim(), self.qcontrol.trim()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join("\n");
         super::MomQuestion {
-            name: self.title.clone(), qtype: self.qtype.clone(), control, qtext: self.qtext.clone(),
+            name: one_line(&self.title), qtype: self.qtype.clone(), control, qtext: self.qtext.clone(),
             answer_code: self.answer.clone(), solution: self.solution.clone(),
         }.emit()
     }
 }
+
+/// A description is one line in a question file, though MyOpenMath lets it run to several.
+fn one_line(text: &str) -> String { text.split_whitespace().collect::<Vec<_>>().join(" ") }
 
 /// What was copied from MyOpenMath, by question id, and the ids it would not show.
 #[derive(Serialize, Deserialize, Default)]
@@ -407,7 +418,7 @@ fn mom_only(slot: &Slot, used: Usage, checks: &Checks, fetched: &FetchFile) -> E
     let section = used.sections.join(", ");
     let copy = fetched.questions.get(&slot.qid);
     let title = copy.map(|copy| copy.title.as_str()).filter(|title| !title.is_empty()).unwrap_or(&slot.title);
-    let title = if title.is_empty() { format!("MyOpenMath question {}", slot.qid) } else { title.to_owned() };
+    let title = if title.trim().is_empty() { format!("MyOpenMath question {}", slot.qid) } else { one_line(title) };
     let kind = copy.map(|copy| copy.qtype.clone()).filter(|kind| !kind.is_empty()).or_else(|| Some(slot.kind.clone()).filter(|kind| !kind.is_empty())).unwrap_or_else(|| "?".into());
     let mut entry = Entry::new(title, section, String::new(), None, topic, kind, Status::InMyOpenMath, used, false, false);
     entry.qid = Some(slot.qid.clone());
@@ -708,8 +719,12 @@ mod tests {
     #[test]
     #[ignore]
     fn check_the_real_bank() {
+        // Tests write to a scratch store; this one is meant to reach the real one.
+        crate::store::init(Box::new(crate::store::FsBackend::from_env()));
+        println!("store: {}", crate::store::store_dir().display());
         let index = super::super::ebook::steve_index().expect("steve-desktop beside this repo");
         let entries = load(Some(&index), Vec::new(), &load_checks(), &load_fetched()).unwrap();
+        println!("fetched {}", entries.iter().filter(|entry| entry.qid.is_some() && !entry.source.is_empty()).count());
         let waiting = unchecked(&entries);
         println!("{} waiting", waiting.len());
         let items: Vec<(String, String)> = waiting.iter().map(|entry| (entry.key.clone(), entry.source.clone())).collect();

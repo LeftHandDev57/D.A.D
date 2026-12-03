@@ -155,7 +155,8 @@ pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, eng
     ui.horizontal_wrapped(|ui| {
         match &index {
             Some(path) => {
-                let place = path.parent().and_then(std::path::Path::parent).unwrap_or(path);
+                let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let place = path.parent().and_then(std::path::Path::parent).unwrap_or(&path);
                 ui.label(theme::muted(format!("Question bank: {}", place.display())).size(12.5));
             }
             None => { ui.label(theme::muted("No question bank found, so only My Questions is here.").size(12.5)); }
