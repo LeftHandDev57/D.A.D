@@ -2,6 +2,7 @@
 //! topic, type, level, where it is used and status. The loading is `mom::library`; this is the page.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Ui};
@@ -15,6 +16,15 @@ const LEVEL_CHOICES: [&str; 2] = ["High school", "College"];
 const ROW_H: f32 = 50.0;
 
 type Loaded = Result<Vec<Entry>, String>;
+
+/// A self-test run over the unchecked questions, on its own thread.
+struct CheckRun {
+    total: usize,
+    done: AtomicUsize,
+    stop: AtomicBool,
+    /// Set when the thread ends: how it ended.
+    ended: Mutex<Option<Result<(), String>>>,
+}
 
 /// What the teacher did on a row, for the caller to carry out (it owns the rest of the app's state).
 pub enum Act {
@@ -35,11 +45,16 @@ pub struct Page {
     levels: Option<HashMap<String, String>>,
     levels_open: bool,
     bank_note: Option<String>,
+    engine: String,
+    check: Option<Arc<CheckRun>>,
+    check_note: Option<Result<String, String>>,
 }
 
 impl Page {
     /// Leaving the page frees the questions; the filter stays for the next visit.
     pub fn leave(&mut self) {
+        if let Some(run) = &self.check { run.stop.store(true, Ordering::Relaxed); }
+        self.check = None;
         self.entries = None;
         self.loading = None;
         self.preview = None;
@@ -50,10 +65,35 @@ impl Page {
         self.loading = Some(slot.clone());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let loaded = library::load(index.as_deref(), mine);
+            let loaded = library::load(index.as_deref(), mine, &library::load_checks());
             if let Ok(mut slot) = slot.lock() { *slot = Some(loaded); }
             ctx.request_repaint();
         });
+    }
+
+    fn start_check(&mut self, ctx: &egui::Context, items: Vec<(String, String)>) {
+        let run = Arc::new(CheckRun { total: items.len(), done: AtomicUsize::new(0), stop: AtomicBool::new(false), ended: Mutex::new(None) });
+        self.check = Some(run.clone());
+        self.check_note = None;
+        let (ctx, engine) = (ctx.clone(), self.engine.clone());
+        std::thread::spawn(move || {
+            let mut checks = library::load_checks();
+            let result = library::run_checks(items, &engine, &run.done, &|| run.stop.load(Ordering::Relaxed), &mut checks);
+            if let Ok(mut ended) = run.ended.lock() { *ended = Some(result); }
+            ctx.request_repaint();
+        });
+    }
+
+    /// A finished run ends the page's old list, so the new results show.
+    fn collect_check(&mut self) {
+        let Some(run) = self.check.clone() else { return };
+        let ended = run.ended.lock().ok().and_then(|mut ended| ended.take());
+        if let Some(result) = ended {
+            let done = run.done.load(Ordering::Relaxed);
+            self.check_note = Some(result.map(|()| format!("Checked {done} of {} questions.", run.total)));
+            self.check = None;
+            self.entries = None;
+        }
     }
 
     fn collect(&mut self) {
@@ -105,7 +145,9 @@ fn status_color(status: Status) -> egui::Color32 {
 
 /// Draws the page. `index` is the bank's question index, `mine` the teacher's own questions as they
 /// are now. Returns what to do, if a button was pressed.
-pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, mine: impl FnOnce() -> Vec<Mine>) -> Option<Act> {
+pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, engine: &str, mine: impl FnOnce() -> Vec<Mine>) -> Option<Act> {
+    page.engine = engine.to_owned();
+    page.collect_check();
     pageshell::title(ui, "", "Question Library",
         "Every question in your bank and in My Questions. Filter by book, topic, type, level, where it is used or whether it is ready.");
     ui.add_space(12.0);
@@ -172,6 +214,7 @@ fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry]) -> bool {
         ui.label(theme::muted(format!("{} of {} questions", matches.len(), entries.len())));
         if page.filter != Filter::default() && kit::link(ui, "Clear filters", false).clicked() { page.filter = Filter::default(); }
     });
+    check_bar(ui, page, entries);
     let open = page.levels_open;
     if kit::link(ui, if open { "Hide book levels" } else { "Set each book's level" }, false).clicked() { page.levels_open = !open; }
     if page.levels_open {
@@ -208,6 +251,35 @@ fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry]) -> bool {
     save_levels
 }
 
+/// The self-test of the questions never checked: a button, then its progress.
+fn check_bar(ui: &mut Ui, page: &mut Page, entries: &[Entry]) {
+    if let Some(run) = &page.check {
+        let done = run.done.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(theme::muted(format!("Checking {done} of {} questions…", run.total)));
+            if kit::link(ui, "Stop", false).clicked() { run.stop.store(true, Ordering::Relaxed); }
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        return;
+    }
+    match &page.check_note {
+        Some(Ok(note)) => { ui.label(theme::muted(note.as_str()).size(12.5)); }
+        Some(Err(error)) => { ui.colored_label(theme::red(), format!("The check stopped: {error}")); }
+        None => {}
+    }
+    let waiting = library::unchecked(entries);
+    if !waiting.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if kit::secondary(ui, &format!("Check {} questions", waiting.len()), 32.0).clicked() {
+                let items = waiting.iter().map(|entry| (entry.key.clone(), entry.source.clone())).collect();
+                page.start_check(ui.ctx(), items);
+            }
+            ui.label(theme::muted("Runs each one's self-test here, so they show as Ready or Broken.").size(12.5));
+        });
+    }
+}
+
 fn row(ui: &mut Ui, page: &mut Page, entry: &Entry, index: usize) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(4.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -241,6 +313,9 @@ fn preview(ctx: &egui::Context, entry: &Entry) -> (bool, Option<Act>) {
         if !entry.books.is_empty() {
             let used = match entry.assignments { 0 => String::new(), 1 => ", in 1 assignment".into(), n => format!(", in {n} assignments") };
             ui.add(egui::Label::new(theme::muted(format!("{}{used}", entry.books.join(", ")))).wrap());
+        }
+        if let Some(problem) = &entry.problem {
+            ui.add(egui::Label::new(egui::RichText::new(format!("Its check found: {problem}")).size(12.5).color(theme::red())).wrap());
         }
         ui.add_space(6.0);
         let text = crate::mom::MomQuestion::parse(&entry.source).qtext;

@@ -6,6 +6,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 use super::ebook::{auto_graded_kind, bank_label, read_indexed_source, read_question_index, valid_reuse_question};
 
@@ -53,6 +56,12 @@ pub struct Entry {
     pub mine: bool,
     /// Can stand in for a question in a worksheet (the picker's rule).
     pub reusable: bool,
+    /// Names this question and its code, for the kept self-test results.
+    pub key: String,
+    /// Why its self-test failed (the first problem), when it did.
+    pub problem: Option<String>,
+    /// Its status comes from a self-test run in D.A.D, not from the bank's index.
+    pub checked_here: bool,
     haystack: String,
 }
 
@@ -66,8 +75,72 @@ impl Entry {
             levels: usage.levels.into_iter().collect(),
             used_in: usage.kinds.into_iter().collect(),
             assignments: usage.assignments, mine, reusable, haystack,
+            key: String::new(), problem: None, checked_here: false,
         }
     }
+}
+
+/// The result of running a question's self-test in D.A.D.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Check {
+    pub pass: bool,
+    /// The first thing the self-test found wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Self-test results by [`check_key`].
+pub type Checks = HashMap<String, Check>;
+
+const CHECKS: &str = "mom/library-checks.json";
+
+pub fn load_checks() -> Checks { crate::store::load_json(CHECKS).unwrap_or_default() }
+
+pub fn save_checks(checks: &Checks) -> Result<(), String> { crate::store::save_json(CHECKS, checks) }
+
+/// What a result is kept under: the question's place and a fingerprint of its code, so a question
+/// that was edited is checked again.
+pub fn check_key(place: &str, source: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in source.bytes() { hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3); }
+    format!("{place}#{hash:016x}")
+}
+
+fn first_problem(result: &super::engine::SelftestResponse) -> Option<String> {
+    result.fatal.clone().or_else(|| result.runs.iter().find(|run| !run.ok).and_then(|run| {
+        run.problems.first().or(run.render_errors.first()).or(run.correct.errors.first()).cloned()
+    }))
+}
+
+/// Questions waiting for a self-test: bank questions never checked, and ones the bank marks broken
+/// that have not been looked at again.
+pub fn unchecked(entries: &[Entry]) -> Vec<&Entry> {
+    entries.iter().filter(|entry| !entry.mine && !entry.checked_here && matches!(entry.status, Status::NeedsCheck | Status::Broken)).collect()
+}
+
+/// Runs the self-test on each `(key, source)` with the engine, counting into `done` as it goes.
+/// A question the engine cannot test at all is left out, to be tried again; a stop is asked for by
+/// `stop` returning true. Results already in `checks` are kept.
+pub fn run_checks(items: Vec<(String, String)>, engine: &str, done: &AtomicUsize, stop: &dyn Fn() -> bool, checks: &mut Checks) -> Result<(), String> {
+    use super::author::{block_on_ready, resolve_engine, AuthorEngine, HttpEngine};
+    let base = resolve_engine(engine)?;
+    let mut since_save = 0;
+    for (key, source) in items {
+        if stop() { break; }
+        let result = block_on_ready(HttpEngine { base: base.clone() }.selftest(&source, &super::engine::DEFAULT_SEEDS));
+        match result {
+            Ok(result) => {
+                let check = if result.fatal.is_some() || !result.pass { Check { pass: false, problem: first_problem(&result) } } else { Check { pass: true, problem: None } };
+                checks.insert(key, check);
+            }
+            Err(error) if checks.is_empty() && done.load(Ordering::Relaxed) == 0 => return Err(error),
+            Err(_) => {}
+        }
+        done.fetch_add(1, Ordering::Relaxed);
+        since_save += 1;
+        if since_save >= 100 { save_checks(checks)?; since_save = 0; }
+    }
+    save_checks(checks)
 }
 
 /// A question the teacher wrote in D.A.D.
@@ -231,7 +304,7 @@ fn status_of(auto_graded: bool, passed: bool, checked: bool) -> Status {
 
 /// Every question in the bank at `index` (its `reference/question-index.json`) and in `mine`.
 /// A bank that cannot be read is an error; a missing one is just My Questions.
-pub fn load(index: Option<&Path>, mine: Vec<Mine>) -> Result<Vec<Entry>, String> {
+pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks) -> Result<Vec<Entry>, String> {
     let mut entries: Vec<Entry> = mine.into_iter().filter_map(|saved| {
         let question = super::MomQuestion::parse(&saved.source);
         if question.qtext.trim().is_empty() { return None; }
@@ -240,7 +313,9 @@ pub fn load(index: Option<&Path>, mine: Vec<Mine>) -> Result<Vec<Entry>, String>
         let usage = Usage { books: BTreeSet::from(["My Questions".to_owned()]), ..Usage::default() };
         let status = status_of(auto_graded_kind(&kind), saved.passed, !saved.needs_check);
         let reusable = valid_reuse_question(&question);
-        Some(Entry::new(title, String::new(), saved.source, None, "My Questions".into(), kind, status, usage, true, reusable))
+        let mut entry = Entry::new(title, String::new(), saved.source, None, "My Questions".into(), kind, status, usage, true, reusable);
+        entry.key = check_key("mine", &entry.source);
+        Some(entry)
     }).collect();
     if let Some(index) = index {
         let (root, questions, rows) = read_question_index(index)?;
@@ -266,7 +341,16 @@ pub fn load(index: Option<&Path>, mine: Vec<Mine>) -> Result<Vec<Entry>, String>
                 _ => status_of(auto_graded_kind(&kind), true, false),
             };
             let reusable = auto_graded_kind(&row.qtype) && valid_reuse_question(&question);
-            entries.push(Entry::new(title, section, source, Some(row.path.clone()), topic_of(&row.path), kind, status, used, false, reusable));
+            let key = check_key(&row.path.to_string_lossy(), &source);
+            let mut entry = Entry::new(title, section, source, Some(row.path.clone()), topic_of(&row.path), kind, status, used, false, reusable);
+            // The bank says "ok" and means it; for the rest, a self-test run here is newer than the index.
+            if row.health != "ok" && entry.status != Status::NotAutoGraded && let Some(check) = checks.get(&key) {
+                entry.status = if check.pass { Status::Ready } else { Status::Broken };
+                entry.problem = check.problem.clone();
+                entry.checked_here = true;
+            }
+            entry.key = key;
+            entries.push(entry);
         }
     }
     entries.sort_by_cached_key(|entry| entry.title.to_lowercase());
@@ -316,7 +400,7 @@ mod tests {
     #[test]
     fn a_question_knows_its_books_levels_uses_and_section() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
         let sets = entry(&entries, "Subsets of a set");
         assert_eq!(sets.books, ["Applied Finite Math", "Introduction to Stats"]);
         assert_eq!(sets.levels, ["College"]);
@@ -332,7 +416,7 @@ mod tests {
     #[test]
     fn integrated_math_files_get_a_chapter_the_course_and_a_level() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
         let first = entry(&entries, "Substituting values");
         assert_eq!(first.topic, "Integrated Math 1, chapter 1");
         assert_eq!(first.books, ["Integrated Math 1"]);
@@ -342,9 +426,30 @@ mod tests {
     }
 
     #[test]
+    fn a_self_test_here_settles_a_question_the_bank_never_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = bank(dir.path());
+        let place = "questions/im1/1-10-substituting-values.php";
+        let source = std::fs::read_to_string(dir.path().join(place)).unwrap();
+        let mut checks = Checks::new();
+        checks.insert(check_key(place, &source), Check { pass: false, problem: Some("part 1: no answer box".into()) });
+        let entries = load(Some(&index), Vec::new(), &checks).unwrap();
+        let first = entry(&entries, "Substituting values");
+        assert_eq!((first.status, first.problem.as_deref(), first.checked_here), (Status::Broken, Some("part 1: no answer box"), true));
+        assert_eq!(unchecked(&entries).len(), 1, "only the broken one the bank marked, not looked at again here");
+        // Edited code is a different question: its old result no longer applies.
+        std::fs::write(dir.path().join(place), format!("{source}\n// edited\n")).unwrap();
+        let entries = load(Some(&index), Vec::new(), &checks).unwrap();
+        assert_eq!(entry(&entries, "Substituting values").status, Status::NeedsCheck);
+        // The bank's own "ok" is not overruled.
+        checks.insert(check_key("questions/im1/adding-terms.php", &std::fs::read_to_string(dir.path().join("questions/im1/adding-terms.php")).unwrap()), Check { pass: false, problem: None });
+        assert_eq!(entry(&load(Some(&index), Vec::new(), &checks).unwrap(), "Adding terms").status, Status::Ready);
+    }
+
+    #[test]
     fn essays_are_not_auto_graded_and_a_missing_file_is_left_out() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
         assert_eq!(entry(&entries, "Explain").status, Status::NotAutoGraded);
         assert!(entries.iter().all(|entry| entry.title != "No file"));
         assert_eq!(entries.len(), 5);
@@ -357,7 +462,7 @@ mod tests {
             Mine { source: question("Half done", "number"), passed: false, needs_check: false },
             Mine { source: String::new(), passed: true, needs_check: false },
         ];
-        let entries = load(None, mine).unwrap();
+        let entries = load(None, mine, &Checks::new()).unwrap();
         assert_eq!(entries.len(), 2, "an empty one is left out");
         let slope = entry(&entries, "Slope from two points");
         assert!(slope.mine && slope.path.is_none());
@@ -368,7 +473,7 @@ mod tests {
     #[test]
     fn filters_combine_and_search_reads_every_field() {
         let dir = tempfile::tempdir().unwrap();
-        let entries = load(Some(&bank(dir.path())), Vec::new()).unwrap();
+        let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
         let find = |filter: Filter| entries.iter().filter(|entry| filter.matches(entry)).map(|entry| entry.title.as_str()).collect::<Vec<_>>();
         assert_eq!(find(Filter { level: "College".into(), ..Filter::default() }), ["Subsets of a set"]);
         assert_eq!(find(Filter { used: "Homework".into(), book: "Integrated Math 1".into(), ..Filter::default() }), ["Adding terms"]);
@@ -385,7 +490,7 @@ mod tests {
     fn the_real_bank_loads() {
         let index = super::super::ebook::steve_index().expect("steve-desktop beside this repo");
         let started = std::time::Instant::now();
-        let entries = load(Some(&index), Vec::new()).unwrap();
+        let entries = load(Some(&index), Vec::new(), &load_checks()).unwrap();
         println!("{} questions in {:?}", entries.len(), started.elapsed());
         for (name, values) in [
             ("books", options(&entries, |e| e.books.iter().map(String::as_str).collect())),
@@ -402,10 +507,34 @@ mod tests {
         println!("no book: {}, no level: {}", entries.iter().filter(|e| e.books.is_empty()).count(), entries.iter().filter(|e| e.levels.is_empty()).count());
     }
 
+    /// Runs the self-test over the real bank's unchecked questions and keeps the results in the real
+    /// store, the same as the Library page's button. Only when asked for: `-- --ignored check_the_real_bank`.
+    #[test]
+    #[ignore]
+    fn check_the_real_bank() {
+        let index = super::super::ebook::steve_index().expect("steve-desktop beside this repo");
+        let entries = load(Some(&index), Vec::new(), &load_checks()).unwrap();
+        let waiting = unchecked(&entries);
+        println!("{} waiting", waiting.len());
+        let items: Vec<(String, String)> = waiting.iter().map(|entry| (entry.key.clone(), entry.source.clone())).collect();
+        let done = AtomicUsize::new(0);
+        let mut checks = load_checks();
+        let started = std::time::Instant::now();
+        run_checks(items, "local", &done, &|| false, &mut checks).unwrap();
+        println!("checked {} in {:?}", done.load(Ordering::Relaxed), started.elapsed());
+        let after = load(Some(&index), Vec::new(), &load_checks()).unwrap();
+        for status in ["Ready", "Needs check", "Broken", "Not auto-graded"] {
+            println!("{status}: {}", after.iter().filter(|entry| entry.status.label() == status).count());
+        }
+        for entry in after.iter().filter(|entry| entry.checked_here && entry.status == Status::Broken).take(5) {
+            println!("broken: {} | {}", entry.title, entry.problem.as_deref().unwrap_or("?"));
+        }
+    }
+
     #[test]
     fn options_count_the_way_a_person_does() {
         let dir = tempfile::tempdir().unwrap();
-        let mut entries = load(Some(&bank(dir.path())), Vec::new()).unwrap();
+        let mut entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new()).unwrap();
         for (i, chapter) in ["Chapter 10", "Chapter 2", "Chapter 1"].iter().enumerate() { entries[i].topic = (*chapter).into(); }
         let topics = options(&entries[..3], |entry| vec![entry.topic.as_str()]);
         assert_eq!(topics, ["Chapter 1", "Chapter 2", "Chapter 10"]);
