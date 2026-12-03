@@ -141,13 +141,18 @@ fn kind_label(kind: &str) -> Option<&'static str> {
     })
 }
 
-/// Level of a book or track. Only what the bank says is used: a college or high-school track, and
-/// the Integrated Math courses. A book with neither has no level rather than a guess.
+/// Level of a book or track, from what the bank and MyOpenMath say (read 2026-12-03):
+/// - a college or high-school track in the bank, and the Integrated Math courses (period classes);
+/// - Applied Finite Math: a weeks 1 to 13 course in the Butte College Canvas, college;
+/// - Intro to Stats from bookSHelf: the current Intro to Stats classes are numbered by period, high school.
+///
+/// A book not named here has no level rather than a guess; the teacher sets those on the page.
 fn level_of(slug: &str, track: &str) -> Option<&'static str> {
     match track {
         "college" => Some("College"),
         "high-school" => Some("High school"),
-        _ if slug.starts_with("integrated-math") => Some("High school"),
+        _ if slug.starts_with("integrated-math") || slug == "introduction-to-stats-sh" => Some("High school"),
+        _ if slug == "applied-finite-math" => Some("College"),
         _ => None,
     }
 }

@@ -486,6 +486,35 @@ pub fn steve_index() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+const BANK_CHOICE: &str = "mom/bank.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct BankChoice {
+    index: Option<PathBuf>,
+}
+
+/// The question index to use: the one the teacher chose, else the S.T.E.V.E. bank beside this source.
+pub fn bank_index() -> Option<PathBuf> {
+    let chosen = crate::store::load_json::<BankChoice>(BANK_CHOICE).and_then(|choice| choice.index);
+    chosen.filter(|path| path.is_file()).or_else(steve_index)
+}
+
+/// `question-index.json` for what the teacher picked: the index itself, or the bank folder, the
+/// `mom-content` folder or the S.T.E.V.E. folder that holds it.
+pub fn find_index(picked: &Path) -> Option<PathBuf> {
+    if picked.is_file() { return (picked.extension().is_some_and(|ext| ext == "json")).then(|| picked.to_owned()); }
+    ["reference/question-index.json", "mom-content/reference/question-index.json", "steve-desktop/mom-content/reference/question-index.json"]
+        .iter().map(|rel| picked.join(rel)).find(|path| path.is_file())
+}
+
+/// Remember the bank the teacher picked. Err says why it can't be used.
+pub fn choose_bank(picked: &Path) -> Result<PathBuf, String> {
+    let index = find_index(picked).ok_or("That folder has no question bank in it. Pick the folder that holds reference/question-index.json (S.T.E.V.E.'s mom-content).")?;
+    read_question_index(&index)?;
+    crate::store::save_json(BANK_CHOICE, &BankChoice { index: Some(index.clone()) })?;
+    Ok(index)
+}
+
 pub fn reuse_candidates(index: Option<&Path>, brief: &str, chapter: &str, mut saved: Vec<Candidate>) -> Result<Vec<Candidate>, String> {
     let focus = topic_words(brief);
     let content = topic_words(chapter);
@@ -750,6 +779,19 @@ fn extract_goals(html: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picked_folder_or_file_finds_the_question_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("steve-desktop/mom-content/reference/question-index.json");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, "[]").unwrap();
+        assert_eq!(find_index(&index), Some(index.clone()), "the file itself");
+        assert_eq!(find_index(dir.path()), Some(index.clone()), "the folder above everything");
+        assert_eq!(find_index(&dir.path().join("steve-desktop/mom-content")), Some(index.clone()), "mom-content");
+        assert_eq!(find_index(&dir.path().join("steve-desktop/mom-content/reference")), None, "a folder without one inside");
+        assert_eq!(find_index(&dir.path().join("steve-desktop/mom-content/questions")), None);
+    }
+
     use super::*;
 
     #[test]

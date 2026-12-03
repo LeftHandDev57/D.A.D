@@ -34,6 +34,7 @@ pub struct Page {
     /// The teacher's level for a book, over what the bank says.
     levels: Option<HashMap<String, String>>,
     levels_open: bool,
+    bank_note: Option<String>,
 }
 
 impl Page {
@@ -108,6 +109,23 @@ pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, min
     pageshell::title(ui, "", "Question Library",
         "Every question in your bank and in My Questions. Filter by book, topic, type, level, where it is used or whether it is ready.");
     ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        match &index {
+            Some(path) => {
+                let place = path.parent().and_then(std::path::Path::parent).unwrap_or(path);
+                ui.label(theme::muted(format!("Question bank: {}", place.display())).size(12.5));
+            }
+            None => { ui.label(theme::muted("No question bank found, so only My Questions is here.").size(12.5)); }
+        }
+        if kit::link(ui, "Choose question bank", false).clicked() && let Some(folder) = crate::platform::pick_folder() {
+            match crate::mom::ebook::choose_bank(&folder) {
+                Ok(_) => { page.bank_note = None; page.leave(); }
+                Err(error) => page.bank_note = Some(error),
+            }
+        }
+    });
+    if let Some(note) = &page.bank_note { ui.colored_label(theme::red(), note); }
+    ui.add_space(8.0);
     if page.levels.is_none() { page.levels = Some(crate::store::load_json(LEVELS).unwrap_or_default()); }
     page.collect();
     if page.entries.is_none() && page.loading.is_none() { page.start(ui.ctx(), index.clone(), mine()); }
@@ -117,7 +135,7 @@ pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, min
         // Taken out while drawn, so the rows can change the page's filter and preview.
         let taken = page.entries.take();
         match &taken {
-            Some(Ok(entries)) => save_levels = body(ui, page, entries, index.is_some()),
+            Some(Ok(entries)) => save_levels = body(ui, page, entries),
             Some(Err(error)) => { ui.colored_label(theme::red(), error); }
             None => {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(theme::muted("Reading the bank…")); });
@@ -136,11 +154,8 @@ pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, min
 }
 
 /// The filters, the count and the rows. Returns whether a book's level changed.
-fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry], has_bank: bool) -> bool {
+fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry]) -> bool {
     let mut save_levels = false;
-    if !has_bank {
-        ui.add(egui::Label::new(theme::muted("The S.T.E.V.E. question bank wasn't found, so only My Questions is here.").size(12.5)).wrap());
-    }
     ui.add(egui::TextEdit::singleline(&mut page.filter.query).hint_text("Search by title, section, topic or book").desired_width(f32::INFINITY));
     let mut filter = page.filter.clone();
     ui.horizontal_wrapped(|ui| {

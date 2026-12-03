@@ -1077,8 +1077,6 @@ struct State {
     #[cfg(not(target_arch = "wasm32"))]
     ebook_lessons: Vec<crate::mom::ebook::CpmLesson>,
     #[cfg(not(target_arch = "wasm32"))]
-    ebook_index: Option<std::path::PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
     proposal_bank_picker: Option<ProposalBankPicker>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_reuse_count: Option<usize>,
@@ -2321,7 +2319,7 @@ fn library_page(ui: &mut Ui, st: &mut State) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use crate::libraryui::Act;
-        let index = st.ebook_index.clone().or_else(crate::mom::ebook::steve_index);
+        let index = crate::mom::ebook::bank_index();
         let mine = || st.library.questions.iter().map(|saved| crate::mom::library::Mine { source: saved.src.clone(), passed: saved.passed, needs_check: saved.needs_check }).collect();
         let act = crate::libraryui::show(ui, &mut st.library_page, index, mine);
         match act {
@@ -2760,7 +2758,7 @@ fn plan_ebook_assignment(
     let count = st.ebook_question_count.unwrap_or(10);
     let instructions = format!("{brief}\n{}", st.ebook_instructions);
     let reuse_target = st.ebook_reuse_count.unwrap_or(count / 2).min(count);
-    let index = (reuse_target > 0).then(|| st.ebook_index.clone().or_else(ebook::steve_index)).flatten();
+    let index = (reuse_target > 0).then(|| ebook::bank_index()).flatten();
     let saved = if reuse_target == 0 { Vec::new() } else {
         st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
             .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect()
@@ -2799,14 +2797,14 @@ fn ebook_plan_options(ui: &mut Ui, st: &mut State) {
         ui.label(theme::strong(format!("{} new · {reuse} reused", count - reuse)));
     });
     if reuse > 0 {
-        let has_index = st.ebook_index.is_some() || crate::mom::ebook::steve_index().is_some();
+        let has_index = crate::mom::ebook::bank_index().is_some();
         ui.horizontal_wrapped(|ui| {
             let text = if has_index { "S.T.E.V.E. bank and My Questions" } else { "My Questions" };
             ui.label(theme::muted(format!("Reuse from {text} when suitable.")));
-            if ui.link("Choose question index").clicked()
-                && let Some(index) = crate::platform::pick_files("S.T.E.V.E. question index", &["json"]).and_then(|paths| paths.into_iter().next())
+            if ui.link("Choose question bank").clicked()
+                && let Some(folder) = crate::platform::pick_folder()
             {
-                st.ebook_index = Some(index);
+                st.note = crate::mom::ebook::choose_bank(&folder).err();
             }
         });
     }
@@ -2818,7 +2816,7 @@ fn load_proposal_bank(st: &State) -> Result<Vec<crate::mom::ebook::BankQuestion>
     use crate::mom::ebook;
     let saved = st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
         .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect();
-    let index = st.ebook_index.clone().or_else(ebook::steve_index);
+    let index = ebook::bank_index();
     ebook::proposal_bank(index.as_deref(), saved)
 }
 
