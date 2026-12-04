@@ -507,6 +507,14 @@ impl App {
                 raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
             }
             "move" => raw.events.push(egui::Event::PointerMoved(pt(arg))),
+            // scroll:x,y,dy = the wheel turned dy points over (x, y); a negative dy scrolls down.
+            "scroll" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+                if let [x, y, dy] = v[..] {
+                    raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+                    raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, modifiers: mods });
+                }
+            }
             // A real pointer click: hover first, press 10 frames later, release 10 after that
             // (a one-frame "click" teleports the pointer, which no mouse does).
             "tap" => {

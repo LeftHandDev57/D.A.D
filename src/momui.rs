@@ -1020,6 +1020,8 @@ struct TestPick {
     kind: Option<crate::mom::testrequest::Kind>,
     book: Option<&'static str>,
     chapter: Option<u32>,
+    /// The teacher's own test type picked in the Test list, by name.
+    my: Option<String>,
 }
 
 #[derive(Default)]
@@ -1095,6 +1097,16 @@ struct State {
     test_pick: TestPick,
     #[cfg(not(target_arch = "wasm32"))]
     test_reuse: Option<usize>,
+    /// The teacher's saved test types, read from disk when the Test strip is first drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    test_types: Option<crate::mom::testtypes::TestTypes>,
+    /// The points and class the strip shows; a saved test type fills them.
+    #[cfg(not(target_arch = "wasm32"))]
+    test_draft: crate::mom::testtypes::TestType,
+    #[cfg(not(target_arch = "wasm32"))]
+    test_save_name: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    test_note: Option<String>,
     tool_page: Option<Destination>,
     question_files: Vec<PickedFile>,
     import_source: String,
@@ -4464,7 +4476,7 @@ impl ComposeAction {
             Self::Plan => format!("Plan {count} Questions"),
             Self::Read => if st.worksheet_files.len() == 1 { "Read It and Plan".into() } else { format!("Read {} Files and Plan", st.worksheet_files.len()) },
             Self::Book => "Find the Section".into(),
-            Self::Test => format!("Plan {}", crate::mom::testrequest::title(st.test_pick.kind, st.test_pick.chapter)),
+            Self::Test => format!("Plan {}", crate::mom::testrequest::title_for(st.test_pick.my.as_deref(), st.test_pick.kind, st.test_pick.chapter)),
             Self::Cpm => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(section) = crate::mom::ebook::cpm_section(&st.form.topic_text) { return format!("Plan From Section {section}"); }
@@ -4736,17 +4748,28 @@ fn test_strip(ui: &mut Ui, st: &mut State, count: usize) {
     // Re-read the sentence when it changes; a list the teacher set stays until the words change.
     if st.test_pick.from != st.form.topic_text {
         let ask = testrequest::parse(&st.form.topic_text).unwrap_or_default();
-        st.test_pick = TestPick { from: st.form.topic_text.clone(), kind: ask.kind, book: ask.book, chapter: ask.chapter };
+        st.test_pick = TestPick { from: st.form.topic_text.clone(), kind: ask.kind, book: ask.book, chapter: ask.chapter, my: None };
     }
     ui.add_space(8.0);
+    // The teacher's own test types follow the built-in kinds in the Test list.
+    let mine = st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load).types.clone();
+    let mut applied = None;
     ui.horizontal_wrapped(|ui| {
         let pick = &mut st.test_pick;
         field_label(ui, "Test");
-        let kinds: Vec<&str> = std::iter::once("Choose").chain(Kind::ALL.iter().map(|kind| kind.label())).collect();
-        let mut at = pick.kind.and_then(|kind| Kind::ALL.iter().position(|k| *k == kind)).map_or(0, |i| i + 1);
+        let own_at = Kind::ALL.len() + 1;
+        let kinds: Vec<&str> = std::iter::once("Choose").chain(Kind::ALL.iter().map(|kind| kind.label()))
+            .chain(mine.iter().map(|ty| ty.name.as_str())).collect();
+        let mut at = match &pick.my {
+            Some(name) => mine.iter().position(|ty| ty.name == *name).map_or(0, |i| own_at + i),
+            None => pick.kind.and_then(|kind| Kind::ALL.iter().position(|k| *k == kind)).map_or(0, |i| i + 1),
+        };
         let before = ui.cursor().min;
-        if dropdown(ui, "test_kind", &kinds, &mut at, 150.0) { pick.kind = at.checked_sub(1).map(|i| Kind::ALL[i]); }
-        let rect = egui::Rect::from_min_size(before, egui::vec2(150.0, 28.0));
+        if dropdown_grouped(ui, "test_kind", &kinds, &mut at, 190.0, &if mine.is_empty() { vec![] } else { vec![(own_at, "My test types")] }) {
+            if at >= own_at { applied = mine.get(at - own_at).cloned(); }
+            else { pick.kind = at.checked_sub(1).map(|i| Kind::ALL[i]); pick.my = None; }
+        }
+        let rect = egui::Rect::from_min_size(before, egui::vec2(190.0, 28.0));
         if pick.kind.is_none() { crate::kit::attention_ring(ui, &ui.interact(rect, ui.id().with("kind_ring"), egui::Sense::hover())); }
         ui.add_space(8.0);
         field_label(ui, "Book");
@@ -4766,6 +4789,17 @@ fn test_strip(ui: &mut Ui, st: &mut State, count: usize) {
         let rect = egui::Rect::from_min_size(before, egui::vec2(100.0, 28.0));
         if pick.chapter.is_none() { crate::kit::attention_ring(ui, &ui.interact(rect, ui.id().with("chapter_ring"), egui::Sense::hover())); }
     });
+    if let Some(ty) = applied {
+        st.test_pick.kind = ty.kind;
+        st.test_pick.my = Some(ty.name.clone());
+        if let Some(book) = &ty.book { st.test_pick.book = testrequest::BOOKS.iter().find(|(title, _)| title == book).map(|(title, _)| *title); }
+        st.compose_count = Some(ty.count);
+        st.test_reuse = Some(ty.saved);
+        if let Some((id, _)) = &ty.class { st.poster.use_class(*id); }
+        st.test_save_name.clone_from(&ty.name);
+        st.test_note = None;
+        st.test_draft = ty;
+    }
     // Saved or new: the same slider the book plan has. A test starts as saved as it can be.
     let mut reuse = st.test_reuse.unwrap_or(count).min(count);
     ui.horizontal_wrapped(|ui| {
@@ -4778,7 +4812,75 @@ fn test_strip(ui: &mut Ui, st: &mut State, count: usize) {
         ui.label(theme::strong(format!("{} new · {reuse} saved", count - reuse)));
     });
     ui.add(egui::Label::new(theme::muted("Saved questions come from the Library, for this chapter, and are only ones D.A.D can mark by itself.").size(12.0)).wrap());
+    test_points_row(ui, st, count);
+    test_save_row(ui, st, count, reuse);
     if let Some(reason) = test_missing(st) { crate::kit::gated_hint(ui, reason); }
+}
+
+/// A number the teacher may leave empty: shows "none" at zero.
+#[cfg(not(target_arch = "wasm32"))]
+fn points_field(ui: &mut Ui, value: &mut Option<f32>, hint: &str) -> bool {
+    let mut n = value.unwrap_or(0.0);
+    let changed = ui.add_sized([64.0, 26.0], egui::DragValue::new(&mut n).range(0.0..=1000.0).speed(0.25).max_decimals(2)
+        .custom_formatter(|v, _| if v <= 0.0 { "none".into() } else { format!("{v}") })).on_hover_text(hint).changed();
+    if changed { *value = (n > 0.0).then_some(n); }
+    changed
+}
+
+/// What each question and the whole test are worth, and the class it goes into.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_points_row(ui: &mut Ui, st: &mut State, count: usize) {
+    use crate::mom::testtypes::points_text;
+    ui.horizontal_wrapped(|ui| {
+        field_label(ui, "Points each");
+        if points_field(ui, &mut st.test_draft.points_each, "What each question is worth. Leave it at none to keep MyOpenMath's own.") { st.test_draft.total_points = None; }
+        ui.label("or whole test");
+        if points_field(ui, &mut st.test_draft.total_points, "What the whole test is worth. Each question gets an equal share.") { st.test_draft.points_each = None; }
+        if let Some(points) = st.test_draft.points(count) {
+            ui.label(theme::strong(format!("{count} questions · {} each · {} in all", points_text(points.each), points_text(points.total))));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        field_label(ui, "Class");
+        // The class picked now, else the one a saved test type remembers (MyOpenMath's list is read later).
+        match st.poster.class().or_else(|| st.test_draft.class.clone()) {
+            Some((_, name)) => { ui.label(theme::strong(name)); }
+            None => { ui.label(theme::muted("Chosen when you add it to MyOpenMath")); }
+        }
+    });
+}
+
+/// Keeps what the strip shows as one of the teacher's own test types, or removes the one picked.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_save_row(ui: &mut Ui, st: &mut State, count: usize, reuse: usize) {
+    use crate::mom::testtypes::TestType;
+    egui::CollapsingHeader::new(theme::muted("Save these settings as my own test type").size(12.0)).id_salt("test_save").show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "Name");
+            ui.add(egui::TextEdit::singleline(&mut st.test_save_name).hint_text("Friday quiz").desired_width(200.0));
+            if ui.button("Save").on_hover_text("Keep the kind, book, number of questions, saved/new mix, points and class").clicked() {
+                let ty = TestType {
+                    name: st.test_save_name.clone(), kind: st.test_pick.kind, book: st.test_pick.book.map(str::to_owned),
+                    count, saved: reuse, points_each: st.test_draft.points_each, total_points: st.test_draft.total_points,
+                    class: st.poster.class().or_else(|| st.test_draft.class.clone()),
+                };
+                let types = st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load);
+                st.test_note = Some(match types.put(ty).and_then(|()| types.save()) {
+                    Ok(()) => { st.test_pick.my = Some(st.test_save_name.trim().to_owned()); format!("Saved “{}”. It is in the Test list now.", st.test_save_name.trim()) }
+                    Err(error) => error,
+                });
+            }
+            if let Some(name) = st.test_pick.my.clone() {
+                if ui.button("Delete").on_hover_text(format!("Remove “{name}” from the Test list")).clicked() {
+                    let types = st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load);
+                    types.remove(&name);
+                    st.test_note = Some(match types.save() { Ok(()) => format!("Removed “{name}”."), Err(error) => error });
+                    st.test_pick.my = None;
+                }
+            }
+        });
+        if let Some(note) = &st.test_note { ui.add(egui::Label::new(theme::muted(note.as_str()).size(12.0)).wrap()); }
+    });
 }
 
 /// Plans a test from the chapter's saved questions: the same checklist a book section makes, with
@@ -4787,7 +4889,7 @@ fn test_strip(ui: &mut Ui, st: &mut State, count: usize) {
 fn plan_test(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, count: usize) {
     use crate::mom::{ebook, testrequest};
     let TestPick { kind, book: Some(book), chapter: Some(chapter), .. } = st.test_pick.clone() else { return };
-    let title = testrequest::title(kind, Some(chapter));
+    let title = testrequest::title_for(st.test_pick.my.as_deref(), kind, Some(chapter));
     let reuse_target = st.test_reuse.unwrap_or(count).min(count);
     let index = ebook::bank_index();
     let saved: Vec<_> = st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
@@ -7476,6 +7578,25 @@ mod autoadd {
 
     impl Poster {
         pub(super) fn clear_result(&mut self) { self.result = None; }
+
+        /// The class picked in the transfer card, by id and the name the teacher sees.
+        pub(super) fn class(&mut self) -> Option<(u64, String)> {
+            self.load();
+            let id = self.prefs.course?;
+            self.courses.iter().find(|course| course.id == id).map(|course| (id, course.name.clone()))
+        }
+
+        /// Chooses a class the way the transfer card's own list does.
+        pub(super) fn use_class(&mut self, id: u64) {
+            self.load();
+            if self.prefs.course == Some(id) { return; }
+            self.prefs.course = Some(id);
+            self.prefs.assessment = None;
+            self.assessments.clear();
+            self.assessments_error = None;
+            self.result = None;
+            let _ = crate::store::save_json(PREFS, &self.prefs);
+        }
 
         /// The saved picks and place names. The finish needs them without the step-3 card having
         /// been drawn (a published question opened after a restart shows only the finish).

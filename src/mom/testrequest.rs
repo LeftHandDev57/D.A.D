@@ -2,7 +2,7 @@
 //! teacher's sentence names. What the sentence does not say stays empty; nothing is guessed.
 
 /// The kinds of assignment a book holds, named as the bank names them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind { Homework, Practice, Group, Individual, Lab }
 
 impl Kind {
@@ -92,10 +92,13 @@ fn chapter_of(words: &[String]) -> Option<u32> {
 }
 
 /// What the finished test is called until the teacher renames it: "Chapter 5 Group Test".
-pub fn title(kind: Option<Kind>, chapter: Option<u32>) -> String {
-    let kind = match kind { Some(Kind::Homework) => "Homework", Some(Kind::Practice) => "Practice Test", Some(Kind::Group) => "Group Test",
-        Some(Kind::Individual) => "Individual Test", Some(Kind::Lab) => "Lab", None => "Test" };
-    match chapter { Some(chapter) => format!("Chapter {chapter} {kind}"), None => kind.to_owned() }
+pub fn title(kind: Option<Kind>, chapter: Option<u32>) -> String { title_for(None, kind, chapter) }
+
+/// [`title`], named by the teacher's own test type when one is picked: "Chapter 5 Friday quiz".
+pub fn title_for(own: Option<&str>, kind: Option<Kind>, chapter: Option<u32>) -> String {
+    let kind = own.map(str::to_owned).unwrap_or_else(|| match kind { Some(Kind::Homework) => "Homework", Some(Kind::Practice) => "Practice Test", Some(Kind::Group) => "Group Test",
+        Some(Kind::Individual) => "Individual Test", Some(Kind::Lab) => "Lab", None => "Test" }.to_owned());
+    match chapter { Some(chapter) => format!("Chapter {chapter} {kind}"), None => kind }
 }
 
 #[cfg(test)]
@@ -135,5 +138,6 @@ mod tests {
         assert_eq!(title(Some(Kind::Group), Some(5)), "Chapter 5 Group Test");
         assert_eq!(title(None, Some(5)), "Chapter 5 Test");
         assert_eq!(title(Some(Kind::Individual), None), "Individual Test");
+        assert_eq!(title_for(Some("Friday quiz"), Some(Kind::Individual), Some(5)), "Chapter 5 Friday quiz");
     }
 }
