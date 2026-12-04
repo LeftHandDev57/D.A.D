@@ -840,7 +840,7 @@ mod tests {
         crate::store::init(Box::new(crate::store::FsBackend::from_env()));
         let index = super::super::ebook::steve_index().expect("steve-desktop beside this repo");
         for chapter in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
-            let pool = super::super::ebook::chapter_pool(Some(&index), Vec::new(), "Integrated Math 1", chapter, Some(super::super::testrequest::Kind::Group)).unwrap();
+            let pool = super::super::ebook::chapter_pool(Some(&index), Vec::new(), "Integrated Math 1", chapter, Some(super::super::testrequest::Kind::Group), &[]).unwrap();
             println!("chapter {chapter}: {} reusable, {} shown to the AI, {} lessons: {}", pool.available, pool.candidates.len(), pool.lessons.len(), pool.lessons.iter().take(4).cloned().collect::<Vec<_>>().join(" | "));
         }
     }

@@ -644,3 +644,13 @@ A **Library** item joins the dock between Share and Figures: the owner chose a d
 - The loader is `mom/library.rs`; `ebook::proposal_bank` (the worksheet picker) is now this list with its reuse rule on top, so both agree on books. Rows load on a background thread; only visible rows are drawn.
 - Not included: the roughly 2,900 assignment slots that are MyOpenMath ids with no file in the bank. Questions that were never checked (717) show as "Needs check"; nothing runs the checker on them yet.
 - Not graded by the council.
+
+### Make a test, first-time-teacher pass (2026-12-04, `t3/intuitive-test-draft-flow`)
+
+Opus 5.5 and GPT-6.2 Sol (both high) graded how intuitive the make-a-test flow is for a non-technical teacher: round 0 4.6 / 3.5, round 1 6.6 / 6.4, round 2 7.6 / 7.6, round 3 8.2 / 8.0. Locked from here:
+- A typed test opens one "Your test" screen under the box: Test, Book and Chapter, collapsible Sections of the chapter, the number of questions with the saved/new track, the class, and the one "Make the Draft: Chapter 5 Group Test" button, all on the first screen at 1180×780. Points and "keep these settings as my own test type" are folded below it. The composer's own How many chips and Course level are hidden for a test.
+- The sentence only moves the list whose words changed; a hand pick stays. The reason the button is blocked names every empty list.
+- The slider is an aim ("Aim for 7 saved · 3 new"), defaulting to the chapter's saved questions for the ticked lessons; the draft says plainly how many saved questions it took.
+- The draft reads "Draft test · N questions", the step chip says Draft, "Change test settings" goes back with everything kept, and "Use a saved one" opens the picker on the test's book.
+
+Open: a "Put in my saved ones" button for a shortfall; sorting that picker to the chapter's pool; a check with the real AI.

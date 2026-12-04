@@ -89,6 +89,9 @@ pub struct ChapterPool {
     pub available: usize,
     /// The chapter's lessons, in order ("5.1 Working with Multi-Variable Equations").
     pub lessons: Vec<String>,
+    /// For each reusable question, the chapter's lessons it belongs to (empty when it names none),
+    /// before any lesson is left out. Lets a screen count what a choice of lessons leaves.
+    pub lesson_sets: Vec<Vec<String>>,
 }
 
 /// Most of the pool the AI is shown: more than this and the catalogue stops being readable.
@@ -96,7 +99,7 @@ const POOL_LIMIT: usize = 60;
 
 /// The auto-graded questions the Library holds for one chapter of one book, those already used in the
 /// same kind of test first. Free-response questions are not offered (the Library's rule).
-pub fn chapter_pool(index: Option<&Path>, saved: Vec<Candidate>, book: &str, chapter: u32, kind: Option<super::testrequest::Kind>) -> Result<ChapterPool, String> {
+pub fn chapter_pool(index: Option<&Path>, saved: Vec<Candidate>, book: &str, chapter: u32, kind: Option<super::testrequest::Kind>, off: &[String]) -> Result<ChapterPool, String> {
     let mine = saved.into_iter().map(|candidate| super::library::Mine { id: String::new(), source: candidate.source, passed: true, needs_check: false }).collect();
     let label = super::library::chapter_label(book, chapter);
     let used = kind.map(super::testrequest::Kind::used_label);
@@ -114,9 +117,14 @@ pub fn chapter_pool(index: Option<&Path>, saved: Vec<Candidate>, book: &str, cha
         entry.status != super::library::Status::Ready, entry.title.to_lowercase()));
     let mut seen = std::collections::HashSet::new();
     entries.retain(|entry| seen.insert(entry.source.clone()));
+    // A question is held by lessons of other chapters too; only this chapter's own count here.
+    let own = |entry: &super::library::Entry| -> Vec<String> { entry.lessons.iter().filter(|lesson| lesson.starts_with(&format!("{chapter}."))).cloned().collect() };
+    let lesson_sets: Vec<Vec<String>> = entries.iter().map(own).collect();
+    // Lessons the teacher left out take their questions with them.
+    entries.retain(|entry| { let lessons = own(entry); lessons.is_empty() || lessons.iter().any(|lesson| !off.contains(lesson)) });
     let available = entries.len();
     let candidates = entries.into_iter().take(POOL_LIMIT).map(|entry| Candidate { title: entry.title, source: entry.source }).collect();
-    Ok(ChapterPool { candidates, available, lessons })
+    Ok(ChapterPool { candidates, available, lessons, lesson_sets })
 }
 
 pub(super) fn valid_reuse_question(question: &super::MomQuestion) -> bool {
