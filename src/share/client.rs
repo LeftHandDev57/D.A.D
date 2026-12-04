@@ -655,8 +655,11 @@ impl Client {
             }
             i.account = named;
         }
-        if email.is_some() {
-            // (critic 77 I1) a sign-in here: the page shows this account
+        // (critic 77 I1) a sign-in here: the page shows this account. A password sign-in names its email; a LeftHandDev one
+        // names nobody, but like it (and unlike a refresh, which always carries `whose`) it is a sign-in. Without this, the
+        // page's own failed first look at who is signed in (which marks the session moved) left `me()` refused as "signed
+        // out" with no request sent, although the server had accepted the sign-in and set the cookie.
+        if email.is_some() || whose.is_none() {
             i.moved = false;
         }
         drop(i.access.take());

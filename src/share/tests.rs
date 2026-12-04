@@ -485,6 +485,31 @@ fn web_restore_without_a_cookie_is_quietly_signed_out() {
     assert_eq!(s.paths(), vec!["/auth/refresh"]);
 }
 
+#[test]
+fn web_lefthanddev_sign_in_after_the_pages_failed_first_look_shows_the_account() {
+    let (s, v) = (Server::default(), SharedVault::default());
+    let c = client(Mode::Web, &s, &v);
+    // The page's own first look at who is signed in finds no cookie. That ends the (empty) session and marks it moved,
+    // so no call goes out until someone signs in here.
+    assert_eq!(block_on(c.restore()), Err(ApiError::SignedOut));
+    assert!(c.moved());
+    // The LeftHandDev sign-in then succeeds on the server (answer and cookie).
+    s.with(|f| {
+        f.access = Some("at-lhd".into());
+        f.script.push_back((
+            "/auth/rauthy/complete".into(),
+            Ok(ok(200, json!({"access_token": "at-lhd", "token_type": "Bearer", "expires_in": 900, "user": {"id": UID, "trust": "teacher"}}))),
+        ));
+    });
+    block_on(c.sign_in_with_rauthy("code", "verifier", "nonce")).unwrap();
+    // It is a sign-in here, like a password one: the page's next call, the look-up of the account, must go out and be
+    // answered. (Before, it was refused as "signed out" without a request, and the page needed a reload.)
+    assert!(!c.moved());
+    let me = block_on(c.me()).expect("the account is shown, not 'signed out'");
+    assert_eq!(me.email, EMAIL);
+    assert_eq!(s.last("/me").header("Authorization"), Some("Bearer at-lhd"));
+}
+
 // ---- sign up, confirm -----------------------------------------------------------------
 
 #[test]
