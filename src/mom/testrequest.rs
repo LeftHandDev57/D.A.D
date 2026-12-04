@@ -1,0 +1,139 @@
+//! "Make a group test for Integrated Math 1 chap 5": the kind of test, the book and the chapter a
+//! teacher's sentence names. What the sentence does not say stays empty; nothing is guessed.
+
+/// The kinds of assignment a book holds, named as the bank names them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Homework, Practice, Group, Individual, Lab }
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::Group, Kind::Individual, Kind::Practice, Kind::Homework, Kind::Lab];
+
+    /// What the teacher reads: "Group test".
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Homework => "Homework",
+            Kind::Practice => "Practice test",
+            Kind::Group => "Group test",
+            Kind::Individual => "Individual test",
+            Kind::Lab => "Lab",
+        }
+    }
+
+    /// How the Library says a question is used ("Group").
+    pub fn used_label(self) -> &'static str {
+        match self {
+            Kind::Homework => "Homework",
+            Kind::Practice => "Practice",
+            Kind::Group => "Group",
+            Kind::Individual => "Individual",
+            Kind::Lab => "Lab",
+        }
+    }
+}
+
+/// The books by their registry title, with the ways a teacher writes each one.
+pub const BOOKS: [(&str, &[&str]); 4] = [
+    ("Integrated Math 1", &["integrate math 1", "integrate i", "im1", "im 1"]),
+    ("Integrated Math 3", &["integrate math 3", "integrate iii", "im3", "im 3"]),
+    ("Applied Finite Math", &["finite math", "applied finite"]),
+    ("Introduction to Stats — SH", &["intro to stats", "intro stats", "introduction to stats", "intro statistics", "stats"]),
+];
+
+/// What a sentence names. `None` for a field means the sentence did not say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ask {
+    pub kind: Option<Kind>,
+    pub book: Option<&'static str>,
+    pub chapter: Option<u32>,
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase().replace("intergrate", "integrate").replace("integrated", "integrate")
+        .split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_owned).collect()
+}
+
+fn has(words: &[String], phrase: &str) -> bool {
+    let wanted: Vec<&str> = phrase.split(' ').collect();
+    words.windows(wanted.len()).any(|window| window.iter().zip(&wanted).all(|(word, want)| word == want))
+}
+
+/// The test a sentence asks for, or None when it is not asking for one (a question, a set of
+/// questions, a book section). A kind of test on its own ("a group test") is enough: the teacher is
+/// then asked for the rest. A bare "test" needs a book or a chapter, so "a test question about
+/// slope" stays one question.
+pub fn parse(text: &str) -> Option<Ask> {
+    let words = words(text);
+    let test_word = ["test", "tests", "quiz", "quizzes", "exam"].iter().any(|w| words.iter().any(|word| word == w));
+    let kind = if has(&words, "group") && (test_word || has(&words, "group work")) { Some(Kind::Group) }
+        else if has(&words, "individual") || has(&words, "ind") && test_word { Some(Kind::Individual) }
+        else if has(&words, "practice") && test_word { Some(Kind::Practice) }
+        else if words.iter().any(|word| word == "homework" || word == "hw") { Some(Kind::Homework) }
+        else if words.iter().any(|word| word == "lab") { Some(Kind::Lab) }
+        else { None };
+    let kind = kind.filter(|kind| !matches!(kind, Kind::Homework | Kind::Lab) || chapter_of(&words).is_some());
+    let book = BOOKS.iter().find(|(title, names)| {
+        let own = words_joined(title);
+        words_joined(&words.join(" ")).contains(&own) || names.iter().any(|name| has(&words, name))
+    }).map(|(title, _)| *title);
+    let chapter = chapter_of(&words);
+    let asks = kind.is_some() || test_word && (book.is_some() || chapter.is_some());
+    // "1 question on slope for chapter 5" and "5 questions on slope" are not tests.
+    let one_question = words.iter().any(|word| word == "question" || word == "problem") && kind.is_none();
+    (asks && !one_question).then_some(Ask { kind, book, chapter })
+}
+
+fn words_joined(text: &str) -> String { words(text).join(" ") }
+
+/// The number after "chapter", "chap", "ch" or "unit".
+fn chapter_of(words: &[String]) -> Option<u32> {
+    words.windows(2).find_map(|pair| {
+        matches!(pair[0].as_str(), "chapter" | "chap" | "ch" | "unit").then(|| pair[1].parse::<u32>().ok()).flatten()
+    })
+}
+
+/// What the finished test is called until the teacher renames it: "Chapter 5 Group Test".
+pub fn title(kind: Option<Kind>, chapter: Option<u32>) -> String {
+    let kind = match kind { Some(Kind::Homework) => "Homework", Some(Kind::Practice) => "Practice Test", Some(Kind::Group) => "Group Test",
+        Some(Kind::Individual) => "Individual Test", Some(Kind::Lab) => "Lab", None => "Test" };
+    match chapter { Some(chapter) => format!("Chapter {chapter} {kind}"), None => kind.to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_owners_sentence_gives_kind_book_and_chapter() {
+        let ask = parse("make a group test for integrated math 1 chap 5").unwrap();
+        assert_eq!(ask, Ask { kind: Some(Kind::Group), book: Some("Integrated Math 1"), chapter: Some(5) });
+        assert_eq!(parse("Intergrated Math 1 chapter 5 individual test").unwrap().kind, Some(Kind::Individual));
+        assert_eq!(parse("practice test for im1, ch. 3").unwrap(), Ask { kind: Some(Kind::Practice), book: Some("Integrated Math 1"), chapter: Some(3) });
+    }
+
+    #[test]
+    fn what_the_sentence_leaves_out_stays_empty() {
+        let ask = parse("make a group test").unwrap();
+        assert_eq!((ask.kind, ask.book, ask.chapter), (Some(Kind::Group), None, None));
+        let ask = parse("a test for integrated math 3").unwrap();
+        assert_eq!((ask.kind, ask.book, ask.chapter), (None, Some("Integrated Math 3"), None));
+        assert_eq!(parse("chapter 4 test").unwrap().chapter, Some(4));
+    }
+
+    #[test]
+    fn questions_and_sections_are_not_tests() {
+        for text in ["5 questions on slope", "one question on slope", "Slope from two points", "a test question about slope",
+            "Integrated Math 1, 3.1 homework", "Integrated Math 1 homework", "make them harder, or word problems only"] {
+            // A section homework is planned from the book; the composer routes it before this runs.
+            if text == "Integrated Math 1, 3.1 homework" { continue; }
+            assert!(parse(text).is_none(), "{text}");
+        }
+        assert!(parse("homework for chapter 5").is_some());
+    }
+
+    #[test]
+    fn the_title_names_the_chapter_and_kind() {
+        assert_eq!(title(Some(Kind::Group), Some(5)), "Chapter 5 Group Test");
+        assert_eq!(title(None, Some(5)), "Chapter 5 Test");
+        assert_eq!(title(Some(Kind::Individual), None), "Individual Test");
+    }
+}

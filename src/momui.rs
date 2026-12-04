@@ -904,7 +904,7 @@ enum Outcome {
     #[cfg(not(target_arch = "wasm32"))]
     EbookGoals(Result<Vec<String>, String>),
     #[cfg(not(target_arch = "wasm32"))]
-    EbookPlan { result: Result<Vec<worksheet::SourceQuestion>, String>, reuse_target: usize },
+    EbookPlan { result: Result<Vec<worksheet::SourceQuestion>, String>, reuse_target: usize, note: Option<String> },
     #[cfg(not(target_arch = "wasm32"))]
     EbookLessons(Result<crate::mom::ebook::CpmDiscovery, String>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1012,6 +1012,16 @@ struct WorksheetBatch {
     failures: Vec<WorksheetFailure>,
 }
 
+/// What the three lists under the box say. They are filled from the sentence each time it changes,
+/// and the teacher can change any of them.
+#[derive(Default, Clone)]
+struct TestPick {
+    from: String,
+    kind: Option<crate::mom::testrequest::Kind>,
+    book: Option<&'static str>,
+    chapter: Option<u32>,
+}
+
 #[derive(Default)]
 struct State {
     inited: bool,
@@ -1080,6 +1090,11 @@ struct State {
     proposal_bank_picker: Option<ProposalBankPicker>,
     #[cfg(not(target_arch = "wasm32"))]
     ebook_reuse_count: Option<usize>,
+    /// The kind, book and chapter of a test asked for in the box, and how many questions to reuse.
+    #[cfg(not(target_arch = "wasm32"))]
+    test_pick: TestPick,
+    #[cfg(not(target_arch = "wasm32"))]
+    test_reuse: Option<usize>,
     tool_page: Option<Destination>,
     question_files: Vec<PickedFile>,
     import_source: String,
@@ -1731,15 +1746,16 @@ fn take(st: &mut State, outcome: Outcome) {
             Err(error) => st.error = Some(error),
         },
         #[cfg(not(target_arch = "wasm32"))]
-        Outcome::EbookPlan { result, reuse_target } => match result {
+        Outcome::EbookPlan { result, reuse_target, note } => match result {
             Ok(questions) => {
                 st.ebook_lessons.clear();
                 st.current = None;
                 st.preview_html = None;
                 let reused = questions.iter().filter(|question| question.reuse_source.is_some()).count();
-                let notes = if reused < reuse_target {
-                    vec![format!("Found {reused} suitable saved questions of the {reuse_target} requested. The remaining slots are proposed as new questions.")]
-                } else { Vec::new() };
+                let mut notes = note.into_iter().collect::<Vec<_>>();
+                if reused < reuse_target {
+                    notes.push(format!("Found {reused} suitable saved questions of the {reuse_target} requested. The remaining slots are proposed as new questions."));
+                }
                 take(st, Outcome::WorksheetRead { questions, notes, retry_files: Vec::new() });
             }
             Err(error) => {
@@ -2771,7 +2787,7 @@ fn plan_ebook_assignment(
             let candidates = ebook::reuse_candidates(index.as_deref(), &instructions, &chapter.text, saved)?;
             ebook::assignment(chapter, &cfg, count, reuse_target, &instructions, &candidates)
         });
-        finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target });
+        finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target, note: None });
     });
 }
 
@@ -3076,6 +3092,8 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
                 pageshell::heading(ui, &format!("Plan · {} questions", batch_pending_len(st)));
             });
             ui.add(egui::Label::new(theme::muted("Untick any you don't want, or edit a line. Nothing is written yet.").size(13.0)).wrap());
+            // What the plan found, where it is read before the list (not after it, below the fold).
+            for note in &notes { ui.add(egui::Label::new(theme::muted(note).size(12.5)).wrap()); }
         } else if writing {
             let done = run_done.min(writing_total);
             pageshell::heading(ui, &if writing_total == 1 { "Writing 1 question".to_string() } else { format!("Writing {writing_total} questions") });
@@ -3269,8 +3287,8 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
                 }
             });
         }
-        for note in &notes {
-            ui.add(egui::Label::new(theme::muted(note).size(12.5)).wrap());
+        if !planning {
+            for note in &notes { ui.add(egui::Label::new(theme::muted(note).size(12.5)).wrap()); }
         }
         ui.add_space(12.0);
         if planning {
@@ -4119,6 +4137,8 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             st.form.missing()
         } else if action == ComposeAction::Book && book_brief_empty(st) {
             Some(BOOK_HINT)
+        } else if action == ComposeAction::Test {
+            test_missing(st)
         } else {
             None
         };
@@ -4194,9 +4214,11 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
         });
         let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            let verb = match action { ComposeAction::Write => "writes it", ComposeAction::Plan => "plans the set", ComposeAction::Read => "reads the files", ComposeAction::Book | ComposeAction::Cpm | ComposeAction::Saved => "finds the section" };
+            let verb = match action { ComposeAction::Write => "writes it", ComposeAction::Plan => "plans the set", ComposeAction::Read => "reads the files", ComposeAction::Book | ComposeAction::Cpm | ComposeAction::Saved => "finds the section", ComposeAction::Test => "plans the test" };
             ui.label(theme::muted(format!("{shortcut} {verb}")).size(11.5));
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if action == ComposeAction::Test { test_strip(ui, st, count); }
         if attach {
             let mut offered: Vec<&str> = worksheet::EXTENSIONS.iter().chain(worksheet::IPHONE_PHOTOS).copied().collect();
             offered.dedup();
@@ -4263,6 +4285,8 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
                         begin_saved_book_section(st, ctx, brief, section);
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                ComposeAction::Test => plan_test(st, ctx, cfg, count),
                 #[cfg(not(target_arch = "wasm32"))]
                 ComposeAction::Book => find_book_section(st, ctx, cfg, count),
                 _ => {}
@@ -4428,6 +4452,9 @@ enum ComposeAction {
     Cpm,
     /// "Section 3.1.1 from the ebook" typed in the box: the section is found in the saved book.
     Saved,
+    /// "A group test for Integrated Math 1 chapter 5" typed in the box: planned from that chapter's
+    /// saved questions.
+    Test,
 }
 
 impl ComposeAction {
@@ -4437,6 +4464,7 @@ impl ComposeAction {
             Self::Plan => format!("Plan {count} Questions"),
             Self::Read => if st.worksheet_files.len() == 1 { "Read It and Plan".into() } else { format!("Read {} Files and Plan", st.worksheet_files.len()) },
             Self::Book => "Find the Section".into(),
+            Self::Test => format!("Plan {}", crate::mom::testrequest::title(st.test_pick.kind, st.test_pick.chapter)),
             Self::Cpm => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(section) = crate::mom::ebook::cpm_section(&st.form.topic_text) { return format!("Plan From Section {section}"); }
@@ -4469,6 +4497,8 @@ fn compose_action(st: &State, count: usize) -> ComposeAction {
         }
         // "Section 3.1.1 from the ebook": the book is the one saved, so there is no link to paste.
         if crate::mom::ebook::saved_book_section(text).is_some() { return ComposeAction::Saved; }
+        // "A group test for Integrated Math 1 chapter 5": the kind, book and chapter are asked for below.
+        if crate::mom::testrequest::parse(text).is_some() { return ComposeAction::Test; }
     }
     // A set needs words to plan from; a count alone with an empty box still writes nothing.
     if count > 1 && cfg!(not(target_arch = "wasm32")) { ComposeAction::Plan } else { ComposeAction::Write }
@@ -4476,7 +4506,12 @@ fn compose_action(st: &State, count: usize) -> ComposeAction {
 
 /// The set size: the teacher's pick in "How many", else a count in the request, else one.
 fn compose_count(st: &State) -> usize {
-    st.compose_count.or_else(|| requested_count(&st.form.topic_text)).unwrap_or(1).clamp(1, 20)
+    // A test is about ten questions unless the teacher says otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    let usual = if crate::mom::testrequest::parse(&st.form.topic_text).is_some() && !st.compose_book { 10 } else { 1 };
+    #[cfg(target_arch = "wasm32")]
+    let usual = 1;
+    st.compose_count.or_else(|| requested_count(&st.form.topic_text)).unwrap_or(usual).clamp(1, 20)
 }
 
 /// A count asked for in words: "5 questions", "five practice problems", "a set of 8", "10 more".
@@ -4683,6 +4718,104 @@ fn find_book_section(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
 }
 
 
+/// What stops "Plan the test": the lists under the box, until each is filled.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_missing(st: &State) -> Option<&'static str> {
+    let pick = &st.test_pick;
+    if pick.kind.is_none() { Some("Pick the kind of test below.") }
+    else if pick.book.is_none() { Some("Pick the book below.") }
+    else if pick.chapter.is_none() { Some("Pick the chapter below.") }
+    else { None }
+}
+
+/// The three lists a typed test fills, and the mix of saved and new questions. A list the sentence
+/// did not fill is outlined, so the teacher sees what is still to choose.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_strip(ui: &mut Ui, st: &mut State, count: usize) {
+    use crate::mom::testrequest::{self, Kind};
+    // Re-read the sentence when it changes; a list the teacher set stays until the words change.
+    if st.test_pick.from != st.form.topic_text {
+        let ask = testrequest::parse(&st.form.topic_text).unwrap_or_default();
+        st.test_pick = TestPick { from: st.form.topic_text.clone(), kind: ask.kind, book: ask.book, chapter: ask.chapter };
+    }
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let pick = &mut st.test_pick;
+        field_label(ui, "Test");
+        let kinds: Vec<&str> = std::iter::once("Choose").chain(Kind::ALL.iter().map(|kind| kind.label())).collect();
+        let mut at = pick.kind.and_then(|kind| Kind::ALL.iter().position(|k| *k == kind)).map_or(0, |i| i + 1);
+        let before = ui.cursor().min;
+        if dropdown(ui, "test_kind", &kinds, &mut at, 150.0) { pick.kind = at.checked_sub(1).map(|i| Kind::ALL[i]); }
+        let rect = egui::Rect::from_min_size(before, egui::vec2(150.0, 28.0));
+        if pick.kind.is_none() { crate::kit::attention_ring(ui, &ui.interact(rect, ui.id().with("kind_ring"), egui::Sense::hover())); }
+        ui.add_space(8.0);
+        field_label(ui, "Book");
+        let books: Vec<&str> = std::iter::once("Choose").chain(testrequest::BOOKS.iter().map(|(title, _)| *title)).collect();
+        let mut at = pick.book.and_then(|book| testrequest::BOOKS.iter().position(|(title, _)| *title == book)).map_or(0, |i| i + 1);
+        let before = ui.cursor().min;
+        if dropdown(ui, "test_book", &books, &mut at, 200.0) { pick.book = at.checked_sub(1).map(|i| testrequest::BOOKS[i].0); }
+        let rect = egui::Rect::from_min_size(before, egui::vec2(200.0, 28.0));
+        if pick.book.is_none() { crate::kit::attention_ring(ui, &ui.interact(rect, ui.id().with("book_ring"), egui::Sense::hover())); }
+        ui.add_space(8.0);
+        field_label(ui, "Chapter");
+        let chapters: Vec<String> = std::iter::once("Choose".to_owned()).chain((0..=14).map(|n| n.to_string())).collect();
+        let labels: Vec<&str> = chapters.iter().map(String::as_str).collect();
+        let mut at = pick.chapter.map_or(0, |n| n as usize + 1);
+        let before = ui.cursor().min;
+        if dropdown(ui, "test_chapter", &labels, &mut at, 100.0) { pick.chapter = at.checked_sub(1).map(|n| n as u32); }
+        let rect = egui::Rect::from_min_size(before, egui::vec2(100.0, 28.0));
+        if pick.chapter.is_none() { crate::kit::attention_ring(ui, &ui.interact(rect, ui.id().with("chapter_ring"), egui::Sense::hover())); }
+    });
+    // Saved or new: the same slider the book plan has. A test starts as saved as it can be.
+    let mut reuse = st.test_reuse.unwrap_or(count).min(count);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().slider_width = 200.0;
+        ui.label("All new");
+        if ui.add(egui::Slider::new(&mut reuse, 0..=count).show_value(false)).on_hover_text("How many questions to take from the ones you already have").changed() {
+            st.test_reuse = Some(reuse);
+        }
+        ui.label("All saved");
+        ui.label(theme::strong(format!("{} new · {reuse} saved", count - reuse)));
+    });
+    ui.add(egui::Label::new(theme::muted("Saved questions come from the Library, for this chapter, and are only ones D.A.D can mark by itself.").size(12.0)).wrap());
+    if let Some(reason) = test_missing(st) { crate::kit::gated_hint(ui, reason); }
+}
+
+/// Plans a test from the chapter's saved questions: the same checklist a book section makes, with
+/// each question marked saved or new, and nothing sent to MyOpenMath until the teacher adds it.
+#[cfg(not(target_arch = "wasm32"))]
+fn plan_test(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, count: usize) {
+    use crate::mom::{ebook, testrequest};
+    let TestPick { kind, book: Some(book), chapter: Some(chapter), .. } = st.test_pick.clone() else { return };
+    let title = testrequest::title(kind, Some(chapter));
+    let reuse_target = st.test_reuse.unwrap_or(count).min(count);
+    let index = ebook::bank_index();
+    let saved: Vec<_> = st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
+        .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect();
+    let mut request = format!("A {} for {book}, chapter {chapter}. Cover the chapter's lessons.", title.to_lowercase().replace("chapter ", ""));
+    let typed = st.form.topic_text.trim();
+    if !typed.is_empty() { request.push_str(&format!("\nThe teacher wrote: {typed}")); }
+    if let Some(course) = st.form.course.and_then(|i| COURSES.get(i)) { request.push_str(&format!("\nCourse level: {}", course.0)); }
+    st.batch_title = Some(title.clone());
+    st.worksheet_mode = true;
+    st.current = None;
+    st.preview_html = None;
+    st.batch_started = ctx.input(|i| i.time);
+    let job = start(st, "Planning questions");
+    let (ctx, cfg) = (ctx.clone(), cfg.clone());
+    run_bg(async move {
+        let mut note = None;
+        let result = ebook::chapter_pool(index.as_deref(), saved, book, chapter, kind).and_then(|pool| {
+            let lessons = if pool.lessons.is_empty() { String::new() } else { format!("\nThe chapter's lessons: {}.", pool.lessons.join("; ")) };
+            note = Some(format!("{} saved questions can be reused for {book}, chapter {chapter} (D.A.D marks only the auto-graded ones).{}",
+                pool.available, if pool.lessons.is_empty() { String::new() } else { format!(" Lessons: {}.", pool.lessons.join("; ")) }));
+            ebook::prompt_plan(&format!("{request}{lessons}"), &cfg, count, reuse_target.min(pool.available), &pool.candidates)
+                .map(|goals| goals.into_iter().map(|mut goal| { goal.location.clone_from(&title); goal }).collect())
+        });
+        finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target: reuse_target.min(count), note });
+    });
+}
+
 /// A set planned from the teacher's own words: the plan is the same checklist a worksheet or a
 /// book section makes, so nothing is written until the teacher picks.
 #[cfg(not(target_arch = "wasm32"))]
@@ -4706,7 +4839,7 @@ fn plan_from_prompt(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg,
         let location = if first.chars().count() > 80 { format!("“{short}…”") } else { format!("“{short}”") };
         let result = ebook::prompt_plan(&request, &cfg, count, reuse_target, &saved)
             .map(|goals| goals.into_iter().map(|mut goal| { goal.location.clone_from(&location); goal }).collect());
-        finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target: 0 });
+        finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target: 0, note: None });
     });
 }
 
@@ -8120,6 +8253,9 @@ mod compose_tests {
             st.compose_book = book;
             compose_action(&st, count)
         };
+        assert_eq!(route("make a group test for integrated math 1 chap 5", 1, false), ComposeAction::Test);
+        assert_eq!(route("make a group test", 1, false), ComposeAction::Test);
+        assert_eq!(route("a test question about slope", 1, false), ComposeAction::Write);
         assert_eq!(route("section 3.1.1 from the ebook", 1, false), ComposeAction::Saved);
         assert_eq!(route("Section 3.1.1 of my textbook, word problems only", 1, false), ComposeAction::Saved);
         assert_eq!(route("section 3.1.1 from the ebook", 5, false), ComposeAction::Saved);

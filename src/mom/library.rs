@@ -54,6 +54,10 @@ pub struct Entry {
     pub levels: Vec<String>,
     /// How it is used: "Homework", "Practice", "Group", "Individual", "Lab".
     pub used_in: Vec<String>,
+    /// The chapters whose assignments hold it, named by the assignment ("Integrated Math 1, chapter 5").
+    pub chapters: Vec<String>,
+    /// The lessons whose assignments hold it ("5.1 Working with Multi-Variable Equations").
+    pub lessons: Vec<String>,
     /// How many assignments hold it.
     pub assignments: usize,
     pub mine: bool,
@@ -82,6 +86,8 @@ impl Entry {
             title, section, source, path, books, topic, kind, status,
             levels: usage.levels.into_iter().collect(),
             used_in: usage.kinds.into_iter().collect(),
+            chapters: usage.chapters.into_iter().collect(),
+            lessons: usage.lessons.into_iter().collect(),
             assignments: usage.assignments.len(), mine, reusable, haystack,
             key: String::new(), problem: None, checked_here: false, qid: None, cid: None, warning: None,
         }
@@ -298,7 +304,7 @@ pub fn options<'a>(entries: &'a [Entry], pick: impl Fn(&'a Entry) -> Vec<&'a str
     all
 }
 
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let split = |text: &str| {
         let digits = text.find(|c: char| c.is_ascii_digit());
         digits.map_or((text.to_lowercase(), None), |at| {
@@ -315,6 +321,8 @@ struct Usage {
     kinds: BTreeSet<String>,
     levels: BTreeSet<String>,
     sections: Vec<String>,
+    chapters: BTreeSet<String>,
+    lessons: BTreeSet<String>,
     /// The manifests it is in, so one reached by file and by id counts once.
     assignments: BTreeSet<String>,
 }
@@ -325,6 +333,8 @@ impl Usage {
         self.kinds.extend(other.kinds.iter().cloned());
         self.levels.extend(other.levels.iter().cloned());
         self.assignments.extend(other.assignments.iter().cloned());
+        self.chapters.extend(other.chapters.iter().cloned());
+        self.lessons.extend(other.lessons.iter().cloned());
         for section in &other.sections { if !self.sections.contains(section) { self.sections.push(section.clone()); } }
     }
 }
@@ -411,6 +421,9 @@ fn walk_manifests(root: &Path, dir: &Path, slug: &str, title: &str, found: &mut 
         let level = level_of(slug, track);
         let used = manifest["kind"].as_str().and_then(kind_label);
         let manifest_id = path.strip_prefix(root.parent().unwrap_or(root)).unwrap_or(&path).to_string_lossy().into_owned();
+        let name = manifest["name"].as_str().unwrap_or("").trim();
+        let chapters: Vec<String> = chapters_named(name).into_iter().map(|number| chapter_label(title, number)).collect();
+        let lesson = name.chars().next().is_some_and(|first| first.is_ascii_digit()).then(|| name.to_owned());
         let cid = text_or_number(&manifest["target"]["cid"]).or_else(|| text_or_number(&manifest["filing"]["cid"]));
         for question in questions {
             let file = question["file_path"].as_str().filter(|file| !file.is_empty());
@@ -419,6 +432,8 @@ fn walk_manifests(root: &Path, dir: &Path, slug: &str, title: &str, found: &mut 
             let mut here = Usage { assignments: BTreeSet::from([manifest_id.clone()]), ..Usage::default() };
             here.books.insert(title.to_owned());
             here.levels.extend(level.map(str::to_owned));
+            here.chapters.extend(chapters.iter().cloned());
+            here.lessons.extend(lesson.iter().cloned());
             here.kinds.extend(used.map(str::to_owned));
             if let Some(section) = question["sub_topic"].as_str().map(str::trim).filter(|text| !text.is_empty()) {
                 here.sections.push(section.to_owned());
@@ -434,6 +449,27 @@ fn walk_manifests(root: &Path, dir: &Path, slug: &str, title: &str, found: &mut 
             }
         }
     }
+}
+
+/// How a book's chapter is written everywhere a chapter is named.
+pub fn chapter_label(book: &str, chapter: u32) -> String { format!("{book}, chapter {chapter}") }
+
+/// The chapters an assignment is named for: "Chapter 5 Group Test" is 5, "Chapter 4 and Chapter 7
+/// Group Test" is 4 and 7, and a lesson such as "5.2 Solving Word Problems" is in 5. The bank's file
+/// names are CPM's numbering, so the assignment's own name is what says which chapter it is.
+fn chapters_named(name: &str) -> Vec<u32> {
+    let lower = name.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.').filter(|word| !word.is_empty()).collect();
+    let mut found = Vec::new();
+    if words.first() == Some(&"chapter") {
+        for pair in words.windows(2) {
+            if pair[0] == "chapter" && let Ok(number) = pair[1].trim_end_matches('.').parse::<u32>() { found.push(number); }
+        }
+    } else if let Some(first) = words.first() && first.contains('.') {
+        let mut parts = first.trim_end_matches('.').split('.');
+        if let (Some(chapter), Some(lesson)) = (parts.next(), parts.next()) && lesson.parse::<u32>().is_ok() && let Ok(number) = chapter.parse::<u32>() { found.push(number); }
+    }
+    found
 }
 
 /// The topic a question is filed under: its folder, and for Integrated Math 1 its chapter (the
@@ -626,6 +662,17 @@ mod tests {
     }
 
     #[test]
+    fn an_assignment_is_in_the_chapter_its_name_says() {
+        assert_eq!(chapters_named("Chapter 5 Group Test"), vec![5]);
+        assert_eq!(chapters_named("Chapter 4 and Chapter 7 Group Test"), vec![4, 7]);
+        assert_eq!(chapters_named("5.2 Solving Word Problems by Writing Equations"), vec![5]);
+        assert_eq!(chapters_named("9.1.1 Solving Linear, One-Variable Inequalities"), vec![9]);
+        assert!(chapters_named("Entering Answers").is_empty());
+        assert!(chapters_named("Week 5 quiz").is_empty());
+        assert_eq!(chapter_label("Integrated Math 1", 5), "Integrated Math 1, chapter 5");
+    }
+
+    #[test]
     fn integrated_math_files_get_a_chapter_the_course_and_a_level() {
         let dir = tempfile::tempdir().unwrap();
         let entries = load(Some(&bank(dir.path())), Vec::new(), &Checks::new(), &FetchFile::default()).unwrap();
@@ -770,6 +817,18 @@ mod tests {
         assert_eq!(find(Filter { query: "applied subsets".into(), kind: "multipart".into(), ..Filter::default() }), ["Subsets of a set"]);
         assert!(find(Filter { level: "College".into(), status: "Broken".into(), ..Filter::default() }).is_empty());
         assert_eq!(find(Filter::default()).len(), entries.len());
+    }
+
+    /// What a chapter's test can reuse in the real bank: counts only. `-- --ignored the_real_chapter_pool`.
+    #[test]
+    #[ignore]
+    fn the_real_chapter_pool() {
+        crate::store::init(Box::new(crate::store::FsBackend::from_env()));
+        let index = super::super::ebook::steve_index().expect("steve-desktop beside this repo");
+        for chapter in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
+            let pool = super::super::ebook::chapter_pool(Some(&index), Vec::new(), "Integrated Math 1", chapter, Some(super::super::testrequest::Kind::Group)).unwrap();
+            println!("chapter {chapter}: {} reusable, {} shown to the AI, {} lessons: {}", pool.available, pool.candidates.len(), pool.lessons.len(), pool.lessons.iter().take(4).cloned().collect::<Vec<_>>().join(" | "));
+        }
     }
 
     /// The real bank, when it is beside this repo: counts only, to see the filters have something to offer.

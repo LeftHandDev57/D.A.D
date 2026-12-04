@@ -82,6 +82,43 @@ pub fn proposal_bank(index: Option<&Path>, saved: Vec<Candidate>) -> Result<Vec<
     Ok(bank)
 }
 
+/// The saved questions a chapter's test can reuse, and what the chapter covers.
+pub struct ChapterPool {
+    pub candidates: Vec<Candidate>,
+    /// Every reusable question in the chapter, before the list is cut for the AI.
+    pub available: usize,
+    /// The chapter's lessons, in order ("5.1 Working with Multi-Variable Equations").
+    pub lessons: Vec<String>,
+}
+
+/// Most of the pool the AI is shown: more than this and the catalogue stops being readable.
+const POOL_LIMIT: usize = 60;
+
+/// The auto-graded questions the Library holds for one chapter of one book, those already used in the
+/// same kind of test first. Free-response questions are not offered (the Library's rule).
+pub fn chapter_pool(index: Option<&Path>, saved: Vec<Candidate>, book: &str, chapter: u32, kind: Option<super::testrequest::Kind>) -> Result<ChapterPool, String> {
+    let mine = saved.into_iter().map(|candidate| super::library::Mine { source: candidate.source, passed: true, needs_check: false }).collect();
+    let label = super::library::chapter_label(book, chapter);
+    let used = kind.map(super::testrequest::Kind::used_label);
+    let mut entries: Vec<_> = super::library::load(index, mine, &super::library::load_checks(), &super::library::load_fetched())?.into_iter()
+        .filter(|entry| entry.chapters.contains(&label))
+        .collect();
+    let mut lessons: Vec<String> = entries.iter().flat_map(|entry| entry.lessons.iter().cloned()).collect();
+    // A question is in other chapters' assignments too; the chapter's own lessons are the ones numbered for it.
+    lessons.retain(|lesson| lesson.starts_with(&format!("{chapter}.")));
+    lessons.sort_by(|a, b| super::library::natural_cmp(a, b));
+    lessons.dedup();
+    entries.retain(|entry| entry.reusable && matches!(entry.status, super::library::Status::Ready | super::library::Status::NeedsCheck));
+    // Ready before not yet checked; the same kind of test first; then by title, so the list is steady.
+    entries.sort_by_cached_key(|entry| (used.is_none_or(|used| !entry.used_in.iter().any(|kind| kind == used)),
+        entry.status != super::library::Status::Ready, entry.title.to_lowercase()));
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|entry| seen.insert(entry.source.clone()));
+    let available = entries.len();
+    let candidates = entries.into_iter().take(POOL_LIMIT).map(|entry| Candidate { title: entry.title, source: entry.source }).collect();
+    Ok(ChapterPool { candidates, available, lessons })
+}
+
 pub(super) fn valid_reuse_question(question: &super::MomQuestion) -> bool {
     !question.qtext.trim().is_empty() && auto_graded_kind(&question.qtype)
         && !question.control.to_ascii_lowercase().contains("\"essay\"")
