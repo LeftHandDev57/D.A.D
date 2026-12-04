@@ -33,8 +33,8 @@ impl Kind {
 
 /// The books by their registry title, with the ways a teacher writes each one.
 pub const BOOKS: [(&str, &[&str]); 4] = [
-    ("Integrated Math 1", &["integrate math 1", "integrate i", "im1", "im 1"]),
-    ("Integrated Math 3", &["integrate math 3", "integrate iii", "im3", "im 3"]),
+    ("Integrated Math 1", &["integrate math 1", "integrate i", "integrate 1", "math 1", "math one", "math i", "im1", "im 1", "im i"]),
+    ("Integrated Math 3", &["integrate math 3", "integrate iii", "integrate 3", "math 3", "math three", "math iii", "im3", "im 3", "im iii"]),
     ("Applied Finite Math", &["finite math", "applied finite"]),
     ("Introduction to Stats — SH", &["intro to stats", "intro stats", "introduction to stats", "intro statistics", "stats"]),
 ];
@@ -76,19 +76,48 @@ pub fn parse(text: &str) -> Option<Ask> {
         words_joined(&words.join(" ")).contains(&own) || names.iter().any(|name| has(&words, name))
     }).map(|(title, _)| *title);
     let chapter = chapter_of(&words);
-    let asks = kind.is_some() || test_word && (book.is_some() || chapter.is_some());
+    // "Make me a test" asks for one too: the book and the chapter are then asked for.
+    let wants = ["make", "create", "build", "write", "generate", "need", "want"].iter().any(|verb| words.iter().any(|word| word == verb));
+    let asks = kind.is_some() || test_word && (book.is_some() || chapter.is_some() || wants);
     // "1 question on slope for chapter 5" and "5 questions on slope" are not tests.
-    let one_question = words.iter().any(|word| word == "question" || word == "problem") && kind.is_none();
+    // "a 12 question test" names the test's size, not one question; "5 questions on slope" does not.
+    let sized_test = words.windows(2).any(|pair| matches!(pair[0].as_str(), "question" | "questions" | "problem" | "problems") && matches!(pair[1].as_str(), "test" | "tests" | "quiz" | "quizzes" | "exam"));
+    let one_question = words.iter().any(|word| word == "question" || word == "problem") && kind.is_none() && !sized_test;
     (asks && !one_question).then_some(Ask { kind, book, chapter })
 }
 
 fn words_joined(text: &str) -> String { words(text).join(" ") }
 
-/// The number after "chapter", "chap", "ch" or "unit".
-fn chapter_of(words: &[String]) -> Option<u32> {
-    words.windows(2).find_map(|pair| {
-        matches!(pair[0].as_str(), "chapter" | "chap" | "ch" | "unit").then(|| pair[1].parse::<u32>().ok()).flatten()
+/// "5", "five" or "5th".
+fn number_of(word: &str) -> Option<u32> {
+    const NAMES: [&str; 14] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen"];
+    word.parse().ok()
+        .or_else(|| NAMES.iter().position(|name| *name == word).map(|i| i as u32 + 1))
+        .or_else(|| ordinal_of(word))
+}
+
+/// "fifth" or "5th".
+fn ordinal_of(word: &str) -> Option<u32> {
+    const ORDINALS: [&str; 14] = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth"];
+    ORDINALS.iter().position(|name| *name == word).map(|i| i as u32 + 1).or_else(|| {
+        let digits = word.trim_end_matches(|c: char| c.is_alphabetic());
+        matches!(&word[digits.len()..], "st" | "nd" | "rd" | "th").then(|| digits.parse().ok()).flatten()
     })
+}
+
+const CHAPTER_WORDS: [&str; 4] = ["chapter", "chap", "ch", "unit"];
+
+/// The number after "chapter", "chap", "ch" or "unit" ("chapter 5", "ch.5", "chap five", "chapter5"),
+/// or before "chapter" ("the 5th chapter").
+fn chapter_of(words: &[String]) -> Option<u32> {
+    named_chapter(words).filter(|chapter| *chapter >= 1)
+}
+
+fn named_chapter(words: &[String]) -> Option<u32> {
+    words.windows(2).find_map(|pair| CHAPTER_WORDS.contains(&pair[0].as_str()).then(|| number_of(&pair[1])).flatten())
+        .or_else(|| words.iter().find_map(|word| CHAPTER_WORDS.iter().find_map(|prefix|
+            word.strip_prefix(prefix).filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())).and_then(|rest| rest.parse().ok()))))
+        .or_else(|| words.windows(2).find_map(|pair| (pair[1] == "chapter").then(|| ordinal_of(&pair[0])).flatten()))
 }
 
 /// What the finished test is called until the teacher renames it: "Chapter 5 Group Test".
@@ -114,12 +143,28 @@ mod tests {
     }
 
     #[test]
+    fn messy_sentences_still_give_kind_book_and_chapter() {
+        let want = Ask { kind: Some(Kind::Group), book: Some("Integrated Math 1"), chapter: Some(5) };
+        for text in ["chap 5 integrated math 1 group test please", "group test, im1 ch.5", "Make me a Group Test for Integrated Math 1 chapter five",
+            "group test math 1 chapter5", "i need a group test for the 5th chapter of integrated math 1", "integrated 1 group quiz ch 5", "GROUP TEST - Intergrated Math I - Chap. 5"] {
+            assert_eq!(parse(text), Some(want.clone()), "{text}");
+        }
+        assert_eq!(parse("integrate math 3 unit 7 individual test").unwrap().book, Some("Integrated Math 3"));
+        // A number that is not a chapter stays a book number, not a chapter.
+        assert_eq!(parse("group test for math 1").unwrap().chapter, None);
+    }
+
+    #[test]
     fn what_the_sentence_leaves_out_stays_empty() {
         let ask = parse("make a group test").unwrap();
         assert_eq!((ask.kind, ask.book, ask.chapter), (Some(Kind::Group), None, None));
         let ask = parse("a test for integrated math 3").unwrap();
         assert_eq!((ask.kind, ask.book, ask.chapter), (None, Some("Integrated Math 3"), None));
         assert_eq!(parse("chapter 4 test").unwrap().chapter, Some(4));
+        let ask = parse("Make me a test").unwrap();
+        assert_eq!((ask.kind, ask.book, ask.chapter), (None, None, None));
+        assert!(parse("write a test question about slope").is_none());
+        assert_eq!(parse("Make a 12-question test for IM1 ch 5").unwrap(), Ask { kind: None, book: Some("Integrated Math 1"), chapter: Some(5) });
     }
 
     #[test]
