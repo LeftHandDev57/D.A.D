@@ -70,7 +70,7 @@ pub(super) fn read_indexed_source(root: &Path, questions: &Path, relative: &Path
 /// What a worksheet question can be swapped for: the library's reusable questions. Ones never
 /// checked go through the checker when the assignment is converted.
 pub fn proposal_bank(index: Option<&Path>, saved: Vec<Candidate>) -> Result<Vec<BankQuestion>, String> {
-    let mine = saved.into_iter().map(|candidate| super::library::Mine { source: candidate.source, passed: true, needs_check: false }).collect();
+    let mine = saved.into_iter().map(|candidate| super::library::Mine { id: String::new(), source: candidate.source, passed: true, needs_check: false }).collect();
     let mut bank: Vec<_> = super::library::load(index, mine, &super::library::load_checks(), &super::library::load_fetched())?.into_iter()
         .filter(|entry| entry.reusable && matches!(entry.status, super::library::Status::Ready | super::library::Status::NeedsCheck))
         .map(|entry| BankQuestion {
@@ -97,7 +97,7 @@ const POOL_LIMIT: usize = 60;
 /// The auto-graded questions the Library holds for one chapter of one book, those already used in the
 /// same kind of test first. Free-response questions are not offered (the Library's rule).
 pub fn chapter_pool(index: Option<&Path>, saved: Vec<Candidate>, book: &str, chapter: u32, kind: Option<super::testrequest::Kind>) -> Result<ChapterPool, String> {
-    let mine = saved.into_iter().map(|candidate| super::library::Mine { source: candidate.source, passed: true, needs_check: false }).collect();
+    let mine = saved.into_iter().map(|candidate| super::library::Mine { id: String::new(), source: candidate.source, passed: true, needs_check: false }).collect();
     let label = super::library::chapter_label(book, chapter);
     let used = kind.map(super::testrequest::Kind::used_label);
     let mut entries: Vec<_> = super::library::load(index, mine, &super::library::load_checks(), &super::library::load_fetched())?.into_iter()

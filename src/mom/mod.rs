@@ -16,6 +16,7 @@ pub(crate) mod ebook;
 pub mod library;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod livecdp;
+pub mod labels;
 pub mod testrequest;
 pub mod testtypes;
 #[cfg(not(target_arch = "wasm32"))]

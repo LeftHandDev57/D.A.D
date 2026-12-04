@@ -65,6 +65,9 @@ pub struct Entry {
     pub reusable: bool,
     /// Names this question and its code, for the kept self-test results.
     pub key: String,
+    /// What the teacher's labels are kept under: it stays the same when the question is edited
+    /// (`mine:<saved id>`, `bank:<file in the bank>`, `qid:<MyOpenMath id>`). See `labels`.
+    pub id: String,
     /// Why its self-test failed (the first problem), when it did.
     pub problem: Option<String>,
     /// Its status comes from a self-test run in D.A.D, not from the bank's index.
@@ -89,7 +92,7 @@ impl Entry {
             chapters: usage.chapters.into_iter().collect(),
             lessons: usage.lessons.into_iter().collect(),
             assignments: usage.assignments.len(), mine, reusable, haystack,
-            key: String::new(), problem: None, checked_here: false, qid: None, cid: None, warning: None,
+            key: String::new(), id: String::new(), problem: None, checked_here: false, qid: None, cid: None, warning: None,
         }
     }
 }
@@ -266,6 +269,8 @@ pub fn copy_from_myopenmath(page: &mut impl super::poster::Page, items: Vec<(Str
 
 /// A question the teacher wrote in D.A.D.
 pub struct Mine {
+    /// The saved question's own id, which its labels are kept under. Empty when it has none.
+    pub id: String,
     pub source: String,
     pub passed: bool,
     pub needs_check: bool,
@@ -506,6 +511,7 @@ fn mom_only(slot: &Slot, used: Usage, checks: &Checks, fetched: &FetchFile) -> E
     entry.qid = Some(slot.qid.clone());
     entry.cid = copy.map(|copy| copy.cid.clone()).or_else(|| slot.cid.clone());
     entry.key = check_key(&format!("qid:{}", slot.qid), "");
+    entry.id = format!("qid:{}", slot.qid);
     if let Some(copy) = copy {
         let source = copy.source();
         let question = super::MomQuestion::parse(&source);
@@ -540,6 +546,7 @@ pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks, fetched: &Fe
         let reusable = valid_reuse_question(&question);
         let mut entry = Entry::new(title, String::new(), saved.source, None, "My Questions".into(), kind, status, usage, true, reusable);
         entry.key = check_key("mine", &entry.source);
+        entry.id = if saved.id.is_empty() { String::new() } else { format!("mine:{}", saved.id) };
         Some(entry)
     }).collect();
     if let Some(index) = index {
@@ -582,6 +589,7 @@ pub fn load(index: Option<&Path>, mine: Vec<Mine>, checks: &Checks, fetched: &Fe
                 entry.checked_here = true;
             }
             entry.key = key;
+            entry.id = format!("bank:{}", row.path.to_string_lossy());
             entries.push(entry);
         }
         // A slot's id that the index reaches by its file is that row, not a question of its own.
@@ -788,17 +796,23 @@ mod tests {
         assert_eq!(entry(&entries, "Explain").status, Status::NotAutoGraded);
         assert!(entries.iter().all(|entry| entry.title != "No file"));
         assert_eq!(entries.len(), 7, "the five with files, and two only in MyOpenMath");
+        assert!(entries.iter().all(|entry| entry.id.starts_with("bank:") || entry.id.starts_with("qid:")));
+        let mut ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), entries.len(), "no two questions share an id");
     }
 
     #[test]
     fn my_questions_are_in_the_library_too() {
         let mine = vec![
-            Mine { source: question("Slope from two points", "number"), passed: true, needs_check: false },
-            Mine { source: question("Half done", "number"), passed: false, needs_check: false },
-            Mine { source: String::new(), passed: true, needs_check: false },
+            Mine { id: "abc".into(), source: question("Slope from two points", "number"), passed: true, needs_check: false },
+            Mine { id: String::new(), source: question("Half done", "number"), passed: false, needs_check: false },
+            Mine { id: String::new(), source: String::new(), passed: true, needs_check: false },
         ];
         let entries = load(None, mine, &Checks::new(), &FetchFile::default()).unwrap();
         assert_eq!(entries.len(), 2, "an empty one is left out");
+        assert_eq!(entry(&entries, "Slope from two points").id, "mine:abc");
         let slope = entry(&entries, "Slope from two points");
         assert!(slope.mine && slope.path.is_none());
         assert_eq!((slope.books.as_slice(), slope.status), (["My Questions".to_owned()].as_slice(), Status::Ready));

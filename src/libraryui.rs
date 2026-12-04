@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Ui};
 
+use crate::mom::labels::Labels;
 use crate::mom::library::{self, Entry, Filter, Mine, Status};
 use crate::{kit, pageshell, theme};
 
 /// Where the teacher's own level for each book is kept, since the bank only says it for a few.
 const LEVELS: &str = "mom/library-levels.json";
 const LEVEL_CHOICES: [&str; 2] = ["High school", "College"];
-const ROW_H: f32 = 50.0;
+const ROW_H: f32 = 54.0;
 
 type Loaded = Result<Vec<Entry>, String>;
 
@@ -34,6 +35,44 @@ pub enum Act {
     Import(String, String),
 }
 
+/// The teacher's own labels on this page: the file, what is typed into its boxes, what is open.
+#[derive(Default)]
+struct LabelState {
+    /// Read when first needed, and again on each visit to the page.
+    doc: Option<Labels>,
+    /// The list is narrowed to questions with this label ("" for all of them).
+    filter: String,
+    /// The "Add label" box in a question's preview.
+    input: String,
+    /// The "New label" box in Manage labels.
+    new: String,
+    open: bool,
+    /// A label being renamed: its name now, and what is typed.
+    rename: Option<(String, String)>,
+    /// A label waiting for "yes, delete it".
+    confirm: Option<String>,
+    /// What went wrong with the last change, in plain words.
+    note: Option<String>,
+}
+
+impl LabelState {
+    fn doc(&mut self) -> &mut Labels { self.doc.get_or_insert_with(Labels::load) }
+
+    /// Makes a change and keeps it on disk. A change that cannot be made says why, in `note`.
+    fn change<R>(&mut self, make: impl FnOnce(&mut Labels) -> Result<R, String>) -> Option<R> {
+        self.note = None;
+        match make(self.doc()) {
+            Ok(done) => {
+                if let Err(error) = self.doc().save() { self.note = Some(format!("Your labels could not be saved: {error}")); }
+                Some(done)
+            }
+            Err(error) => { self.note = Some(error); None }
+        }
+    }
+
+    fn names(&mut self) -> Vec<String> { self.doc().labels.clone() }
+}
+
 #[derive(Default)]
 pub struct Page {
     entries: Option<Loaded>,
@@ -50,6 +89,7 @@ pub struct Page {
     check_note: Option<Result<String, String>>,
     copy: Option<Arc<CheckRun>>,
     copy_note: Option<Result<String, String>>,
+    lab: LabelState,
 }
 
 impl Page {
@@ -61,6 +101,7 @@ impl Page {
         self.entries = None;
         self.loading = None;
         self.preview = None;
+        self.lab.doc = None;
     }
 
     fn start(&mut self, ctx: &egui::Context, index: Option<std::path::PathBuf>, mine: Vec<Mine>) {
@@ -144,6 +185,7 @@ impl Page {
         let mut plain = self.filter.clone();
         plain.level.clear();
         plain.matches(entry) && (self.filter.level.is_empty() || self.level_of(entry).contains(&self.filter.level))
+            && self.lab.doc.as_ref().is_none_or(|labels| labels.matches(&entry.id, &self.lab.filter))
     }
 }
 
@@ -177,7 +219,7 @@ pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, eng
     page.collect_check();
     page.collect_copy();
     pageshell::title(ui, "", "Question Library",
-        "Every question in your bank and in My Questions. Filter by book, topic, type, level, where it is used or whether it is ready.");
+        "Every question in your bank and in My Questions. Filter by book, topic, type, level, where it is used or whether it is ready. Put your own labels on questions to group them your way.");
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         match &index {
@@ -217,7 +259,7 @@ pub fn show(ui: &mut Ui, page: &mut Page, index: Option<std::path::PathBuf>, eng
     });
     if save_levels && let Some(levels) = &page.levels { let _ = crate::store::save_json(LEVELS, levels); }
     if let Some(shown) = page.preview && let Some(Ok(entries)) = &page.entries && let Some(entry) = entries.get(shown) {
-        let (close, picked) = preview(ui.ctx(), entry);
+        let (close, picked) = preview(ui.ctx(), entry, &mut page.lab);
         if let Some(picked) = picked { act = Some(picked); }
         if close || act.is_some() { page.preview = None; }
     }
@@ -238,10 +280,14 @@ fn body(ui: &mut Ui, page: &mut Page, entries: &[Entry]) -> bool {
         filter_box(ui, "Any status", &mut filter.status, &["Ready", "Needs check", "Broken", "Not auto-graded", "In MyOpenMath only"]);
     });
     page.filter = filter;
+    label_bar(ui, &mut page.lab);
     let matches: Vec<usize> = entries.iter().enumerate().filter(|(_, entry)| page.matches(entry)).map(|(i, _)| i).collect();
     ui.horizontal(|ui| {
         ui.label(theme::muted(format!("{} of {} questions", matches.len(), entries.len())));
-        if page.filter != Filter::default() && kit::link(ui, "Clear filters", false).clicked() { page.filter = Filter::default(); }
+        if (page.filter != Filter::default() || !page.lab.filter.is_empty()) && kit::link(ui, "Clear filters", false).clicked() {
+            page.filter = Filter::default();
+            page.lab.filter.clear();
+        }
     });
     copy_bar(ui, page, entries);
     check_bar(ui, page, entries);
@@ -362,6 +408,11 @@ fn row(ui: &mut Ui, page: &mut Page, entry: &Entry, index: usize) {
     inner.add(egui::Label::new(theme::strong(&entry.title)).truncate());
     inner.horizontal(|ui| {
         ui.label(egui::RichText::new(entry.status.label()).size(12.5).color(status_color(entry.status)));
+        if let Some(labels) = &page.lab.doc {
+            let names = labels.of(&entry.id);
+            for name in names.iter().take(3) { kit::pill_no_wrap(ui, &short(name, 18), theme::accent_faded(), theme::accent_col()); }
+            if names.len() > 3 { ui.label(theme::muted(format!("+{}", names.len() - 3)).size(12.5)); }
+        }
         let mut parts: Vec<String> = vec![entry.topic.clone(), entry.kind.clone()];
         // A book the topic already names ("Integrated Math 1, chapter 1") is not said twice.
         parts.extend(entry.books.iter().filter(|book| !entry.topic.starts_with(book.as_str())).take(2).cloned());
@@ -376,7 +427,7 @@ fn row(ui: &mut Ui, page: &mut Page, entry: &Entry, index: usize) {
 }
 
 /// The question's text and what it can be used for. Returns (closed, action).
-fn preview(ctx: &egui::Context, entry: &Entry) -> (bool, Option<Act>) {
+fn preview(ctx: &egui::Context, entry: &Entry, lab: &mut LabelState) -> (bool, Option<Act>) {
     let mut act = None;
     let dialog = egui::Modal::new(egui::Id::new("library_preview")).show(ctx, |ui| {
         ui.set_width(520.0_f32.min(ctx.content_rect().width() - 80.0));
@@ -401,6 +452,7 @@ fn preview(ctx: &egui::Context, entry: &Entry) -> (bool, Option<Act>) {
         egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 260.0).clamp(80.0, 300.0)).show(ui, |ui| {
             ui.add(egui::Label::new(egui::RichText::new(shown).monospace().size(12.5)).wrap());
         });
+        label_editor(ui, entry, lab);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if entry.mine {
@@ -417,4 +469,142 @@ fn preview(ctx: &egui::Context, entry: &Entry) -> (bool, Option<Act>) {
         }).inner
     });
     (dialog.inner || dialog.should_close(), act)
+}
+
+/// A name cut short for a small space, with an ellipsis where it was cut.
+fn short(name: &str, most: usize) -> String {
+    if name.chars().count() <= most { return name.to_owned(); }
+    format!("{}…", name.chars().take(most - 1).collect::<String>().trim_end())
+}
+
+/// A label on a question: its name and a cross that takes it off. Returns whether it was pressed.
+fn removable_chip(ui: &mut Ui, name: &str) -> bool {
+    let col = theme::accent_col();
+    ui.add(egui::Button::new(egui::RichText::new(format!("{}  ×", short(name, 28))).family(theme::bold_family()).size(12.0).color(col))
+        .fill(theme::accent_faded()).stroke(egui::Stroke::new(1.0, col)).corner_radius(egui::CornerRadius::same(255)).min_size(egui::vec2(0.0, 26.0)))
+        .on_hover_text(format!("Take “{name}” off this question")).clicked()
+}
+
+/// A line of what went wrong, if anything did.
+fn label_note(ui: &mut Ui, lab: &LabelState) {
+    if let Some(note) = &lab.note { ui.add(egui::Label::new(egui::RichText::new(note.as_str()).size(12.5).color(theme::red())).wrap()); }
+}
+
+/// The row of the teacher's labels above the list: press one to see only its questions, press it
+/// again to see all. "Manage labels" opens the way to rename or delete them.
+fn label_bar(ui: &mut Ui, lab: &mut LabelState) {
+    let names = lab.names();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::muted("Your labels").size(12.5));
+        if names.is_empty() { ui.label(theme::muted("None yet. Open a question to give it one.").size(12.5)); }
+        for name in &names {
+            let on = lab.filter.to_lowercase() == name.to_lowercase();
+            let count = lab.doc().count(name);
+            if kit::chip_toggle(ui, &format!("{} ({count})", short(name, 28)), on).on_hover_text(if on { "Show all questions again" } else { "Show only questions with this label" }).clicked() {
+                lab.filter = if on { String::new() } else { name.clone() };
+            }
+        }
+        if kit::link(ui, if lab.open { "Done managing labels" } else { "Manage labels" }, false).clicked() {
+            lab.open = !lab.open;
+            lab.note = None;
+            lab.rename = None;
+            lab.confirm = None;
+        }
+    });
+    if lab.open { manage_labels(ui, lab, &names); }
+}
+
+/// Make, rename and delete labels. Renaming changes it on every question that has it.
+fn manage_labels(ui: &mut Ui, lab: &mut LabelState, names: &[String]) {
+    ui.add(egui::Label::new(theme::muted("A label is your own group, like “Warm-ups” or “Retake pool”. Rename one and every question keeps it. Delete one and it comes off every question, which stay in the Library.").size(12.5)).wrap());
+    for name in names {
+        let count = lab.doc().count(name);
+        ui.horizontal(|ui| {
+            if lab.rename.as_ref().is_some_and(|(old, _)| old == name) {
+                let typed = lab.rename.as_mut().map(|(_, typed)| typed).expect("checked above");
+                let field = ui.add(egui::TextEdit::singleline(typed).desired_width(200.0));
+                field.request_focus();
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                let save = kit::secondary(ui, "Save", 28.0).clicked() || enter;
+                let cancel = kit::link(ui, "Cancel", false).clicked() || escape;
+                if save && let Some((old, typed)) = lab.rename.clone() {
+                    if lab.change(|labels| labels.rename(&old, &typed)).is_some() {
+                        if lab.filter.to_lowercase() == old.to_lowercase() { lab.filter = crate::mom::labels::clean(&typed).unwrap_or_default(); }
+                        lab.rename = None;
+                    }
+                } else if cancel {
+                    lab.rename = None;
+                    lab.note = None;
+                }
+            } else {
+                ui.label(theme::strong(short(name, 40)));
+                ui.label(theme::muted(match count { 0 => "no questions".to_owned(), 1 => "1 question".to_owned(), n => format!("{n} questions") }).size(12.5));
+                if kit::link(ui, "Rename", false).clicked() { lab.rename = Some((name.clone(), name.clone())); lab.confirm = None; lab.note = None; }
+                if lab.confirm.as_ref() != Some(name) && kit::danger_text_button(ui, "Delete").clicked() { lab.confirm = Some(name.clone()); lab.rename = None; lab.note = None; }
+            }
+        });
+        if lab.confirm.as_ref() == Some(name) {
+            ui.horizontal_wrapped(|ui| {
+                let from = match count { 0 => String::new(), 1 => " It comes off 1 question.".into(), n => format!(" It comes off {n} questions.") };
+                ui.label(theme::muted(format!("Delete “{}”?{from}", short(name, 40))).size(12.5));
+                if kit::danger_text_button(ui, "Yes, delete it").clicked() {
+                    if lab.change(|labels| Ok(labels.delete(name))).is_some() && lab.filter.to_lowercase() == name.to_lowercase() { lab.filter.clear(); }
+                    lab.confirm = None;
+                }
+                if kit::link(ui, "Keep it", false).clicked() { lab.confirm = None; }
+            });
+        }
+    }
+    ui.horizontal(|ui| {
+        let field = ui.add(egui::TextEdit::singleline(&mut lab.new).hint_text("New label, like Warm-ups").desired_width(200.0));
+        let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if (kit::secondary(ui, "Add label", 28.0).clicked() || enter) && !lab.new.trim().is_empty() {
+            let typed = std::mem::take(&mut lab.new);
+            if lab.change(|labels| labels.create(&typed)).is_none() { lab.new = typed; }
+        }
+    });
+    label_note(ui, lab);
+    ui.separator();
+}
+
+/// A question's own labels, in its preview: each with a cross, a box to add one, and your other
+/// labels to pick from. Typing a new name and pressing Enter makes the label and puts it on.
+fn label_editor(ui: &mut Ui, entry: &Entry, lab: &mut LabelState) {
+    ui.add_space(8.0);
+    ui.label(theme::muted("Labels").size(12.5));
+    if entry.id.is_empty() {
+        ui.add(egui::Label::new(theme::muted("This question cannot take a label yet.").size(12.5)).wrap());
+        return;
+    }
+    let on: Vec<String> = lab.doc().of(&entry.id).to_vec();
+    ui.horizontal_wrapped(|ui| {
+        if on.is_empty() { ui.label(theme::muted("None yet. Add one below, like “Warm-ups”.").size(12.5)); }
+        for name in &on {
+            if removable_chip(ui, name) { lab.change(|labels| Ok(labels.unassign(&entry.id, name))); }
+        }
+    });
+    let mut add: Option<String> = None;
+    ui.horizontal(|ui| {
+        let field = ui.add(egui::TextEdit::singleline(&mut lab.input).hint_text("Add label").desired_width(200.0));
+        let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if (kit::secondary(ui, "Add", 28.0).clicked() || enter) && !lab.input.trim().is_empty() {
+            add = Some(lab.input.clone());
+            if enter { field.request_focus(); }
+        }
+    });
+    // Your other labels, narrowed by what is typed, to pick instead of typing the name again.
+    let typed = lab.input.trim().to_lowercase();
+    let offer: Vec<String> = lab.names().into_iter()
+        .filter(|name| !on.contains(name) && name.to_lowercase().contains(&typed)).collect();
+    if !offer.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::muted("Your labels").size(12.5));
+            for name in &offer {
+                if kit::chip_toggle(ui, &short(name, 28), false).on_hover_text("Put this label on the question").clicked() { add = Some(name.clone()); }
+            }
+        });
+    }
+    if let Some(name) = add && lab.change(|labels| labels.assign(&entry.id, &name)).is_some() { lab.input.clear(); }
+    label_note(ui, lab);
 }
