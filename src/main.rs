@@ -160,11 +160,24 @@ fn main() -> Result<(), eframe::Error> {
                 }
                 return Ok(0);
             }
+            let save = vershion::env_var("DAD_POST_SAVE").as_deref() == Ok("1");
+            let points: Option<f32> = vershion::env_var("DAD_POST_POINTS").ok().and_then(|v| v.parse().ok());
+            // DAD_POST_NEWTEST=<name> DAD_POST_CID=<course> [DAD_POST_POINTS=<each>] [DAD_POST_SAVE=1]:
+            // finds or creates that assessment. Without DAD_POST_SAVE=1 it only opens and fills the
+            // form and saves nothing; with it, the 2.5 s Stop pause runs before the click.
+            if let Ok(name) = vershion::env_var("DAD_POST_NEWTEST") {
+                let cid = num("DAD_POST_CID").ok_or("DAD_POST_CID")?;
+                let r = poster::create_assessment_gated(&mut tab, cid, &name, points, save, &mut |l| eprintln!("{l}"),
+                    poster::SAVE_HOLD, &poster::STOP_BEFORE_SAVE)?;
+                println!("{r:?}");
+                return Ok(0);
+            }
             let src = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let q = vershion::mom::MomQuestion::parse(&src);
             let (cid, aid) = (num("DAD_POST_CID").ok_or("DAD_POST_CID")?, num("DAD_POST_AID").ok_or("DAD_POST_AID")?);
-            let save = vershion::env_var("DAD_POST_SAVE").as_deref() == Ok("1");
-            let r = poster::add_question(&mut tab, cid, aid, &q, save, &mut |l| eprintln!("{l}"))?;
+            // DAD_POST_POINTS=<each> also sets the assessment's default points before the question.
+            let r = poster::add_question_with_points(&mut tab, cid, aid, &q, points, save, &mut |l| eprintln!("{l}"),
+                |_| Ok(()), std::time::Duration::ZERO, &poster::STOP_BEFORE_SAVE)?;
             println!("{r:?}");
             Ok(0)
         })();

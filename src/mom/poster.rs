@@ -117,6 +117,18 @@ pub fn publish_question(
     p: &mut impl Page, cid: u64, aid: u64, q: &MomQuestion, key: &str, log: &mut impl FnMut(&str),
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Added, String> {
+    publish_question_with_points(p, cid, aid, q, None, key, log, stop)
+}
+
+/// [`publish_question`] that also makes the assessment's default points per question `points_each`
+/// before the question is saved (see [`ensure_default_points`]). The points step is idempotent, so a
+/// retry after a stop or a failed save reconciles it again; a question already saved to the set and
+/// only waiting to be attached does not touch the points (they were set before it was saved).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_question_with_points(
+    p: &mut impl Page, cid: u64, aid: u64, q: &MomQuestion, points_each: Option<f32>, key: &str,
+    log: &mut impl FnMut(&str), stop: &std::sync::atomic::AtomicBool,
+) -> Result<Added, String> {
     let receipt_path = crate::store::store_dir().join(key);
     let lock_path = receipt_path.with_extension("lock");
     let lock_dir = lock_path.parent().ok_or("Invalid publication record path.")?;
@@ -128,7 +140,7 @@ pub fn publish_question(
 
     let record = |state| crate::store::save_json(key, &state)
         .map_err(|e| format!("Could not record publication status: {e}"));
-    let save = |p: &mut _, log: &mut _| add_question_gated(p, cid, aid, q, true, log, &record, SAVE_HOLD, stop);
+    let save = |p: &mut _, log: &mut _| add_question_with_points(p, cid, aid, q, points_each, true, log, &record, SAVE_HOLD, stop);
     let result = match std::fs::read(&receipt_path) {
         Ok(bytes) => match serde_json::from_slice::<PublishState>(&bytes) {
             Ok(PublishState::Attached(publication)) if publication.course == cid && publication.assessment == aid => {
@@ -452,6 +464,316 @@ pub fn attach_after_save(p: &mut impl Page, log: &mut impl FnMut(&str)) -> Resul
     Ok(resume_attachment(p, publication, log))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Creating an assessment and setting its points.
+//
+// WHAT THE REPO KNOWS (src/mom/learned-rules.md): an existing assessment's settings form is
+// `course/addassessment2.php?id=<aid>&cid=<cid>`; its date inputs are written with the native value
+// setter plus `input`/`change` events and saved with the real submit button; the save redirects to
+// course.php; only a FRESH reload of the form proves what was stored; and a settings save can clear a
+// field that was already right, so no save is run when nothing needs writing.
+//
+// UNVERIFIED LIVE (nothing below has touched the real site): the URL that opens a NEW assessment
+// (`addassessment2.php?block=0&cid=<cid>&tb=b`, the "Add An Item > Assessment" link), the field ids
+// `name` and `defpoints` ("Default points per question"), the `avail` radio (value 0 = hidden), the
+// submit button's label, and that a save lands on course.php. Each is a named constant or a clearly
+// marked script so the supervised run can confirm or correct it.
+// ---------------------------------------------------------------------------------------------
+
+/// How a create ended.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Created {
+    /// An assessment with that name already existed in the class; nothing was written.
+    Existing(Assessment),
+    /// A new assessment was saved and found again on a fresh course page.
+    New(Assessment),
+    /// Fill-only run: the new-assessment form was opened and filled, nothing was saved.
+    Filled,
+}
+
+const ASSESS_FORM: &str = "/course/addassessment2.php";
+
+/// The text of a points value as typed into MyOpenMath: at most two decimals ("2", "14.29").
+/// An error for anything MyOpenMath cannot take as points per question.
+pub fn points_value(points: f32) -> Result<String, String> {
+    let points = f64::from(points);
+    if !points.is_finite() || points <= 0.0 || points > 1000.0 {
+        return Err("Points per question must be more than 0 and no more than 1000.".into());
+    }
+    let text = format!("{:.2}", (points * 100.0).round() / 100.0);
+    Ok(text.trim_end_matches('0').trim_end_matches('.').to_owned())
+}
+
+fn same_points(a: &str, b: &str) -> bool {
+    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+        (Ok(a), Ok(b)) => (a - b).abs() < 0.005,
+        _ => false,
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    norm(a) == norm(b)
+}
+
+fn check_assessment_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 254 {
+        return Err("Give this test a name of 1 to 254 characters before creating it in MyOpenMath.".into());
+    }
+    Ok(name)
+}
+
+fn matches_form(raw: &str, course: u64, assessment: Option<u64>) -> bool {
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    url.origin().ascii_serialization() == MOM && url.path() == ASSESS_FORM
+        && number_param(&url, "cid") == Some(course)
+        && number_param(&url, "id") == assessment
+}
+
+/// Sets the settings boxes named in the package with the native value setter (so the page's Vue
+/// state sees it), and picks "hidden" when asked. Returns the ids it could not set. UNVERIFIED LIVE.
+const ASSESS_FILL_JS: &str = "(q => { const missing = []; /*assess-fill*/ \
+  const el = id => document.getElementById(id) || document.querySelector('[name=\"' + id + '\"]'); \
+  const set = (id, v) => { const e = el(id); if (!e) { missing.push(id); return; } \
+    const proto = e.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; \
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v); \
+    e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); \
+    if (e.value !== v) missing.push(id); }; \
+  if (q.name !== null) set('name', q.name); \
+  if (q.defpoints !== null) set('defpoints', q.defpoints); \
+  if (q.hide) { const r = document.querySelector('input[name=avail][value=\"0\"]'); \
+    if (!r) missing.push('avail'); else { r.click(); if (!r.checked) missing.push('avail'); } } \
+  return missing; })";
+
+/// What the settings form holds right now. UNVERIFIED LIVE.
+const ASSESS_READ_JS: &str = "(() => { /*assess-read*/ \
+  const v = id => (document.getElementById(id) || document.querySelector('[name=\"' + id + '\"]'))?.value ?? null; \
+  const a = document.querySelector('input[name=avail]:checked'); \
+  return {name: v('name'), defpoints: v('defpoints'), avail: a ? a.value : null}; })()";
+
+/// The form's own submit button ("Save Changes" on an existing assessment; the new-assessment label is
+/// UNVERIFIED LIVE, so both common labels are accepted).
+const ASSESS_SUBMIT: &str = "[...document.querySelectorAll('input[type=submit], button')].find(b => \
+  /^(save changes|create assessment|save)$/i.test(((b.value || b.textContent) || '').trim()) \
+  && !b.disabled && b.getClientRects().length > 0)";
+
+/// True once the browser has left the form for the course page (where MyOpenMath sends a save).
+const LEFT_FORM: &str = "location.pathname.endsWith('/course/course.php')";
+
+#[derive(Debug, PartialEq)]
+struct FormValues { name: String, defpoints: String, avail: Option<String> }
+
+/// Opens the new-assessment form (`aid` None) or an existing assessment's settings form.
+fn open_assess_form(p: &mut impl Page, cid: u64, aid: Option<u64>) -> Result<(), String> {
+    let (url, ready) = match aid {
+        None => (format!("{MOM}{ASSESS_FORM}?block=0&cid={cid}&tb=b"), "!!document.getElementById('name')"),
+        Some(aid) => (format!("{MOM}{ASSESS_FORM}?id={aid}&cid={cid}"),
+            "(document.getElementById('name')?.value ?? '') !== ''"),
+    };
+    p.navigate(&url)?;
+    if !p.wait_for(ready, Duration::from_secs(20))? {
+        return Err("MyOpenMath's assessment settings didn't open. Are you still signed in?".into());
+    }
+    if !matches_form(&p.url(), cid, aid) {
+        return Err("MyOpenMath did not open the selected class's assessment settings.".into());
+    }
+    Ok(())
+}
+
+fn read_assess_form(p: &mut impl Page) -> Result<FormValues, String> {
+    let v = p.eval(ASSESS_READ_JS)?;
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    Ok(FormValues {
+        name: text("name").ok_or("MyOpenMath's settings form has no name box.")?,
+        defpoints: text("defpoints").ok_or("MyOpenMath's settings form has no default-points box.")?,
+        avail: text("avail"),
+    })
+}
+
+/// Open a FRESH copy of an assessment's settings and read it (the only proof a save worked).
+fn reload_assess_form(p: &mut impl Page, cid: u64, aid: u64) -> Result<FormValues, String> {
+    open_assess_form(p, cid, Some(aid))?;
+    read_assess_form(p)
+}
+
+/// What to put in the form. `None` leaves a box alone; `hide` picks the hidden radio.
+struct FormJob<'a> { cid: u64, aid: Option<u64>, name: Option<&'a str>, defpoints: Option<&'a str>, hide: bool }
+
+/// Opens the form, fills it, reads it back, and (when `save`) waits `hold` for Stop, then clicks the
+/// form's submit. True when it clicked. Mirrors [`add_question_gated`]: the last safe point is just
+/// before the click, a Stop seen up to the click saves nothing, and an unconfirmed click is an error.
+fn fill_and_submit(
+    p: &mut impl Page, job: &FormJob, save: bool, log: &mut impl FnMut(&str),
+    hold: Duration, stop: &std::sync::atomic::AtomicBool,
+) -> Result<bool, String> {
+    open_assess_form(p, job.cid, job.aid)?;
+    let package = json!({ "name": job.name, "defpoints": job.defpoints, "hide": job.hide });
+    let missing = p.eval(&format!("({ASSESS_FILL_JS})(/*payload*/{package})"))?;
+    if !missing.as_array().is_some_and(Vec::is_empty) {
+        return Err(format!("Some boxes weren't found in MyOpenMath's assessment settings: {missing}"));
+    }
+    let now = read_assess_form(p)?;
+    let wrong = job.name.is_some_and(|n| now.name != n)
+        || job.defpoints.is_some_and(|d| !same_points(&now.defpoints, d))
+        || (job.hide && now.avail.as_deref() != Some("0"));
+    if wrong {
+        return Err("MyOpenMath's settings form did not keep what was typed. Nothing was saved.".into());
+    }
+    if p.eval(&format!("/*assess-submit-find*/ !!({ASSESS_SUBMIT})"))? != Value::Bool(true) {
+        return Err("Couldn't find MyOpenMath's save button for the assessment. Nothing was saved automatically.".into());
+    }
+    if !save {
+        log("The assessment form is filled. Nothing was saved or created.");
+        return Ok(false);
+    }
+    if held_for_stop(hold, stop, log) {
+        return Err("Stopped before saving. Nothing was created or changed in MyOpenMath.".into());
+    }
+    log("Saving the assessment in MyOpenMath…");
+    let clicked = p.click_save(&format!(
+        "/*assess-submit-click*/ (() => {{ const url = new URL(location.href); \
+         if (url.origin !== '{MOM}' || url.pathname !== '{ASSESS_FORM}' || url.searchParams.get('cid') !== '{cid}' \
+           || (url.searchParams.get('id') ?? null) !== {id_check}) return false; \
+         const b = {ASSESS_SUBMIT}; if (b) b.click(); return !!b; }})()",
+        cid = job.cid,
+        id_check = job.aid.map_or("null".to_owned(), |a| format!("'{a}'")),
+    ), stop)?;
+    match clicked {
+        None => Err("Stopped before saving. Nothing was created or changed in MyOpenMath.".into()),
+        Some(Value::Bool(true)) => {
+            if !p.wait_for(LEFT_FORM, Duration::from_secs(30))? {
+                return Err("MyOpenMath did not confirm the save. Check your course page before trying again.".into());
+            }
+            Ok(true)
+        }
+        Some(Value::Bool(false)) => Err("Save was not clicked. You can try again.".into()),
+        Some(_) => Err("MyOpenMath did not confirm the Save click. Check your course page before trying again.".into()),
+    }
+}
+
+/// How many questions an assessment holds now (its question list, `addquestions2.php`).
+fn question_count(p: &mut impl Page, cid: u64, aid: u64) -> Result<usize, String> {
+    p.navigate(&format!("{MOM}/course/addquestions2.php?cid={cid}&aid={aid}"))?;
+    if !matches_destination(&p.url(), "/course/addquestions2.php", cid, aid) {
+        return Err("MyOpenMath did not open the assessment's question list.".into());
+    }
+    let n = p.eval("/*assess-count*/ (Array.isArray(window.itemarray) \
+        ? window.itemarray.filter(r => r[0] !== 'text').length : null)")?;
+    n.as_u64().map(|n| n as usize).ok_or_else(|| "MyOpenMath's assessment question list could not be read.".into())
+}
+
+/// Finds the assessment named `name` in the class, or creates it (hidden from students, with
+/// `points_each` as its default points per question when given). Idempotent: an assessment already
+/// named so in that class is reused untouched. See [`create_assessment_gated`] for the gates.
+pub fn create_assessment(
+    p: &mut impl Page, cid: u64, name: &str, points_each: Option<f32>, log: &mut impl FnMut(&str),
+) -> Result<Assessment, String> {
+    match create_assessment_gated(p, cid, name, points_each, true, log, Duration::ZERO, &STOP_BEFORE_SAVE)? {
+        Created::Existing(a) | Created::New(a) => Ok(a),
+        Created::Filled => Err("The assessment was not saved.".into()),
+    }
+}
+
+/// The gated create. In order: validate the name and points; check the class is one this teacher
+/// teaches; look for an assessment of that name (one → reuse, several → refuse, none → create); open
+/// the new-assessment form and check its address; fill name, points and "hidden"; read the form back;
+/// find the submit button; (when `save`) wait `hold` for Stop and click; then prove it from a FRESH
+/// course page (exactly one new assessment of that name) and a fresh settings reload (hidden, points).
+/// `save` false stops after the form is filled and the button found: the zero-write live probe.
+///
+/// Only assessments listed on the course's top page are seen; one inside a collapsed block is not, so
+/// a same-named assessment there would not be reused (UNVERIFIED LIVE).
+pub fn create_assessment_gated(
+    p: &mut impl Page, cid: u64, name: &str, points_each: Option<f32>, save: bool,
+    log: &mut impl FnMut(&str), hold: Duration, stop: &std::sync::atomic::AtomicBool,
+) -> Result<Created, String> {
+    let name = check_assessment_name(name)?;
+    let points = points_each.map(points_value).transpose()?;
+    log("Checking your classes in MyOpenMath…");
+    if !courses(p)?.iter().any(|c| c.id == cid) {
+        return Err("That class isn't one you teach in MyOpenMath. Pick a class and try again.".into());
+    }
+    log("Looking for an assessment with that name…");
+    let before = assessments(p, cid)?;
+    let same: Vec<&Assessment> = before.iter().filter(|a| same_name(&a.name, name)).collect();
+    match same.as_slice() {
+        [one] => {
+            log("That assessment already exists in the class. Using it.");
+            return Ok(Created::Existing((*one).clone()));
+        }
+        [] => {}
+        _ => return Err(format!("More than one assessment in that class is named “{name}”. Rename or remove the extras first.")),
+    }
+    log("Creating the assessment…");
+    let job = FormJob { cid, aid: None, name: Some(name), defpoints: points.as_deref(), hide: true };
+    if !fill_and_submit(p, &job, save, log, hold, stop)? {
+        return Ok(Created::Filled);
+    }
+    let after = assessments(p, cid)?;
+    let fresh: Vec<&Assessment> = after.iter()
+        .filter(|a| same_name(&a.name, name) && !before.iter().any(|b| b.id == a.id)).collect();
+    let [made] = fresh.as_slice() else {
+        return Err("MyOpenMath did not show exactly one new assessment with that name. Check the course page before trying again.".into());
+    };
+    let made = (*made).clone();
+    let now = reload_assess_form(p, cid, made.id)?;
+    if now.avail.as_deref() != Some("0") {
+        return Err(format!("The assessment “{name}” was created but is not hidden from students. Hide it in MyOpenMath."));
+    }
+    if let Some(points) = &points && !same_points(&now.defpoints, points) {
+        return Err(format!("The assessment “{name}” was created but its default points are {} instead of {points}.", now.defpoints));
+    }
+    log("The assessment is in MyOpenMath.");
+    Ok(Created::New(made))
+}
+
+/// Makes the assessment's default points per question equal `points_each`, the value an attached
+/// question takes (the attach step uses `usedef=true`). Reads first and writes nothing when it already
+/// matches (a settings save can disturb a field that was fine). Refuses to change the default of an
+/// assessment that already holds questions, since those would change too. True when it wrote.
+pub fn ensure_default_points(
+    p: &mut impl Page, cid: u64, aid: u64, points_each: f32, log: &mut impl FnMut(&str),
+    hold: Duration, stop: &std::sync::atomic::AtomicBool,
+) -> Result<bool, String> {
+    let want = points_value(points_each)?;
+    log("Checking the assessment's points…");
+    open_assess_form(p, cid, Some(aid))?;
+    if same_points(&read_assess_form(p)?.defpoints, &want) {
+        return Ok(false);
+    }
+    let held = question_count(p, cid, aid)?;
+    if held > 0 {
+        return Err(format!(
+            "That assessment already has {held} question{} at a different point value. Change its default points in MyOpenMath, or use a new assessment.",
+            if held == 1 { "" } else { "s" }));
+    }
+    let job = FormJob { cid, aid: Some(aid), name: None, defpoints: Some(&want), hide: false };
+    fill_and_submit(p, &job, true, log, hold, stop)?;
+    let now = reload_assess_form(p, cid, aid)?;
+    if !same_points(&now.defpoints, &want) {
+        return Err(format!("MyOpenMath kept {} default points instead of {want}. Check the assessment's settings.", now.defpoints));
+    }
+    Ok(true)
+}
+
+/// [`add_question_gated`] that first makes the assessment's default points per question `points_each`
+/// (when given and when `save`: a fill-only run writes nothing anywhere). The question is then
+/// attached with those defaults. The same `hold` and `stop` guard the points write and the question.
+pub fn add_question_with_points(
+    p: &mut impl Page, cid: u64, aid: u64, q: &MomQuestion, points_each: Option<f32>, save: bool,
+    log: &mut impl FnMut(&str), record: impl FnMut(PublishState) -> Result<(), String>,
+    hold: Duration, stop: &std::sync::atomic::AtomicBool,
+) -> Result<Added, String> {
+    if q.name.trim().is_empty() || q.name.chars().count() > 254 {
+        return Err("Give this question a description of 1 to 254 characters before opening it in MyOpenMath.".into());
+    }
+    if let (true, Some(points)) = (save, points_each) {
+        ensure_default_points(p, cid, aid, points, log, hold, stop)?;
+    }
+    add_question_gated(p, cid, aid, q, save, log, record, hold, stop)
+}
+
 /// The saved MyOpenMath sign-in, if any: (username, password) from the OS keychain.
 pub fn saved_login() -> Option<(String, String)> {
     let user = keyring::Entry::new(KEYRING_SERVICE, "username").ok()?.get_password().ok()?;
@@ -708,5 +1030,343 @@ mod tests {
         assert!(sign_in_with(&mut p, "t\"eacher", "p'a\"ss").unwrap());
         let s = p.scripts.iter().find(|s| s.contains("input[type=password]")).unwrap();
         assert!(s.contains(r#""t\"eacher""#) && s.contains(r#""p'a\"ss""#));
+    }
+
+    // ---- creating an assessment and setting points -------------------------------------------
+
+    /// A MyOpenMath that remembers things: the teacher's classes, each class's assessments with the
+    /// settings the form shows, the form currently open (name, default points, shown/hidden), and
+    /// which question lists hold questions. It only changes anything when the click script runs,
+    /// the way the real site only changes when the form is submitted. Question-editor pages are
+    /// handed to the older [`Fake`], so a points-then-question run goes through both.
+    #[derive(Default)]
+    struct Mom {
+        classes: Vec<(u64, String)>,
+        rows: std::collections::BTreeMap<u64, Vec<Row>>,
+        held: std::collections::BTreeMap<u64, usize>,
+        next_id: u64,
+        at: String,
+        order: Vec<String>,
+        form: Option<Form>,
+        saved: bool,
+        clicks: usize,
+        refuse_form: bool,
+        drop_save: bool,
+        keep_shown: bool,
+        no_submit: bool,
+        lacks: Vec<&'static str>,
+        inner: Option<Fake>,
+        in_inner: bool,
+    }
+    #[derive(Clone)]
+    struct Row { id: u64, name: String, defpoints: String, avail: String }
+    struct Form { cid: u64, edit: Option<u64>, name: String, defpoints: String, avail: String }
+
+    impl Mom {
+        fn new() -> Self { Mom { classes: vec![(1, "Stats".into())], next_id: 100, ..Default::default() } }
+        fn with_assessment(mut self, cid: u64, id: u64, name: &str, defpoints: &str) -> Self {
+            self.rows.entry(cid).or_default().push(Row { id, name: name.into(), defpoints: defpoints.into(), avail: "1".into() });
+            self
+        }
+        fn list(&self, cid: u64) -> Vec<&Row> { self.rows.get(&cid).map(|r| r.iter().collect()).unwrap_or_default() }
+        fn opened_settings(&self) -> bool { self.order.iter().any(|u| u.contains("addassessment2.php")) }
+    }
+
+    fn query(url: &str, key: &str) -> Option<u64> {
+        url::Url::parse(url).ok()?.query_pairs().find(|(k, _)| k == key)?.1.parse().ok()
+    }
+
+    impl Page for Mom {
+        fn navigate(&mut self, url: &str) -> Result<(), String> {
+            self.order.push(url.into());
+            self.in_inner = ["moddataset", "addquestions2", "modquestion2"].iter().any(|k| url.contains(k));
+            if self.in_inner { return self.inner.as_mut().expect("question pages need the inner fake").navigate(url); }
+            self.at = url.into();
+            self.form = None;
+            if url.contains("addassessment2.php") {
+                let cid = query(url, "cid").unwrap_or(0);
+                if !self.classes.iter().any(|c| c.0 == cid) { self.at = format!("{MOM}/index.php"); return Ok(()); }
+                let edit = query(url, "id");
+                self.form = match edit {
+                    None => Some(Form { cid, edit, name: String::new(), defpoints: "10".into(), avail: "1".into() }),
+                    Some(id) => self.list(cid).into_iter().find(|r| r.id == id)
+                        .map(|r| Form { cid, edit, name: r.name.clone(), defpoints: r.defpoints.clone(), avail: r.avail.clone() }),
+                };
+            }
+            Ok(())
+        }
+        fn eval(&mut self, js: &str) -> Result<Value, String> {
+            if js.contains("/*assess-fill*/") {
+                let payload: Value = serde_json::from_str(js.split_once("/*payload*/").unwrap().1.trim_end().trim_end_matches(')')).unwrap();
+                let (lacks, form) = (self.lacks.clone(), self.form.as_mut().expect("fill needs an open form"));
+                let mut missing = vec![];
+                if let Some(n) = payload["name"].as_str() { if lacks.contains(&"name") { missing.push("name") } else { form.name = n.into() } }
+                if let Some(d) = payload["defpoints"].as_str() { if lacks.contains(&"defpoints") { missing.push("defpoints") } else { form.defpoints = d.into() } }
+                if payload["hide"] == json!(true) { if lacks.contains(&"avail") { missing.push("avail") } else if !self.keep_shown { form.avail = "0".into() } }
+                return Ok(json!(missing));
+            }
+            if js.contains("/*assess-read*/") {
+                let f = self.form.as_ref().expect("read needs an open form");
+                return Ok(json!({"name": f.name, "defpoints": f.defpoints, "avail": f.avail}));
+            }
+            if js.contains("/*assess-submit-find*/") { return Ok(json!(self.form.is_some() && !self.no_submit)); }
+            if js.contains("/*assess-submit-click*/") {
+                // The script only clicks when it is still on this class's form; mirror that check.
+                let f = self.form.as_ref().expect("click needs an open form");
+                assert!(js.contains(&format!("get('cid') !== '{}'", f.cid)), "the click must re-check the class");
+                assert!(js.contains(&format!("!== {}", f.edit.map_or("null".to_owned(), |a| format!("'{a}'")))), "the click must re-check the assessment id");
+                self.clicks += 1;
+                let (cid, edit, name, defpoints, avail) = (f.cid, f.edit, f.name.clone(), f.defpoints.clone(), f.avail.clone());
+                if !self.drop_save {
+                    let rows = self.rows.entry(cid).or_default();
+                    match edit {
+                        Some(id) => if let Some(r) = rows.iter_mut().find(|r| r.id == id) { r.defpoints = defpoints; r.name = name; r.avail = avail; },
+                        None => { rows.push(Row { id: self.next_id, name, defpoints, avail }); self.next_id += 1; }
+                    }
+                }
+                self.saved = true;
+                self.at = format!("{MOM}/course/course.php?folder=0&cid={cid}");
+                self.form = None;
+                return Ok(json!(true));
+            }
+            if js.contains("/*assess-count*/") {
+                let aid = query(&self.inner.as_ref().unwrap().at, "aid").unwrap();
+                return Ok(json!(self.held.get(&aid).copied().unwrap_or(0)));
+            }
+            if self.in_inner { return self.inner.as_mut().unwrap().eval(js); }
+            if js.contains("transfercourse") {
+                return Ok(json!(self.classes.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>()));
+            }
+            if js.contains("assess2/?cid=") {
+                let cid = query(&self.at, "cid").unwrap_or(0);
+                return Ok(json!(self.list(cid).iter().map(|r| json!({"id": r.id, "name": r.name})).collect::<Vec<_>>()));
+            }
+            Ok(Value::Null)
+        }
+        fn wait_for(&mut self, cond: &str, limit: Duration) -> Result<bool, String> {
+            if cond.contains("getElementById('name')") { return Ok(self.form.is_some() && !self.refuse_form); }
+            if cond == LEFT_FORM { return Ok(self.saved); }
+            if self.in_inner { return self.inner.as_mut().unwrap().wait_for(cond, limit); }
+            Ok(true)
+        }
+        fn url(&mut self) -> String { if self.in_inner { self.inner.as_mut().unwrap().url() } else { self.at.clone() } }
+    }
+
+    fn log_nothing() -> impl FnMut(&str) { |_: &str| {} }
+    fn no_stop() -> AtomicBool { AtomicBool::new(false) }
+
+    #[test]
+    fn creating_makes_one_hidden_assessment_with_the_points() {
+        let mut mom = Mom::new().with_assessment(1, 5, "Chapter 4 Group Test", "10");
+        let made = create_assessment(&mut mom, 1, "  Chapter 5 Group Test ", Some(2.0), &mut log_nothing()).unwrap();
+        assert_eq!(made, Assessment { id: 100, name: "Chapter 5 Group Test".into() });
+        assert_eq!(mom.list(1).len(), 2, "exactly one was added");
+        let row = mom.list(1).into_iter().find(|r| r.id == 100).unwrap().clone();
+        assert_eq!((row.defpoints.as_str(), row.avail.as_str()), ("2", "0"), "default points set and hidden from students");
+        assert_eq!(mom.clicks, 1);
+        assert!(mom.order.iter().any(|u| u.ends_with("addassessment2.php?block=0&cid=1&tb=b")), "{:?}", mom.order);
+        assert!(mom.order.last().unwrap().contains("addassessment2.php?id=100&cid=1"), "ends on a fresh reload");
+    }
+
+    #[test]
+    fn an_assessment_that_already_has_the_name_is_reused_not_duplicated() {
+        for typed in ["Chapter 5 Group Test", "  chapter 5   GROUP test "] {
+            let mut mom = Mom::new().with_assessment(1, 7, "Chapter 5 Group Test", "10");
+            let got = create_assessment(&mut mom, 1, typed, Some(3.0), &mut log_nothing()).unwrap();
+            assert_eq!(got.id, 7);
+            assert_eq!(mom.list(1).len(), 1);
+            assert!(!mom.opened_settings(), "reuse opens no settings form");
+            assert_eq!(mom.clicks, 0);
+            assert_eq!(mom.list(1)[0].defpoints, "10", "reuse leaves the assessment untouched");
+        }
+        // The same name in ANOTHER class is not a match.
+        let mut mom = Mom::new().with_assessment(2, 7, "Chapter 5 Group Test", "10");
+        mom.classes.push((2, "Algebra".into()));
+        assert_eq!(create_assessment(&mut mom, 1, "Chapter 5 Group Test", None, &mut log_nothing()).unwrap().id, 100);
+    }
+
+    #[test]
+    fn two_assessments_with_the_name_are_refused_not_guessed() {
+        let mut mom = Mom::new().with_assessment(1, 7, "Quiz", "10").with_assessment(1, 8, "quiz", "10");
+        let e = create_assessment(&mut mom, 1, "Quiz", None, &mut log_nothing()).unwrap_err();
+        assert!(e.contains("More than one"), "{e}");
+        assert_eq!((mom.clicks, mom.list(1).len()), (0, 2));
+    }
+
+    #[test]
+    fn fill_only_opens_and_checks_the_form_but_writes_nothing() {
+        let mut mom = Mom::new();
+        let r = create_assessment_gated(&mut mom, 1, "Quiz", Some(2.5), false, &mut log_nothing(), Duration::ZERO, &no_stop());
+        assert_eq!(r, Ok(Created::Filled));
+        assert_eq!((mom.clicks, mom.list(1).len()), (0, 0));
+        assert!(mom.opened_settings());
+    }
+
+    #[test]
+    fn stop_before_save_creates_nothing_and_is_used_up() {
+        for stop_first in [true, false] {
+            let mut mom = Mom::new();
+            let stop = AtomicBool::new(stop_first);
+            let r = std::thread::scope(|s| {
+                if !stop_first { s.spawn(|| { std::thread::sleep(Duration::from_millis(200)); stop.store(true, SeqCst); }); }
+                create_assessment_gated(&mut mom, 1, "Quiz", None, true, &mut log_nothing(), Duration::from_secs(10), &stop)
+            });
+            assert!(r.unwrap_err().starts_with("Stopped before saving"));
+            assert_eq!((mom.clicks, mom.list(1).len()), (0, 0));
+            assert!(!stop.load(SeqCst), "the press is consumed");
+        }
+    }
+
+    #[test]
+    fn the_hold_counts_down_before_a_create_is_clicked() {
+        let mut mom = Mom::new();
+        let (stop, mut lines) = (no_stop(), Vec::<String>::new());
+        create_assessment_gated(&mut mom, 1, "Quiz", None, true, &mut |l| lines.push(l.into()), Duration::from_millis(1100), &stop).unwrap();
+        assert!(lines.iter().any(|l| is_save_hold(l)), "{lines:?}");
+        assert_eq!(mom.clicks, 1);
+    }
+
+    #[test]
+    fn create_refuses_what_it_cannot_do_and_writes_nothing() {
+        let attempt = |mom: &mut Mom, cid: u64, name: &str, pts: Option<f32>| create_assessment(mom, cid, name, pts, &mut log_nothing());
+        let mut m = Mom::new();
+        assert!(attempt(&mut m, 9, "Quiz", None).unwrap_err().contains("isn't one you teach"), "class missing");
+        assert!(attempt(&mut m, 1, "   ", None).unwrap_err().contains("1 to 254"), "name empty");
+        assert!(attempt(&mut m, 1, &"x".repeat(255), None).unwrap_err().contains("1 to 254"), "name too long");
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, 5000.0] {
+            assert!(attempt(&mut m, 1, "Quiz", Some(bad)).unwrap_err().contains("Points per question"), "{bad}");
+        }
+        assert!(m.order.is_empty() || !m.opened_settings(), "nothing was opened for a refused request");
+        assert_eq!(m.clicks, 0);
+
+        let mut m = Mom::new(); m.refuse_form = true;
+        assert!(attempt(&mut m, 1, "Quiz", None).unwrap_err().contains("didn't open"), "page refuses the form");
+
+        let mut m = Mom::new(); m.lacks = vec!["defpoints"];
+        assert!(attempt(&mut m, 1, "Quiz", Some(2.0)).unwrap_err().contains("defpoints"), "a box is missing");
+        assert_eq!(m.clicks, 0);
+
+        let mut m = Mom::new(); m.no_submit = true;
+        assert!(attempt(&mut m, 1, "Quiz", None).unwrap_err().contains("save button"));
+        assert_eq!(m.clicks, 0);
+
+        let mut m = Mom::new(); m.drop_save = true;
+        assert!(attempt(&mut m, 1, "Quiz", None).unwrap_err().contains("exactly one new assessment"), "click that stored nothing");
+        assert_eq!(m.list(1).len(), 0);
+
+        let mut m = Mom::new(); m.keep_shown = true;
+        let e = attempt(&mut m, 1, "Quiz", None).unwrap_err();
+        assert!(e.contains("did not keep what was typed"), "{e}");
+        assert_eq!(m.clicks, 0, "a form that did not take the hidden choice is never saved");
+    }
+
+    #[test]
+    fn a_page_that_ignores_the_form_after_the_click_is_caught_on_the_fresh_reload() {
+        // The form took everything, but the saved assessment came back shown: fail closed.
+        struct ShowsAfterSave(Mom);
+        impl Page for ShowsAfterSave {
+            fn navigate(&mut self, u: &str) -> Result<(), String> { self.0.navigate(u) }
+            fn eval(&mut self, js: &str) -> Result<Value, String> {
+                let v = self.0.eval(js)?;
+                if js.contains("/*assess-submit-click*/") { for r in self.0.rows.values_mut().flatten() { r.avail = "1".into(); } }
+                Ok(v)
+            }
+            fn wait_for(&mut self, c: &str, l: Duration) -> Result<bool, String> { self.0.wait_for(c, l) }
+            fn url(&mut self) -> String { self.0.url() }
+        }
+        let mut shows = ShowsAfterSave(Mom::new());
+        let e = create_assessment(&mut shows, 1, "Quiz", None, &mut log_nothing()).unwrap_err();
+        assert!(e.contains("not hidden from students"), "{e}");
+    }
+
+    #[test]
+    fn default_points_are_read_first_and_only_written_when_they_differ() {
+        let two = |m: &mut Mom| ensure_default_points(m, 1, 2, 2.0, &mut log_nothing(), Duration::ZERO, &no_stop());
+        // Already right (even typed "2.00"): no write at all.
+        let mut m = Mom::new().with_assessment(1, 2, "T", "2.00");
+        assert_eq!(two(&mut m), Ok(false));
+        assert_eq!(m.clicks, 0);
+        // Empty assessment with another default: written, and proven from a fresh reload.
+        let mut m = Mom::new().with_assessment(1, 2, "T", "10");
+        m.inner = Some(ready_to_save());
+        assert_eq!(two(&mut m), Ok(true));
+        assert_eq!((m.clicks, m.list(1)[0].defpoints.as_str()), (1, "2"));
+        assert_eq!(m.list(1)[0].avail, "1", "points are written without touching visibility");
+        // A page that lets the value revert is an error.
+        let mut m = Mom::new().with_assessment(1, 2, "T", "10");
+        m.inner = Some(ready_to_save());
+        m.drop_save = true;
+        assert!(two(&mut m).unwrap_err().contains("kept 10 default points"));
+    }
+
+    #[test]
+    fn default_points_of_an_assessment_with_questions_are_never_changed() {
+        let mut m = Mom::new().with_assessment(1, 2, "T", "10");
+        m.inner = Some(ready_to_save());
+        m.held.insert(2, 3);
+        let e = ensure_default_points(&mut m, 1, 2, 2.0, &mut log_nothing(), Duration::ZERO, &no_stop()).unwrap_err();
+        assert!(e.contains("already has 3 questions"), "{e}");
+        assert_eq!((m.clicks, m.list(1)[0].defpoints.as_str()), (0, "10"));
+    }
+
+    #[test]
+    fn fractional_points_are_written_to_two_places_and_read_back() {
+        assert_eq!(points_value(100.0 / 7.0), Ok("14.29".into()));
+        assert_eq!(points_value(2.0), Ok("2".into()));
+        assert_eq!(points_value(2.5), Ok("2.5".into()));
+        let mut m = Mom::new();
+        create_assessment(&mut m, 1, "Quiz", Some(100.0 / 7.0), &mut log_nothing()).unwrap();
+        assert_eq!(m.list(1)[0].defpoints, "14.29");
+    }
+
+    fn mom_with_editor() -> Mom {
+        let mut m = Mom::new().with_assessment(1, 2, "Chapter 5 Group Test", "10");
+        m.inner = Some(ready_to_save());
+        m
+    }
+
+    #[test]
+    fn a_question_added_with_points_sets_the_points_first_then_saves_the_question() {
+        let (stop, mut m) = (no_stop(), mom_with_editor());
+        let mut journal = Vec::new();
+        let r = add_question_with_points(&mut m, 1, 2, &q(), Some(2.0), true, &mut log_nothing(),
+            |s| { journal.push(s); Ok(()) }, Duration::ZERO, &stop);
+        assert_eq!(r, Ok(Added::Saved(PUBLICATION)));
+        assert_eq!(m.list(1)[0].defpoints, "2");
+        assert_eq!(journal, vec![PublishState::AwaitingConfirmation, PublishState::SavedToSet(PUBLICATION)]);
+        let at = |needle: &str| m.order.iter().position(|u| u.contains(needle)).unwrap();
+        assert!(at("addassessment2.php?id=2") < at("moddataset.php"), "points before the question editor: {:?}", m.order);
+        assert!(m.inner.as_ref().unwrap().scripts.iter().any(|s| s.contains("b.click()")));
+    }
+
+    #[test]
+    fn without_points_or_without_save_no_points_form_is_opened() {
+        let stop = no_stop();
+        let mut m = mom_with_editor();
+        add_question_with_points(&mut m, 1, 2, &q(), None, true, &mut log_nothing(), |_| Ok(()), Duration::ZERO, &stop).unwrap();
+        assert!(!m.opened_settings(), "no points asked for, none written");
+        let mut m = mom_with_editor();
+        let r = add_question_with_points(&mut m, 1, 2, &q(), Some(2.0), false, &mut log_nothing(), |_| Ok(()), Duration::ZERO, &stop);
+        assert_eq!(r, Ok(Added::Filled));
+        assert!(!m.opened_settings() && m.clicks == 0, "a fill-only run writes nothing, points included");
+    }
+
+    #[test]
+    fn stop_during_the_points_step_leaves_the_assessment_and_the_question_alone() {
+        let stop = AtomicBool::new(true);
+        let mut m = mom_with_editor();
+        let r = add_question_with_points(&mut m, 1, 2, &q(), Some(2.0), true, &mut log_nothing(), |_| panic!("nothing is recorded"), SAVE_HOLD, &stop);
+        assert!(r.unwrap_err().starts_with("Stopped before saving"));
+        assert_eq!((m.clicks, m.list(1)[0].defpoints.as_str()), (0, "10"));
+        assert!(!m.order.iter().any(|u| u.contains("moddataset")), "the question editor was never opened");
+    }
+
+    #[test]
+    fn a_bad_question_name_is_refused_before_any_points_are_written() {
+        let mut bad = q(); bad.name = "  ".into();
+        let mut m = mom_with_editor();
+        let r = add_question_with_points(&mut m, 1, 2, &bad, Some(2.0), true, &mut log_nothing(), |_| Ok(()), Duration::ZERO, &no_stop());
+        assert!(r.unwrap_err().contains("description"));
+        assert!(m.order.is_empty());
     }
 }
