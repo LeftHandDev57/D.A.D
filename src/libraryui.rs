@@ -56,7 +56,12 @@ struct LabelState {
 }
 
 impl LabelState {
-    fn doc(&mut self) -> &mut Labels { self.doc.get_or_insert_with(Labels::load) }
+    fn doc(&mut self) -> &mut Labels {
+        // The account's copy replaced the file: read it again, or this copy would be saved over it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::share::presets_sync::take_pulled("labels") { self.doc = None; }
+        self.doc.get_or_insert_with(Labels::load)
+    }
 
     /// Makes a change and keeps it on disk. A change that cannot be made says why, in `note`.
     fn change<R>(&mut self, make: impl FnOnce(&mut Labels) -> Result<R, String>) -> Option<R> {

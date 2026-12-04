@@ -4476,7 +4476,12 @@ impl ComposeAction {
             Self::Plan => format!("Plan {count} Questions"),
             Self::Read => if st.worksheet_files.len() == 1 { "Read It and Plan".into() } else { format!("Read {} Files and Plan", st.worksheet_files.len()) },
             Self::Book => "Find the Section".into(),
-            Self::Test => format!("Plan {}", crate::mom::testrequest::title_for(st.test_pick.my.as_deref(), st.test_pick.kind, st.test_pick.chapter)),
+            Self::Test => {
+                #[cfg(not(target_arch = "wasm32"))]
+                { format!("Plan {}", crate::mom::testrequest::title_for(st.test_pick.my.as_deref(), st.test_pick.kind, st.test_pick.chapter)) }
+                #[cfg(target_arch = "wasm32")]
+                { "Plan the Test".into() }
+            }
             Self::Cpm => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(section) = crate::mom::ebook::cpm_section(&st.form.topic_text) { return format!("Plan From Section {section}"); }
@@ -4729,6 +4734,9 @@ fn find_book_section(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
     }
 }
 
+
+#[cfg(target_arch = "wasm32")]
+fn test_missing(_st: &State) -> Option<&'static str> { None }
 
 /// What stops "Plan the test": the lists under the box, until each is filled.
 #[cfg(not(target_arch = "wasm32"))]
