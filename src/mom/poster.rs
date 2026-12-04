@@ -473,11 +473,15 @@ pub fn attach_after_save(p: &mut impl Page, log: &mut impl FnMut(&str)) -> Resul
 // course.php; only a FRESH reload of the form proves what was stored; and a settings save can clear a
 // field that was already right, so no save is run when nothing needs writing.
 //
-// UNVERIFIED LIVE (nothing below has touched the real site): the URL that opens a NEW assessment
-// (`addassessment2.php?block=0&cid=<cid>&tb=b`, the "Add An Item > Assessment" link), the field ids
-// `name` and `defpoints` ("Default points per question"), the `avail` radio (value 0 = hidden), the
-// submit button's label, and that a save lands on course.php. Each is a named constant or a clearly
-// marked script so the supervised run can confirm or correct it.
+// VERIFIED LIVE 2026-12-04 (scratch test in a scratch class, created, re-found, deleted): the new-test form
+// is `addassessment2.php?block=0&cid=<cid>&tb=b`; it has a `name` box, an `avail` radio (0 = Hide,
+// 1 = Show by Dates) and a "Create Assessment" button; saving lands on the new test's question list
+// (`addquestions2.php`); a fresh reload of the settings shows the name and avail=0; a second create with
+// the same name finds it and writes nothing. The form has NO default-points box. On the question list
+// (`addquestions2.php?aid=&cid=`) points are the `defpts` box ("Default") and one `pts-N` box per question;
+// changing `defpts` alone does not save, and an empty test has no Done button.
+// STILL UNVERIFIED: saving points (needs a question in the test, then `pts-N`/`defpts` and Done), and a
+// same-named test inside a collapsed block (only the course page's top level is searched).
 // ---------------------------------------------------------------------------------------------
 
 /// How a create ended.
@@ -559,7 +563,9 @@ const ASSESS_SUBMIT: &str = "[...document.querySelectorAll('input[type=submit], 
   && !b.disabled && b.getClientRects().length > 0)";
 
 /// True once the browser has left the form for the course page (where MyOpenMath sends a save).
-const LEFT_FORM: &str = "location.pathname.endsWith('/course/course.php')";
+/// A new assessment's save lands on its question list (`addquestions2.php`, seen live 2026-12-04); an
+/// existing assessment's settings save goes to the course page.
+const LEFT_FORM: &str = "(location.pathname.endsWith('/course/course.php') || location.pathname.endsWith('/course/addquestions2.php'))";
 
 #[derive(Debug, PartialEq)]
 struct FormValues { name: String, defpoints: String, avail: Option<String> }
