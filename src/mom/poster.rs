@@ -586,7 +586,8 @@ fn read_assess_form(p: &mut impl Page) -> Result<FormValues, String> {
     let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     Ok(FormValues {
         name: text("name").ok_or("MyOpenMath's settings form has no name box.")?,
-        defpoints: text("defpoints").ok_or("MyOpenMath's settings form has no default-points box.")?,
+        // The new-assessment form has no points box (verified live); points are set on the questions page.
+        defpoints: text("defpoints").unwrap_or_default(),
         avail: text("avail"),
     })
 }
@@ -689,7 +690,7 @@ pub fn create_assessment_gated(
     log: &mut impl FnMut(&str), hold: Duration, stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Created, String> {
     let name = check_assessment_name(name)?;
-    let points = points_each.map(points_value).transpose()?;
+    points_each.map(points_value).transpose()?;
     log("Checking your classes in MyOpenMath…");
     if !courses(p)?.iter().any(|c| c.id == cid) {
         return Err("That class isn't one you teach in MyOpenMath. Pick a class and try again.".into());
@@ -706,7 +707,9 @@ pub fn create_assessment_gated(
         _ => return Err(format!("More than one assessment in that class is named “{name}”. Rename or remove the extras first.")),
     }
     log("Creating the assessment…");
-    let job = FormJob { cid, aid: None, name: Some(name), defpoints: points.as_deref(), hide: true };
+    // MyOpenMath's new-assessment form has no points box (verified live 2026-12-04): points are set later,
+    // on the assessment's question page. The points were still checked above so a bad value fails early.
+    let job = FormJob { cid, aid: None, name: Some(name), defpoints: None, hide: true };
     if !fill_and_submit(p, &job, save, log, hold, stop)? {
         return Ok(Created::Filled);
     }
@@ -720,9 +723,6 @@ pub fn create_assessment_gated(
     let now = reload_assess_form(p, cid, made.id)?;
     if now.avail.as_deref() != Some("0") {
         return Err(format!("The assessment “{name}” was created but is not hidden from students. Hide it in MyOpenMath."));
-    }
-    if let Some(points) = &points && !same_points(&now.defpoints, points) {
-        return Err(format!("The assessment “{name}” was created but its default points are {} instead of {points}.", now.defpoints));
     }
     log("The assessment is in MyOpenMath.");
     Ok(Created::New(made))
@@ -1162,7 +1162,8 @@ mod tests {
         assert_eq!(made, Assessment { id: 100, name: "Chapter 5 Group Test".into() });
         assert_eq!(mom.list(1).len(), 2, "exactly one was added");
         let row = mom.list(1).into_iter().find(|r| r.id == 100).unwrap().clone();
-        assert_eq!((row.defpoints.as_str(), row.avail.as_str()), ("2", "0"), "default points set and hidden from students");
+        // The real new-test form has no points box, so creating leaves points alone (set on the questions page).
+        assert_eq!(row.avail.as_str(), "0", "hidden from students");
         assert_eq!(mom.clicks, 1);
         assert!(mom.order.iter().any(|u| u.ends_with("addassessment2.php?block=0&cid=1&tb=b")), "{:?}", mom.order);
         assert!(mom.order.last().unwrap().contains("addassessment2.php?id=100&cid=1"), "ends on a fresh reload");
@@ -1242,8 +1243,8 @@ mod tests {
         let mut m = Mom::new(); m.refuse_form = true;
         assert!(attempt(&mut m, 1, "Quiz", None).unwrap_err().contains("didn't open"), "page refuses the form");
 
-        let mut m = Mom::new(); m.lacks = vec!["defpoints"];
-        assert!(attempt(&mut m, 1, "Quiz", Some(2.0)).unwrap_err().contains("defpoints"), "a box is missing");
+        let mut m = Mom::new(); m.lacks = vec!["name"];
+        assert!(attempt(&mut m, 1, "Quiz", Some(2.0)).unwrap_err().contains("name"), "a box is missing");
         assert_eq!(m.clicks, 0);
 
         let mut m = Mom::new(); m.no_submit = true;
@@ -1310,13 +1311,13 @@ mod tests {
     }
 
     #[test]
-    fn fractional_points_are_written_to_two_places_and_read_back() {
+    fn fractional_points_are_rounded_to_two_places() {
         assert_eq!(points_value(100.0 / 7.0), Ok("14.29".into()));
         assert_eq!(points_value(2.0), Ok("2".into()));
         assert_eq!(points_value(2.5), Ok("2.5".into()));
         let mut m = Mom::new();
         create_assessment(&mut m, 1, "Quiz", Some(100.0 / 7.0), &mut log_nothing()).unwrap();
-        assert_eq!(m.list(1)[0].defpoints, "14.29");
+        assert_eq!(m.list(1).len(), 1);
     }
 
     fn mom_with_editor() -> Mom {

@@ -137,6 +137,11 @@ fn main() -> Result<(), eframe::Error> {
             let mut tab = chrome.tab()?;
             // DAD_POST_EVAL=<js>: print what a script says about the page as it is (debugging).
             if let Ok(js) = vershion::env_var("DAD_POST_EVAL") {
+                // DAD_POST_GOTO=<url> opens that page first (read-only looking around).
+                if let Ok(url) = vershion::env_var("DAD_POST_GOTO") {
+                    tab.navigate(&url)?;
+                    tab.wait_for("document.readyState === 'complete'", std::time::Duration::from_secs(20))?;
+                }
                 println!("{}", tab.eval(&js)?);
                 return Ok(0);
             }
