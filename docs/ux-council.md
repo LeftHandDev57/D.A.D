@@ -653,4 +653,6 @@ Opus 5.5 and GPT-6.2 Sol (both high) graded how intuitive the make-a-test flow i
 - The slider is an aim ("Aim for 7 saved · 3 new"), defaulting to the chapter's saved questions for the ticked lessons; the draft says plainly how many saved questions it took.
 - The draft reads "Draft test · N questions", the step chip says Draft, "Change test settings" goes back with everything kept, and "Use a saved one" opens the picker on the test's book.
 
-Open: a "Put in my saved ones" button for a shortfall; sorting that picker to the chapter's pool; a check with the real AI.
+- When the draft holds fewer saved questions than the mix asked for, "Put in my saved ones (N)" fills the new lines from the chapter's saved questions (ticked lessons only) and names each line by its saved question.
+
+Open: sorting the "Use a saved one" picker to the chapter's pool; a check with the real AI; the draft's Write button sits below a long checklist.
