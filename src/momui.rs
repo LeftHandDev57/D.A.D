@@ -1141,6 +1141,14 @@ struct State {
     /// The title of the test being drafted, so its plan reads as a draft test.
     #[cfg(not(target_arch = "wasm32"))]
     test_title: Option<String>,
+    /// Saved questions fetched for "Put in my saved ones", waiting to be placed in the draft.
+    #[cfg(not(target_arch = "wasm32"))]
+    test_fill: Arc<Mutex<Option<Vec<crate::mom::ebook::Candidate>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    test_fill_busy: bool,
+    /// The fill was tried for this draft, so a shortfall left is all the chapter holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    test_fill_tried: bool,
     #[cfg(not(target_arch = "wasm32"))]
     test_save_name: String,
     #[cfg(not(target_arch = "wasm32"))]
@@ -3179,6 +3187,8 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
             }
             // What the plan found, where it is read before the list (not after it, below the fold).
             for note in &notes { ui.add(egui::Label::new(theme::muted(note).size(12.5)).wrap()); }
+            #[cfg(not(target_arch = "wasm32"))]
+            if draft_test { test_fill_row(ui, st); }
         } else if writing {
             let done = run_done.min(writing_total);
             pageshell::heading(ui, &if writing_total == 1 { "Writing 1 question".to_string() } else { format!("Writing {writing_total} questions") });
@@ -5176,6 +5186,8 @@ fn plan_test(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, count:
     if !typed.is_empty() { request.push_str(&format!("\nThe teacher wrote: {typed}\nThe book, chapter and kind of test named above are final, even if the note says otherwise.")); }
     st.batch_title = Some(title.clone());
     st.test_title = Some(title.clone());
+    st.test_fill_tried = false;
+    st.test_fill_busy = false;
     st.worksheet_mode = true;
     st.current = None;
     st.preview_html = None;
@@ -5198,6 +5210,59 @@ fn plan_test(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, count:
         });
         finish(&job, &ctx, Outcome::EbookPlan { result, reuse_target: reuse_target.min(count), note: None });
     });
+}
+
+/// When the draft holds fewer saved questions than the mix asked for, one button puts the chapter's
+/// saved questions into the lines that are still new, so the teacher need not swap them one by one.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_fill_row(ui: &mut Ui, st: &mut State) {
+    use crate::mom::ebook;
+    // Questions that have arrived are placed in the first new lines.
+    let arrived = st.test_fill.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(candidates) = arrived {
+        st.test_fill_busy = false;
+        st.test_fill_tried = true;
+        let total = st.library.worksheet.as_ref().map_or(0, |batch| batch.pending.len());
+        let target = test_saved_now(st, total);
+        if let Some(batch) = st.library.worksheet.as_mut() {
+            let used: std::collections::HashSet<String> = batch.pending.iter().filter_map(|p| p.source.reuse_source.clone()).collect();
+            let mut reused = used.len();
+            // The pool holds each question once, so those not already in the draft are all new to it.
+            let mut fresh = candidates.into_iter().filter(|candidate| !used.contains(&candidate.source)).collect::<Vec<_>>().into_iter();
+            for problem in batch.pending.iter_mut().filter(|p| !p.skip && p.source.reuse_source.is_none()) {
+                if reused >= target { break; }
+                let Some(candidate) = fresh.next() else { break };
+                // The line names the saved question that is now in it.
+                if !candidate.title.trim().is_empty() { problem.source.text = candidate.title.trim().to_owned(); }
+                problem.source.reuse_source = Some(candidate.source);
+                reused += 1;
+            }
+            let new = batch.pending.len() - reused;
+            batch.notes = vec![format!("{reused} of the {} questions are your saved ones; the other {new} are new. Press “Use a saved one” on a new line to swap another in.", batch.pending.len())];
+        }
+        save_worksheet(st);
+    }
+    let (total, reused) = st.library.worksheet.as_ref().map_or((0, 0), |batch| (batch.pending.len(), batch.pending.iter().filter(|p| p.source.reuse_source.is_some()).count()));
+    let target = test_saved_now(st, total);
+    if target == 0 || reused >= target { return; }
+    if st.test_fill_busy { ui.label(theme::muted("Looking through your saved questions…").size(12.5)); return; }
+    if st.test_fill_tried {
+        ui.label(theme::muted("That is every saved question that fits these lessons.").size(12.5));
+        return;
+    }
+    if crate::kit::secondary(ui, &format!("Put in my saved ones ({})", target - reused), 32.0)
+        .on_hover_text("Fill the new lines with saved questions for this chapter").clicked() {
+        let TestPick { kind, book: Some(book), chapter: Some(chapter), .. } = st.test_pick.clone() else { return };
+        st.test_fill_busy = true;
+        let (slot, ctx, off, index) = (st.test_fill.clone(), ui.ctx().clone(), st.test_off.clone(), ebook::bank_index());
+        let saved: Vec<_> = st.library.questions.iter().filter(|draft| draft.passed && !draft.needs_check)
+            .map(|draft| ebook::Candidate { title: MomQuestion::parse(&draft.src).name, source: draft.src.clone() }).collect();
+        run_bg(async move {
+            let found = ebook::chapter_pool(index.as_deref(), saved, book, chapter, kind, &off).map(|pool| pool.candidates).unwrap_or_default();
+            if let Ok(mut slot) = slot.lock() { *slot = Some(found); }
+            ctx.request_repaint();
+        });
+    }
 }
 
 /// A set planned from the teacher's own words: the plan is the same checklist a worksheet or a
