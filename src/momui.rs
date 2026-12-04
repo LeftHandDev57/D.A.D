@@ -2348,7 +2348,7 @@ fn library_page(ui: &mut Ui, st: &mut State) {
     {
         use crate::libraryui::Act;
         let index = crate::mom::ebook::bank_index();
-        let mine = || st.library.questions.iter().map(|saved| crate::mom::library::Mine { source: saved.src.clone(), passed: saved.passed, needs_check: saved.needs_check }).collect();
+        let mine = || st.library.questions.iter().map(|saved| crate::mom::library::Mine { id: saved.id.clone(), source: saved.src.clone(), passed: saved.passed, needs_check: saved.needs_check }).collect();
         let act = crate::libraryui::show(ui, &mut st.library_page, index, &st.engine, mine);
         match act {
             Some(Act::OpenMine(source)) => {
