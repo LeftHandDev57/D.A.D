@@ -1,6 +1,7 @@
 //! A teacher's own kinds of test: "Friday quiz — 8 questions, 6 saved, 2 points each, Period 3".
 //! Each remembers the presets a teacher keeps retyping, and joins the Test list beside Group test
-//! and Individual test. They are kept on this computer (`mom/test-types.json`).
+//! and Individual test. They are kept on this computer (`mom/test-types.json`), and follow the teacher to their other
+//! computers through their D.A.D account (`share::presets_sync`).
 
 use super::testrequest::Kind;
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,12 @@ pub fn points_text(points: f32) -> String {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct TestTypes { pub types: Vec<TestType> }
+pub struct TestTypes {
+    /// When the list last changed, in unix milliseconds (0: never saved here). The newest copy wins when the list is
+    /// synced to the teacher's D.A.D account (`share::presets_sync`).
+    pub updated_at: u64,
+    pub types: Vec<TestType>,
+}
 
 impl TestTypes {
     pub fn load() -> Self { crate::store::load_json(FILE).unwrap_or_default() }
@@ -82,14 +88,20 @@ impl TestTypes {
             Some(old) => *old = ty,
             None => self.types.push(ty),
         }
+        self.touch();
         Ok(())
     }
 
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.types.len();
         self.types.retain(|t| !t.name.eq_ignore_ascii_case(name.trim()));
-        self.types.len() != before
+        let removed = self.types.len() != before;
+        if removed { self.touch(); }
+        removed
     }
+
+    /// Stamps a change, always later than the stamp before it.
+    fn touch(&mut self) { self.updated_at = crate::share::presets_sync::next_stamp(self.updated_at); }
 }
 
 #[cfg(test)]
@@ -153,9 +165,35 @@ mod tests {
         ty.saved = 50;
         let ty = ty.tidy();
         assert_eq!((ty.count, ty.saved), (MAX_QUESTIONS, MAX_QUESTIONS));
-        let all = TestTypes { types: vec![quiz()] };
+        let all = TestTypes { types: vec![quiz()], ..Default::default() };
         let text = serde_json::to_string(&all).unwrap();
         assert_eq!(serde_json::from_str::<TestTypes>(&text).unwrap(), all);
         assert_eq!(serde_json::from_str::<TestTypes>("{}").unwrap(), TestTypes::default());
+    }
+
+    #[test]
+    fn every_change_is_stamped_later_than_the_last_and_a_failed_one_is_not() {
+        let mut all = TestTypes::default();
+        assert_eq!(all.updated_at, 0);
+        all.put(quiz()).unwrap();
+        let first = all.updated_at;
+        assert!(first > 0);
+        // a list from a computer whose clock runs far ahead: the next edit here is still the newer
+        all.updated_at = first + 10_000_000;
+        let ahead = all.updated_at;
+        all.put(TestType { count: 3, ..quiz() }).unwrap();
+        assert!(all.updated_at > ahead);
+        let before = all.updated_at;
+        assert!(!all.remove("no such type"));
+        assert!(all.put(TestType { name: " ".into(), ..quiz() }).is_err());
+        assert_eq!(all.updated_at, before, "nothing changed, so nothing is stamped");
+        assert!(all.remove("friday quiz"));
+        assert!(all.updated_at > before);
+    }
+
+    #[test]
+    fn a_list_saved_before_stamps_existed_reads_as_never_stamped() {
+        let old: TestTypes = serde_json::from_str(r#"{"types":[{"name":"Friday quiz","count":4}]}"#).unwrap();
+        assert_eq!((old.updated_at, old.types.len()), (0, 1));
     }
 }

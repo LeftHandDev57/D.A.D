@@ -73,3 +73,11 @@ fn methods_follow_the_workers_table() {
     assert_eq!(Route::BankVersion(s(C), s(B), s("1")).methods(), ["GET"]);
     assert_eq!(Route::CircleHeads.methods(), ["POST"]);
 }
+
+#[test]
+fn a_teachers_own_settings_are_a_get_and_put_route() {
+    assert_eq!(route_of("/me/presets/labels"), Some(Route::Preset(s("labels"))));
+    assert_eq!(route_of("/me/presets/labels").unwrap().methods(), &["GET", "PUT"]);
+    assert_eq!(route_of("/me/presets"), None);
+    assert_eq!(route_of("/me/presets/a/b"), None);
+}

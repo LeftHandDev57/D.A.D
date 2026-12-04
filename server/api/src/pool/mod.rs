@@ -93,6 +93,7 @@ pub mod poolmail;
 pub mod privacynear;
 pub mod poolkeys;
 pub mod preread;
+pub mod presets;
 pub mod qhash;
 pub mod qjson;
 pub mod read;

@@ -1047,6 +1047,56 @@ fn prefs_round_trip() {
     assert_eq!(srv.seen()[1].json(), json!({"keep_on_delete": true}));
 }
 
+// ---- the teacher's own settings (presets) -----------------------------------------------------------------
+
+#[test]
+fn a_saved_preset_is_read_and_a_missing_one_is_none_but_an_unknown_route_is_an_error() {
+    let srv = serve(|i, _, out| match i {
+        0 => ok_json(out, "200 OK", json!({"updated_at": 5, "types": []})),
+        1 => ok_json(out, "404 Not Found", json!({"error": "no_preset"})),
+        _ => ok_json(out, "404 Not Found", json!({"error": "not_found"})),
+    });
+    let s = TestSession::new(&srv);
+    let pool = Pool::new(&s).with_retry(RetryPolicy::none());
+    assert_eq!(block_on(pool.get_preset("test-types")).unwrap(), Some(json!({"updated_at": 5, "types": []})));
+    assert_eq!(block_on(pool.get_preset("labels")).unwrap(), None);
+    // an older server without the route is not an empty account: it must not be pushed to forever
+    assert!(block_on(pool.get_preset("labels")).is_err());
+    let seen = srv.seen();
+    assert_eq!((seen[0].line.as_str(), seen[1].line.as_str()), ("GET /me/presets/test-types HTTP/1.1", "GET /me/presets/labels HTTP/1.1"));
+    assert_eq!(seen[0].header("Authorization"), Some("Bearer test-token"));
+}
+
+#[test]
+fn a_preset_is_sent_whole_and_a_newer_one_on_the_account_comes_back_instead() {
+    let srv = serve(|i, _, out| match i {
+        0 => ok_json(out, "200 OK", json!({"ok": true, "updated_at": 7})),
+        _ => ok_json(out, "409 Conflict", json!({"error": "stale_preset", "preset": {"updated_at": 9, "labels": ["x"]}})),
+    });
+    let s = TestSession::new(&srv);
+    let pool = Pool::new(&s).with_retry(RetryPolicy::instant(3));
+    let doc = json!({"updated_at": 7, "labels": ["a"], "assigned": {"q1": ["a"]}, "something_new": true});
+    assert_eq!(block_on(pool.put_preset("labels", &doc)).unwrap(), PresetPut::Saved);
+    let sent = &srv.seen()[0];
+    assert_eq!(sent.line, "PUT /me/presets/labels HTTP/1.1");
+    assert_eq!(sent.header("Content-Type"), Some("application/json"));
+    assert_eq!(sent.json(), doc, "unknown fields travel too");
+    assert_eq!(block_on(pool.put_preset("labels", &json!({"updated_at": 3}))).unwrap(), PresetPut::Newer(json!({"updated_at": 9, "labels": ["x"]})));
+    assert_eq!(srv.seen().len(), 2, "a 409 is not retried");
+}
+
+#[test]
+fn a_bad_preset_name_or_document_stops_before_anything_is_sent() {
+    let srv = canned("200 OK", &[], json!({}));
+    let s = TestSession::new(&srv);
+    let pool = Pool::new(&s);
+    assert!(block_on(pool.get_preset("../x")).is_err());
+    assert!(block_on(pool.put_preset("other", &json!({"updated_at": 1}))).is_err());
+    assert!(block_on(pool.put_preset("labels", &json!([1]))).is_err());
+    assert!(block_on(pool.put_preset("labels", &json!({"labels": []}))).is_err(), "no updated_at");
+    assert!(srv.seen().is_empty());
+}
+
 // ---- reports, appeals, counter-notices ---------------------------------------------------------------------
 
 #[test]

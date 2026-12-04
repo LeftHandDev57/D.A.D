@@ -37,7 +37,7 @@ fn app(ai: Arc<AiState<HttpTransport>>, billing: Arc<BillingState<HttpStripe>>, 
         None => {
             use axum::routing::any;
             let mut off = Router::new();
-            for path in ["/items", "/items/{*rest}", "/blobs/{*rest}", "/me/export", "/me/invite", "/circles", "/circles/{*rest}", "/admin/pool/{*rest}", "/admin/dmca/{*rest}"] {
+            for path in ["/items", "/items/{*rest}", "/blobs/{*rest}", "/me/export", "/me/invite", "/me/presets/{name}", "/circles", "/circles/{*rest}", "/admin/pool/{*rest}", "/admin/dmca/{*rest}"] {
                 off = off.route(path, any(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "pool_not_configured" }))) }));
             }
             r = r.merge(off.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {

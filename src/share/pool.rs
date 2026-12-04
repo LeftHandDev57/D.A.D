@@ -2564,6 +2564,50 @@ impl<'a> Pool<'a> {
         self.call(&Call::new(Method::Put, "/items/prefs").json(&json!({ "keep_on_delete": keep_on_delete }))).await?;
         Ok(())
     }
+
+    /// `GET /me/presets/<name>`: a teacher's own settings document, kept privately for the signed-in account. `None` when
+    /// nothing has been saved there yet (404 `no_preset`; any other 404 is an error, so a server without the route is not
+    /// mistaken for an empty one).
+    pub async fn get_preset(&self, name: &str) -> Result<Option<Value>, PoolError> {
+        if !PRESET_NAMES.contains(&name) {
+            return Err(LocalProblem::BadField("settings name").into());
+        }
+        match self.call(&Call::new(Method::Get, format!("/me/presets/{name}"))).await {
+            Ok(r) => parse::<Value>(&r).map(Some),
+            Err(e) if e.status() == 404 && e.code() == "no_preset" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `PUT /me/presets/<name>`: keeps `doc` (a JSON object with a whole-number `updated_at`) unless the account already holds a
+    /// newer one, which comes back as [`PresetPut::Newer`] for the caller to use instead.
+    pub async fn put_preset(&self, name: &str, doc: &Value) -> Result<PresetPut, PoolError> {
+        if !PRESET_NAMES.contains(&name) {
+            return Err(LocalProblem::BadField("settings name").into());
+        }
+        if !doc.is_object() || doc.get("updated_at").and_then(Value::as_u64).is_none() {
+            return Err(LocalProblem::BadField("settings document").into());
+        }
+        match self.call(&Call::new(Method::Put, format!("/me/presets/{name}")).json(doc)).await {
+            Ok(_) => Ok(PresetPut::Saved),
+            Err(e) if e.status() == 409 && e.code() == "stale_preset" => match e.refusal().and_then(|r| r.detail.json.get("preset")).filter(|v| v.is_object()) {
+                Some(stored) => Ok(PresetPut::Newer(stored.clone())),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The settings documents the server keeps per account (`GET`/`PUT /me/presets/<name>`).
+pub const PRESET_NAMES: [&str; 2] = ["test-types", "labels"];
+
+/// What a `PUT /me/presets/<name>` came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PresetPut {
+    Saved,
+    /// The account already holds a newer document: this one.
+    Newer(Value),
 }
 
 // ---- reports, appeals, counter-notices -------------------------------------------------------------------

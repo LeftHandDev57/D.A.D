@@ -115,6 +115,8 @@ pub fn gate(g: &Gate, x: &PoolCtx, route: &Route, req: &Req, caller: Option<&Cal
     let upload = pending_blob_path(req.method, req.path);
     let pending_ok = p.trust == "pending" && (pending_circle_path(req.method, req.path) || upload) && awaiting_first_decision(x.conn, &p.user_id)?;
     let free = INVITE_FREE_PATHS.contains(&req.path);
+    // A teacher's own settings (`/me/presets/<name>`) are their own data, not the shared pool: approved teachers need no invite code, pending accounts get nothing.
+    let own = super::presets::is_preset_path(req.path);
     if !pool_trust(&p.trust) && !pending_ok && !(free && p.trust == "pending") {
         let msg = if p.trust == "pending" {
             "Your account is waiting for approval. The shared pool opens once an admin approves it; you can already join a circle with a circle code."
@@ -125,11 +127,11 @@ pub fn gate(g: &Gate, x: &PoolCtx, route: &Route, req: &Req, caller: Option<&Cal
     }
     // The PUBLIC pool also needs a redeemed invite code (admins are exempt; the export and the redemption itself are open; circle paths and the image
     // uploads of a circle send are exempt too).
-    if p.trust != "admin" && !pending_circle_path(req.method, req.path) && !upload && !free {
+    if p.trust != "admin" && !pending_circle_path(req.method, req.path) && !upload && !free && !own {
         require_invite(x, &p.user_id)?;
     }
     // No write under a key other than the pool's own (reads continue). POST /items/versions and POST /circles/heads are bulk reads.
-    if !matches!(req.method, "GET" | "HEAD") && req.path != "/items/versions" && req.path != "/circles/heads" {
+    if !matches!(req.method, "GET" | "HEAD") && req.path != "/items/versions" && req.path != "/circles/heads" && !own {
         check_key(x, g.store, g.core, g.fp)?;
     }
     Ok(p.clone())
