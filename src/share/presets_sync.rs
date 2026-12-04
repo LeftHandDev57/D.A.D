@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use web_time::Instant;
 
 use super::api::ApiError;
@@ -35,6 +35,10 @@ pub const PRESETS: [Preset; 2] = [
     Preset { name: "test-types", file: crate::mom::testtypes::FILE, noun: "test types" },
     Preset { name: "labels", file: "mom/labels.json", noun: "labels" },
 ];
+
+/// A plain, non-secret note in the store that this computer has been signed in and synced before. Only then does the app look
+/// for a saved sign-in at start-up (which reads the keychain); a computer that never signed in does nothing at all.
+pub const MARKER: &str = "mom/account-sync.json";
 
 /// How often the local files are looked at while someone is signed in (a read of two small files, never the network
 /// unless one has changed).
@@ -149,8 +153,12 @@ pub fn note(name: &str) -> Option<String> {
 /// What one try found out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Done {
-    /// Already the same.
+    /// The account holds the same document as this computer.
     Current,
+    /// Neither side has anything to keep.
+    Empty,
+    /// A document saved here before documents were stamped, and the account has none: it is stamped here, then sent.
+    Unstamped,
     /// Sent.
     Pushed,
     /// The account's document, newer than this computer's.
@@ -168,7 +176,9 @@ pub async fn sync_one(pool: &Pool<'_>, name: &str, local: Option<&Value>) -> Res
             // Someone saved a newer one between the look and the send.
             PresetPut::Newer(theirs) => Done::Pulled(theirs),
         }),
-        _ => Ok(Done::Current),
+        (Step::Nothing, Some(_), _) => Ok(Done::Current),
+        (Step::Nothing, None, Some(_)) if mine == 0 => Ok(Done::Unstamped),
+        _ => Ok(Done::Empty),
     }
 }
 
@@ -221,9 +231,17 @@ impl PresetSync {
         }
     }
 
-    /// True on the first call only: the app then looks up a saved sign-in quietly (one request when there is one, none otherwise).
+    /// True on the first call only, and only on a computer that has synced before: the app then looks up the saved sign-in
+    /// quietly (a keychain read, and one request when there is a session). A computer that never signed in does nothing.
     pub fn first_frame(&mut self) -> bool {
-        !std::mem::replace(&mut self.started, true)
+        !std::mem::replace(&mut self.started, true) && self.docs.read(MARKER).and_then(|d| d.get("synced").and_then(Value::as_bool)) == Some(true)
+    }
+
+    fn remember(&self, synced: bool) {
+        let now = self.docs.read(MARKER).and_then(|d| d.get("synced").and_then(Value::as_bool)) == Some(true);
+        if now != synced {
+            let _ = self.docs.write(MARKER, &serde_json::json!({ "synced": synced }));
+        }
     }
 
     pub fn with_retry(mut self, retry: RetryPolicy) -> PresetSync {
@@ -278,6 +296,10 @@ impl PresetSync {
             _ => {
                 if self.account.is_some() {
                     self.forget();
+                    // A sign-out: the next start-up need not look for a saved sign-in.
+                    if matches!(snap.gate, Gate::SignedOut) {
+                        self.remember(false);
+                    }
                 }
             }
         }
@@ -344,6 +366,28 @@ impl PresetSync {
                 self.synced[i] = Some(started);
                 self.hold[i] = None;
                 self.lines[i] = Some(Line::Saved);
+                self.remember(true);
+            }
+            Ok(Done::Empty) => {
+                // Nothing is kept on the account, so nothing is promised.
+                self.synced[i] = Some(started);
+                self.hold[i] = None;
+                self.lines[i] = None;
+                self.remember(true);
+            }
+            Ok(Done::Unstamped) => {
+                // Stamp it here (the clock decides nothing else) and let the next look send it.
+                let stamped = self.docs.read(preset.file).filter(|d| stamp_of(d) == 0).map(|mut d| {
+                    d["updated_at"] = json!(next_stamp(0));
+                    d
+                });
+                if let Some(d) = stamped
+                    && self.docs.write(preset.file, &d).is_err()
+                {
+                    self.hold[i] = Some((started, now + RETRY_AFTER));
+                    self.lines[i] = Some(Line::Kept);
+                }
+                self.next_check = None;
             }
             Ok(Done::Pulled(doc)) => {
                 let here = self.docs.read(preset.file).as_ref().map(stamp_of).unwrap_or(0);
@@ -358,6 +402,7 @@ impl PresetSync {
                         self.pulled[i] = true;
                         self.unannounced[i] = true;
                         self.lines[i] = Some(Line::Saved);
+                        self.remember(true);
                     }
                     Err(_) => {
                         self.hold[i] = Some((started, now + RETRY_AFTER));

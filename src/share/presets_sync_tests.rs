@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use web_time::Instant;
@@ -190,7 +191,7 @@ fn a_newer_document_on_the_account_replaces_the_local_one_and_the_screen_is_told
     assert!(!sync.take_pulled_here("test-types"), "once");
     assert!(!sync.take_pulled_here("labels"));
     assert_eq!(s.seen().len(), 2, "no push after a pull, and nothing for a labels file that was never made");
-    assert_eq!(sync.line("test-types"), Some(Line::Saved));
+    assert_eq!((sync.line("test-types"), sync.line("labels")), (Some(Line::Saved), None), "nothing is promised for a document nobody has");
     assert_eq!(mem.get(LB_FILE), None);
 }
 
@@ -322,9 +323,59 @@ fn signing_out_forgets_the_line_and_another_account_is_checked_afresh() {
     assert_eq!(s.seen().len(), 4);
 }
 
+
 #[test]
-fn the_quiet_look_at_a_saved_sign_in_happens_once() {
-    let mut sync = sync_for(&Mem::default());
-    assert!(sync.first_frame());
-    assert!(!sync.first_frame());
+fn a_list_saved_before_stamps_existed_is_stamped_and_then_sent_not_claimed_saved() {
+    let s = Script::new();
+    let mem = Mem::with(&[(TT_FILE, json!({"types": [{"name": "Friday quiz"}]}))]);
+    s.say(404, json!({"error": "no_preset"})); // test-types: the account has none
+    s.say(404, json!({"error": "no_preset"})); // labels
+    let mut sync = sync_for(&mem);
+    let t0 = Instant::now();
+    let snap = ready(&s, "me");
+    sync.frame(&snap, t0);
+    let stamped = mem.get(TT_FILE).unwrap();
+    assert!(stamp_of(&stamped) > 0, "stamped here");
+    assert_eq!(stamped["types"], json!([{"name": "Friday quiz"}]), "nothing else changed");
+    assert_eq!(sync.line("test-types"), None, "no promise yet: nothing has been sent");
+    assert!(s.seen().iter().all(|(m, _, _)| *m == Method::Get));
+    // the next look sends it
+    s.say(404, json!({"error": "no_preset"}));
+    s.say(200, json!({"ok": true, "updated_at": 1}));
+    sync.frame(&snap, t0 + Duration::from_millis(1));
+    let put = s.seen().into_iter().find(|(m, _, _)| *m == Method::Put).expect("sent");
+    assert_eq!(serde_json::from_str::<Value>(&put.2).unwrap(), stamped);
+    assert_eq!(sync.line("test-types"), Some(Line::Saved));
+}
+
+#[test]
+fn an_unstamped_list_gives_way_to_a_list_the_account_already_has() {
+    let s = Script::new();
+    let mem = Mem::with(&[(TT_FILE, json!({"types": [{"name": "old"}]}))]);
+    s.say(200, tt(9, "on the account"));
+    s.say(404, json!({"error": "no_preset"}));
+    let mut sync = sync_for(&mem);
+    sync.frame(&ready(&s, "me"), Instant::now());
+    assert_eq!(mem.get(TT_FILE), Some(tt(9, "on the account")));
+}
+
+#[test]
+fn a_computer_that_never_signed_in_does_not_look_for_a_saved_sign_in_at_start() {
+    let mut fresh = sync_for(&Mem::default());
+    assert!(!fresh.first_frame(), "no marker: no keychain read at start-up");
+    // after a first good sync the marker is there, and the next start looks once
+    let s = Script::new();
+    let mem = Mem::with(&[(TT_FILE, tt(10, "a"))]);
+    s.say(200, tt(10, "a"));
+    s.say(404, json!({"error": "no_preset"}));
+    let mut sync = sync_for(&mem);
+    sync.frame(&ready(&s, "me"), Instant::now());
+    let mut next_start = sync_for(&mem);
+    assert!(next_start.first_frame());
+    assert!(!next_start.first_frame());
+    // signing out takes the marker away again
+    let mut out = ready(&s, "me");
+    out.gate = Gate::SignedOut;
+    sync.frame(&out, Instant::now());
+    assert!(!sync_for(&mem).first_frame());
 }
