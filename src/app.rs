@@ -132,6 +132,8 @@ pub struct App {
     pub mine: crate::share::MineUi,
     /// Shared-pool "Shared" page (a left-nav screen hosting the browser, my items and the account).
     pub shared: crate::share::SharedUi,
+    /// The teacher's own settings (test types, labels) copied to their D.A.D account while signed in (`share::presets_sync`).
+    pub presets: crate::share::PresetSync,
     /// The Grade screen's own state (selected submission, tray, corrections), kept while the app runs.
     pub grade: Option<crate::gradeui::GradeState>,
     /// QA hook: scripted input (VERSHION_SCRIPT), see `raw_input_hook`.
@@ -267,6 +269,7 @@ impl App {
             figs: Default::default(),
             account: crate::share::AccountUi::in_page(),
             shared: Default::default(),
+            presets: Default::default(),
             publish: Default::default(),
             browse: Default::default(),
             mine: Default::default(),
@@ -672,6 +675,14 @@ impl App {
         }
         self.mine.show(&ctx, &mut self.account, &self.store.banks);
         self.account.show(&ctx);
+        // The teacher's own settings follow them to their other computers: one quiet look at the saved sign-in (no request
+        // when there is none), then a sync only while someone is signed in.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.presets.first_frame() { self.account.open_quiet(); }
+            self.presets.frame(&crate::share::publish::snapshot_of(&self.account.model), web_time::Instant::now());
+            if self.presets.busy() { ctx.request_repaint_after(std::time::Duration::from_millis(250)); }
+        }
         // The hosted AI is charged to the signed-in account: hand it the server and a way to get a fresh token. Choosing it
         // restores a saved sign-in in the background, so an Import started before anyone opened Account still finds it.
         if self.settings.ai_provider == "account" {

@@ -623,3 +623,95 @@ async fn pool_routes_answer_preflight_and_carry_cors_headers() {
     let (_, _, h) = send(&w, get("https://evil.example")).await;
     assert!(h.get("access-control-allow-origin").is_none());
 }
+
+// ---- /me/presets/<name>: a teacher's own settings ----------------------------------------------------
+
+fn preset(at: u64, extra: Value) -> Vec<u8> {
+    let mut m = extra.as_object().cloned().unwrap_or_default();
+    m.insert("updated_at".into(), json!(at));
+    Value::Object(m).to_string().into_bytes()
+}
+const JSON: Option<&str> = Some("application/json");
+
+#[tokio::test]
+async fn a_preset_round_trips_and_nothing_saved_yet_is_a_plain_404() {
+    let w = world();
+    let (s, b, _) = send(&w, req("GET", "/me/presets/test-types", T, None, vec![])).await;
+    assert_eq!((s, b["error"].clone()), (404, json!("no_preset")));
+    let (s, b, _) = send(&w, req("PUT", "/me/presets/test-types", T, JSON, preset(10, json!({ "types": [{ "name": "Friday quiz" }] })))).await;
+    assert_eq!((s, b["updated_at"].clone()), (200, json!(10)));
+    let (s, b, h) = send(&w, req("GET", "/me/presets/test-types", T, None, vec![])).await;
+    assert_eq!((s, b["types"][0]["name"].clone()), (200, json!("Friday quiz")));
+    assert_eq!(h.get("cache-control").unwrap(), "no-store");
+    // the other name is its own document
+    assert_eq!(send(&w, req("GET", "/me/presets/labels", T, None, vec![])).await.0, 404);
+}
+
+#[tokio::test]
+async fn another_account_cannot_read_or_overwrite_a_preset() {
+    let w = world();
+    add_user(&w, "other");
+    send(&w, req("PUT", "/me/presets/labels", T, JSON, preset(10, json!({ "labels": ["mine"] })))).await;
+    let o = Some("other:teacher");
+    let (s, b, _) = send(&w, req("GET", "/me/presets/labels", o, None, vec![])).await;
+    assert_eq!((s, b["error"].clone()), (404, json!("no_preset")), "the other teacher sees their own (empty) document");
+    send(&w, req("PUT", "/me/presets/labels", o, JSON, preset(99, json!({ "labels": ["theirs"] })))).await;
+    let (_, b, _) = send(&w, req("GET", "/me/presets/labels", T, None, vec![])).await;
+    assert_eq!(b["labels"], json!(["mine"]));
+    // a stranger is a 401
+    assert_eq!(send(&w, req("GET", "/me/presets/labels", None, None, vec![])).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_bad_preset_name_is_refused_and_cannot_reach_a_path() {
+    let w = world();
+    for name in ["other", "..", "test-types.json", "%2e%2e", "TEST-TYPES"] {
+        let (s, b, _) = send(&w, req("GET", &format!("/me/presets/{name}"), T, None, vec![])).await;
+        assert_eq!((s, b["error"].clone()), (400, json!("invalid_request")), "{name}");
+        let (s, _, _) = send(&w, req("PUT", &format!("/me/presets/{name}"), T, JSON, preset(1, json!({})))).await;
+        assert_eq!(s, 400, "{name}");
+    }
+    assert_eq!(send(&w, req("GET", "/me/presets/labels/extra", T, None, vec![])).await.0, 404);
+}
+
+#[tokio::test]
+async fn an_oversize_or_malformed_preset_is_refused() {
+    let w = world();
+    let big = preset(1, json!({ "pad": "x".repeat(256 * 1024) }));
+    let (s, b, _) = send(&w, req("PUT", "/me/presets/labels", T, JSON, big)).await;
+    assert_eq!((s, b["error"].clone()), (413, json!("body_too_large")));
+    assert_eq!(send(&w, req("PUT", "/me/presets/labels", T, JSON, b"[1,2]".to_vec())).await.0, 400, "an array is not a document");
+    assert_eq!(send(&w, req("PUT", "/me/presets/labels", T, JSON, b"{\"labels\":[]}".to_vec())).await.0, 400, "no updated_at");
+    assert_eq!(send(&w, req("PUT", "/me/presets/labels", T, JSON, b"{\"updated_at\":\"1\"}".to_vec())).await.0, 400);
+    assert_eq!(send(&w, req("PUT", "/me/presets/labels", T, Some("text/plain"), preset(1, json!({})))).await.0, 415);
+    assert_eq!(send(&w, req("GET", "/me/presets/labels", T, None, vec![])).await.0, 404, "nothing was kept");
+}
+
+#[tokio::test]
+async fn a_stale_write_is_a_409_that_carries_the_stored_document() {
+    let w = world();
+    send(&w, req("PUT", "/me/presets/test-types", T, JSON, preset(200, json!({ "types": ["new"] })))).await;
+    let (s, b, _) = send(&w, req("PUT", "/me/presets/test-types", T, JSON, preset(100, json!({ "types": ["old"] })))).await;
+    assert_eq!((s, b["error"].clone()), (409, json!("stale_preset")));
+    assert_eq!(b["preset"]["types"], json!(["new"]));
+    let (_, b, _) = send(&w, req("GET", "/me/presets/test-types", T, None, vec![])).await;
+    assert_eq!(b["updated_at"], json!(200));
+    // a newer one wins
+    assert_eq!(send(&w, req("PUT", "/me/presets/test-types", T, JSON, preset(300, json!({ "types": ["newer"] })))).await.0, 200);
+}
+
+#[tokio::test]
+async fn presets_need_an_approved_teacher_but_not_an_invite_code() {
+    let w = world();
+    {
+        let c = w.st.conn.lock().unwrap();
+        c.execute("INSERT INTO users (id, email, display_name, trust, created_at) VALUES ('noinvite', 'n@x.org', 'N', 'teacher', 1)", []).unwrap();
+        c.execute("INSERT INTO users (id, email, display_name, trust, created_at) VALUES ('wait', 'w@x.org', 'W', 'pending', 1)", []).unwrap();
+    }
+    let (s, _, _) = send(&w, req("PUT", "/me/presets/labels", Some("noinvite:teacher"), JSON, preset(1, json!({})))).await;
+    assert_eq!(s, 200, "no invite needed for a teacher's own settings");
+    assert_eq!(send(&w, req("GET", "/items", Some("noinvite:teacher"), None, vec![])).await.0, 403, "the shared pool still needs one");
+    let (s, b, _) = send(&w, req("GET", "/me/presets/labels", Some("wait:pending"), None, vec![])).await;
+    assert_eq!((s, b["error"].clone()), (403, json!("account_not_approved")));
+    assert_eq!(send(&w, req("DELETE", "/me/presets/labels", T, None, vec![])).await.0, 405);
+}

@@ -20,6 +20,8 @@ pub enum Route {
     BlobPut(String),
     MeExport,
     MeInvite,
+    /// `/me/presets/<name>`: a teacher's own settings document (the name is checked against `presets::NAMES` by the handler).
+    Preset(String),
     Circles,
     CircleJoinPreview,
     CircleJoin,
@@ -86,6 +88,7 @@ pub fn route_of(path: &str) -> Option<Route> {
         ["blobs", h] => word(h).map(BlobPut),
         ["me", "export"] => Some(MeExport),
         ["me", "invite"] => Some(MeInvite),
+        ["me", "presets", n] => word(n).map(Preset),
         ["circles"] => Some(Circles),
         ["circles", "join", "preview"] => Some(CircleJoinPreview),
         ["circles", "join"] => Some(CircleJoin),
@@ -138,7 +141,7 @@ impl Route {
             Items => &["GET", "POST"],
             ItemsPreview | ItemPreview(_) | ItemVersions | ItemUndelete(_) | ItemImport(_) | ItemReport(_) | ItemAppeal(_) | ItemCounterNotice(_) => &["POST"],
             Mine | ItemBlob(..) | MeExport | CircleActivity(_) | BankBlob(..) | BankVersions(..) | BankVersion(..) | BankChanges(..) => &["GET"],
-            Prefs => &["GET", "PUT"],
+            Prefs | Preset(_) => &["GET", "PUT"],
             Item(_) => &["GET", "HEAD", "PUT", "PATCH", "DELETE"],
             BlobPut(_) => &["PUT"],
             MeInvite | CircleJoinPreview | CircleJoin | CircleHeads | CircleReopen(_) | CircleInvitesRevoke(_) | CircleInvitesEmail(_) | CircleLeave(_) | CircleMembersRemove(_) | CircleMembersRole(_) | CircleTransfer(_)

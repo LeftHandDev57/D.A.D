@@ -208,6 +208,7 @@ fn body_limit(route: &Route, method: &str) -> Option<(usize, bool)> {
         (_, "GET" | "HEAD" | "DELETE") => None,
         (ItemImport(_), "POST") => Some((JSON_BODY_MAX, true)),
         (MeInvite, "POST") => Some((JSON_BODY_MAX, false)),
+        (Preset(_), "PUT") => Some((super::presets::MAX_BYTES, false)),
         (CircleHeads, "POST") => Some((JSON_BODY_MAX, true)),
         (Bank(..), "PATCH") => Some((PATCH_BODY_MAX, false)),
         (BankReport(..) | BankMerge(..) | BankRollback(..) | BankTrim(..), "POST") => Some((JSON_BODY_MAX, false)),
@@ -297,6 +298,17 @@ fn dispatch(c: &Call, route: &Route, enter_heavy: &mut dyn FnMut() -> Res<()>) -
         (Route::BlobPut(sha), "PUT") => {
             let s = blobs::store_blob(x, &c.st.store, me, sha, &c.body)?;
             Ok(Reply::Json(201, json!({ "sha256": s.sha256, "size": s.size, "width": s.width, "height": s.height })))
+        }
+        (Route::Preset(name), "GET") => Ok(Reply::Raw {
+            status: 200,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string()), ("Cache-Control".to_string(), "no-store".to_string())],
+            body: super::presets::read(&c.st.store, me, name)?,
+            hold: None,
+        }),
+        (Route::Preset(name), "PUT") => {
+            let doc = read_json_max(header_str(c.headers, "content-type"), header_str(c.headers, "content-length"), &c.body, false, super::presets::MAX_BYTES)?;
+            let at = super::presets::write(&c.st.store, me, name, &doc)?;
+            Ok(Reply::Json(200, json!({ "ok": true, "updated_at": at })))
         }
         (Route::MeInvite, "POST") => Ok(Reply::Json(200, super::invites::redeem_invite(x, me, &c.json()?)?)),
         (Route::MeExport, "GET") => {
@@ -569,6 +581,7 @@ pub fn router(st: Arc<PoolState>) -> Router {
         .route("/blobs/{*rest}", any(handle))
         .route("/me/export", any(handle))
         .route("/me/invite", any(handle))
+        .route("/me/presets/{name}", any(handle))
         .route("/circles", any(handle))
         .route("/circles/{*rest}", any(handle))
         .route("/admin/pool/{*rest}", any(super::adminroutes::admin_handle))

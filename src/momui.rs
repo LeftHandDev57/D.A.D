@@ -4752,6 +4752,7 @@ fn test_strip(ui: &mut Ui, st: &mut State, count: usize) {
     }
     ui.add_space(8.0);
     // The teacher's own test types follow the built-in kinds in the Test list.
+    if crate::share::presets_sync::take_pulled("test-types") { st.test_types = None; } // the account's copy just replaced the file
     let mine = st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load).types.clone();
     let mut applied = None;
     ui.horizontal_wrapped(|ui| {
@@ -4881,6 +4882,7 @@ fn test_save_row(ui: &mut Ui, st: &mut State, count: usize, reuse: usize) {
         });
         if let Some(note) = &st.test_note { ui.add(egui::Label::new(theme::muted(note.as_str()).size(12.0)).wrap()); }
     });
+    if let Some(note) = crate::share::presets_sync::note("test-types") { ui.add(egui::Label::new(theme::muted(note).size(12.0)).wrap()); }
 }
 
 /// Plans a test from the chapter's saved questions: the same checklist a book section makes, with
