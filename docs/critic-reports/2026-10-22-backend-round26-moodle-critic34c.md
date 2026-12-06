@@ -10,7 +10,7 @@
 
 **Baseline (run alone, apart from a second unrelated `npm test` from another session on the same machine).**
 
-- `cd /home/shuff57/Documents/GitHub/verSHion/server/worker && npm run typecheck` → exit 0 (`/tmp/critic34c_tsc.out`).
+- `cd ~/Documents/GitHub/verSHion/server/worker && npm run typecheck` → exit 0 (`/tmp/critic34c_tsc.out`).
 - `npm test` → **464 tests, 464 pass, 0 fail**, exit 0 (`/tmp/critic34c_test.out`).
 - A second, independent `npm test` from another session was running concurrently on the machine (load average ~30); my run still completed 464/464 with no timing-assertion failure.
 

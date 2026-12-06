@@ -4,7 +4,7 @@ Read-only. No repo file was edited except this report. Scratch probes are in
 `/tmp/critic34d.7HDGtT/` (round-24 repros copied there first; `lib`-free standalone node:test files,
 run against the in-process harness `test/pool/harness.ts`, share-core `pkg` from 13:05, not rebuilt).
 
-Every command below is run from `/home/shuff57/Documents/GitHub/verSHion/server/worker`:
+Every command below is run from `~/Documents/GitHub/verSHion/server/worker`:
 
 ```sh
 node --experimental-strip-types --no-warnings --test /tmp/critic34d.7HDGtT/<file>.test.ts

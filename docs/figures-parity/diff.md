@@ -1,6 +1,6 @@
 # Figures parity diff
 
-Reference scraped 2026-11-08T05:54:07+00:00 · local `/home/shuff57/Documents/GitHub/verSHion/docs/figures-parity/ours.json`
+Reference scraped 2026-11-08T05:54:07+00:00 · local `~/Documents/GitHub/verSHion/docs/figures-parity/ours.json`
 
 The click/drag column is a keyword hint. The ledger and the round's task run are the authority.
 

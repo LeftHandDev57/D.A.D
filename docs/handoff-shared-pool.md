@@ -1,6 +1,6 @@
 # Handoff: verSHion shared pool (accounts + public pool)
 
-Paste everything below the line into a new Claude Code session opened in /home/shuff57/Documents/GitHub/verSHion.
+Paste everything below the line into a new Claude Code session opened in ~/Documents/GitHub/verSHion.
 
 > **Status 2026-11-25 (D.A.D):** the launch parts below are out of date. The server moved from the Worker to `server/api`
 > on the VPS (docs/hosting-port.md), so "Cloudflare Pages for /account/*" and "api.<my domain>" no longer apply. The D.A.D

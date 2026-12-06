@@ -11,7 +11,7 @@ last source edits at 13:03). `bash scripts/check-wasm-exports.sh` is clean (no t
 `strip_with_seed` absent, `reinit` present); source and `pkg/share_core.d.ts` export the same set.
 
 Commands below assume `cd /tmp/critic34b.O71257/js`. `common.mjs` loads
-`/home/shuff57/Documents/GitHub/verSHion/server/share-core/pkg/share_core.js` once.
+`~/Documents/GitHub/verSHion/server/share-core/pkg/share_core.js` once.
 
 ## Baseline (run first)
 

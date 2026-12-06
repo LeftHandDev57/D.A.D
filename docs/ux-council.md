@@ -1,6 +1,6 @@
 # D.A.D Laws-of-UX council: what Stages A–D settled (read before changing the Questions flow)
 
-Repo: `/home/shuff57/Documents/GitHub/D.A.D`. Stage A is in commit `3b47865d`, preceded by `fc930136`. Stage B is in commit `648f9c57`. Stage C starts from `648f9c57`.
+Repo: `~/Documents/GitHub/D.A.D`. Stage A is in commit `3b47865d`, preceded by `fc930136`. Stage B is in commit `648f9c57`. Stage C starts from `648f9c57`.
 
 **Rule for every later stage:** each item below was scored and kept on purpose. Do not undo, move back or re-expand any of them unless the owner says so. If a Stage C fix has to touch one of them, keep the property it protects; that property is in brackets after each item. At the end of every stage, re-capture the Stage A and B scenes and check them for regressions.
 

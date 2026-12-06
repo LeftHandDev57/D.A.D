@@ -3,7 +3,7 @@
 Read-only. The only repo file written is this report. Scratch probes live in `/tmp/c36.eKXNa4/` (`S`
 below; `lib.ts` is `test/pool/round27.test.ts` with its helpers exported, the rest are the probes). Every
 probe is a standalone `node:test` file against the in-process harness `test/pool/harness.ts` (share-core
-pkg not rebuilt). All commands run from `/home/shuff57/Documents/GitHub/verSHion/server/worker`:
+pkg not rebuilt). All commands run from `~/Documents/GitHub/verSHion/server/worker`:
 
 ```sh
 node --experimental-strip-types --no-warnings --test $S/<file>.test.ts

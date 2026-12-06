@@ -1,6 +1,6 @@
 # Figures gap-fill: what is left after we stop (written 2026-11-01)
 
-Branch `figures-gapfill` in the worktree `/home/shuff57/Documents/GitHub/verSHion-figures`. Spec `docs/figures-loop.md`, live state `docs/figures-progress.md`, critic reports `docs/critic-reports/`. Nothing here has been pushed or deployed.
+Branch `figures-gapfill` in the worktree `~/Documents/GitHub/verSHion-figures`. Spec `docs/figures-loop.md`, live state `docs/figures-progress.md`, critic reports `docs/critic-reports/`. Nothing here has been pushed or deployed.
 
 ## 0. Done (all local commits on `figures-gapfill`, worktree HEAD `db599c3` at the time of stopping)
 
@@ -45,7 +45,7 @@ All figures work, from every session, is committed to `figures-gapfill` only; no
 The owner asked to finish the running figures, then commit, merge to `main`, rebuild and redeploy. The standing rule until then was "local commits only, never push or deploy"; this request is the owner's explicit instruction, but the details below are open:
 
 - `figures-gapfill` is 162 commits ahead of `main` (merge base `0c1a8a89`, main is at `fd3b8d0`, 2026-10-25) and sits on top of `figures-circuits` (44 commits of figure work never merged to main). A merge to main brings all of it.
-- The main checkout `/home/shuff57/Documents/GitHub/verSHion` is used by other sessions (branch `shared-pool-phase1`, uncommitted work). Do not check out or merge there; do the merge from a separate clone or worktree, or let the owner do it.
+- The main checkout `~/Documents/GitHub/verSHion` is used by other sessions (branch `shared-pool-phase1`, uncommitted work). Do not check out or merge there; do the merge from a separate clone or worktree, or let the owner do it.
 - Which commits go: the other session's phase 5 chemistry commits are interleaved on this branch, so they go too unless split out.
 - What "redeploy" means is not recorded anywhere I could find: `README.md` and `NOTES.md` have no deploy section. The repo has `Trunk.toml` and `index.html` (a web build) and `server/worker/wrangler*.toml` (Cloudflare worker, `server/` is off-limits for the figures loop). Ask which target and which command.
 - Before any merge: the full lib suite on the merged tree (`systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 cargo test --profile figtest --lib --features slow-tests -j2`; a plain `cargo test --lib` skips the slow sweeps and the time limits; known flake `absurd_windows_cannot_run_away`), then a release build.
@@ -57,7 +57,7 @@ Six critic rounds (docs/critic-reports/2026-11-02-soil-texture-critic-2 .. 2026-
 
 ## Update 2026-11-04 (supersedes the table above where they differ)
 
-Branch `figures-gapfill` in `/home/shuff57/Documents/GitHub/verSHion-figures`, local commits only. Live state and per-figure limits: `docs/figures-progress.md`, section "2026-11-04".
+Branch `figures-gapfill` in `~/Documents/GitHub/verSHion-figures`, local commits only. Live state and per-figure limits: `docs/figures-progress.md`, section "2026-11-04".
 
 - Phase 5 chemistry is complete, including the three figures this list still called unbuilt: Boltzmann distribution (passed), periodic-table excerpt (parked with legibility limits), VSEPR 3-D shapes (passed).
 - Phase 4b: photosynthesis passed; leaf cross-section and xylem and phloem passed earlier; soil texture stays parked by the owner's six-round rule.

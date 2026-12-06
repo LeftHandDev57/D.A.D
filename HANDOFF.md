@@ -139,7 +139,7 @@ Loop rules: local commits only, never push; critic pair (product vs Moodle, secu
 - **Still owed before D2 is called done:** the owner's look on a real screen (frames are rasterized, light theme only);
   the staging re-measure of `/changes` (`meta.rows_read`) and the partial-send picture round-trip — both need the
   owner's yes; D3's remaining pieces and its staging check per the plan.
-- The figures gap-fill work remains paused in `/home/shuff57/Documents/GitHub/verSHion-figures` (phase 4, fixes staged
+- The figures gap-fill work remains paused in `~/Documents/GitHub/verSHion-figures` (phase 4, fixes staged
   but uncommitted, verification critic not yet run) — see its own HANDOFF.md.
 
 ### The three recorded minors fixed (r15, 2026-10-29)
@@ -539,8 +539,8 @@ Written 2026-10-27 ~19:40 PT by the circles/D1 session, which the owner asked to
 Updated 2026-10-28 late: the five-figure phase-3 critic round is fixed and committed.
 
 ## Where things are
-- Worktree `/home/shuff57/Documents/GitHub/verSHion-figures`, branch `figures-gapfill` (based on `figures-circuits`). HEAD `21e5896` (phase 3: the five-figure critic's minors). **Math core, phase 2 and eight phase-3 figures are built; the five newest physics figures have had a combined critic round and a fix, and a verification critic is running on the fix commit.**
-- Do not touch the main repo `/home/shuff57/Documents/GitHub/verSHion` (branch `shared-pool-phase1`): another session owns `src/share/` there. **The circles D1 critics 101/102 gate is closed** — their findings were fixed in `fb1b7e9` and re-checked in `cc49eed`, and that repo has since moved through D3 and D2 (`dce14de`). Nothing on the circles side is waiting on this worktree.
+- Worktree `~/Documents/GitHub/verSHion-figures`, branch `figures-gapfill` (based on `figures-circuits`). HEAD `21e5896` (phase 3: the five-figure critic's minors). **Math core, phase 2 and eight phase-3 figures are built; the five newest physics figures have had a combined critic round and a fix, and a verification critic is running on the fix commit.**
+- Do not touch the main repo `~/Documents/GitHub/verSHion` (branch `shared-pool-phase1`): another session owns `src/share/` there. **The circles D1 critics 101/102 gate is closed** — their findings were fixed in `fb1b7e9` and re-checked in `cc49eed`, and that repo has since moved through D3 and D2 (`dce14de`). Nothing on the circles side is waiting on this worktree.
 - Loop spec: `docs/figures-loop.md`. Rules: `docs/figures-conventions.md`. Progress and critic minors: `docs/figures-progress.md`. Memory: `figures-gapfill-loop.md`.
 - Done and committed: phase 0, 1.1 conics (`b009d82`), 1.2 circle (`4f5715d`, closed), 1.3 rounds 1-3 (`c3eb729`, `0f81c30`, `2cc0a58`).
 - Standing rules: local commits only, never push, no deploy. Protected: `src/screens.rs`, `theme.rs`, `fonts.rs`, `main.rs`, `examples/`. Stop and ask for saved-format changes, new dependencies, or privacy wording.

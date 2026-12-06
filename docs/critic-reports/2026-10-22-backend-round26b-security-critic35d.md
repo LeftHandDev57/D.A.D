@@ -5,7 +5,7 @@ Read-only. The only repo file written is this report. Scratch probes are in
 (`S` below). The earlier critics' scratch dirs no longer existed, so every earlier repro was re-derived
 from the report text and from the suite's own tests (standalone `node:test` files against the in-process
 harness `test/pool/harness.ts`, share-core `pkg` not rebuilt). Every command is run from
-`/home/shuff57/Documents/GitHub/verSHion/server/worker` as:
+`~/Documents/GitHub/verSHion/server/worker` as:
 
 ```sh
 node --experimental-strip-types --no-warnings --test $S/<file>.test.ts

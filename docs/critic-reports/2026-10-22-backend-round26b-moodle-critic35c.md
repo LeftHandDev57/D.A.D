@@ -4,7 +4,7 @@ Scope: `server/worker` (`src/pool/*`, migrations 0102-0105, README Round 26 and 
 
 Moodle lens: Moodle never compares users' questions for credit; import sets `createdby` = importer and an edit is a new `question_versions` row. So the "right" outcome for every cell below is: the publisher of a typo fix or explanation is never credited-against (no "another author published these earlier") unless a source genuinely predates her first version of that question; a real earlier author is still credited.
 
-Method: in-process harness only (`test/pool/harness.ts`; share-core pkg as built, not rebuilt). The earlier critics' scratch directories no longer exist, so every repro was re-written from the mechanisms. Scripts are in `/tmp/c35/` (`lib.ts`, `m1.ts`, `m2.ts`, `h1.ts`, `d1.ts`, `r1.ts`, `b1.ts`, `o1.ts`, `e1.ts`, `e2.ts`, `e3.ts`), run from `/home/shuff57/Documents/GitHub/verSHion/server/worker` as `node --experimental-strip-types --no-warnings /tmp/c35/<file>.ts`.
+Method: in-process harness only (`test/pool/harness.ts`; share-core pkg as built, not rebuilt). The earlier critics' scratch directories no longer exist, so every repro was re-written from the mechanisms. Scripts are in `/tmp/c35/` (`lib.ts`, `m1.ts`, `m2.ts`, `h1.ts`, `d1.ts`, `r1.ts`, `b1.ts`, `o1.ts`, `e1.ts`, `e2.ts`, `e3.ts`), run from `~/Documents/GitHub/verSHion/server/worker` as `node --experimental-strip-types --no-warnings /tmp/c35/<file>.ts`.
 
 Baseline (run alone): `npm run typecheck` exit 0; `npm test` 466 tests, 466 pass, 0 fail (duration 279 s). `POOL_PROPERTY_SEEDS=30 ... --test-name-pattern=differential test/pool/round26.test.ts`: 1/1 pass.
 

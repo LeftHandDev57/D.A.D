@@ -5,7 +5,7 @@ restore). It supersedes the "tree is clean" line in `HANDOFF.md`: see **Dirty tr
 
 ## Where things are
 
-- Repo: `/home/shuff57/Documents/GitHub/verSHion`, branch `shared-pool-phase1`.
+- Repo: `~/Documents/GitHub/verSHion`, branch `shared-pool-phase1`.
 - HEAD `61afbb9` is docs only; the code base to build on is r5 `80dd3d1`.
 - Baseline: share suite **1504 passing** at `80dd3d1`; full `cargo test --lib` 2108 pass / 0 fail / 5 ignored.
 - Round-4 critic findings are summarized in `HANDOFF.md` under "Phase D2 client" (N1–N5 + should-fix).

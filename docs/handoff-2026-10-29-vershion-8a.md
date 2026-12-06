@@ -22,7 +22,7 @@ The main repo tree carries uncommitted **grade work from another session** (`src
 - Other sessions have since gone on to r15 and r16 (`13ac7b9` is HEAD). Read `HANDOFF.md` in the main repo for that state.
 - **Open:** the r9 security critic's findings never reached this session. Check whether r11 onward already folded them in before acting.
 
-## Figures gap-fill (worktree `/home/shuff57/Documents/GitHub/verSHion-figures`)
+## Figures gap-fill (worktree `~/Documents/GitHub/verSHion-figures`)
 
 Loop spec: `docs/figures-loop.md`. Live state: `docs/figures-progress.md` and `HANDOFF.md` there (`HANDOFF.md` is never committed). Memory: `figures-gapfill-loop.md`.
 
