@@ -31,7 +31,8 @@ pub async fn complete(
     body: &[u8],
 ) -> Result<Response, HttpError> {
     super::session::require_origin_for_cookie(client)?;
-    if std::env::var("DAD_RAUTHY_DEV").as_deref() != Ok("1") {
+    // One source of truth with `/auth/methods` and the password switch: `AuthConfig.lefthanddev`, read at start-up.
+    if !state.cfg.lefthanddev {
         return Err(HttpError::new(404, "not_found"));
     }
     let (client_id, redirect) = match client.mode {

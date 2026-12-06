@@ -112,6 +112,22 @@ fn methods_for(path: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// The routes that take, set or check a password, or mail a code that only a password holder can use. Everything else
+/// (refresh, logout, /me, export, reapply, /admin/*, /auth/rauthy/*) keeps working when passwords are switched off.
+fn is_password_route(path: &str) -> bool {
+    let p = PATHS;
+    [p.signup, p.login, p.verify, p.resend, p.forgot, p.reset, p.enrol, p.enrolment_code, p.reauth].contains(&path)
+}
+
+/// 403 `password_login_disabled` for a password route while passwords are off (`DAD_PASSWORD_LOGIN=off`, or past
+/// `DAD_PASSWORD_LOGIN_UNTIL`).
+fn password_gate(c: &Ctx, path: &str) -> Result<(), HttpError> {
+    if is_password_route(path) && !c.cfg.passwords_allowed(c.now) {
+        return Err(HttpError::new(403, "password_login_disabled"));
+    }
+    Ok(())
+}
+
 fn required(h: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, HttpError> {
     parse_json(h, bytes, MAX_BODY_BYTES)
 }
@@ -123,6 +139,8 @@ fn run(s: &AuthState, method: &str, path: &str, h: &HeaderMap, query: &HashMap<S
     let p = PATHS;
     let a = p.admin;
     let hook = &*s.standing;
+    // Before anything else: no rate-limit row, no hash, no mail for a route that is switched off.
+    password_gate(&c, path)?;
     match (method, path) {
         (POST, x) if x == p.signup => signup::signup(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.login => session::login(&c, h, client, &required(h, bytes)?),
