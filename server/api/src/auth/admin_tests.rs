@@ -232,6 +232,49 @@ pub(crate) fn approving_and_refusing_need_the_admin_and_a_known_device_but_no_pa
     assert_eq!(code(approve(&w.ctx(), &no_device, &native(), &approve_body(&u3, &r3), &mut out)), (403, "known_device_required".into()));
 }
 
+/// Deciding an application is a write in all but name. With passwords on the known device is its step-up (the owner's
+/// 2026-11-07 choice, unchanged); with passwords off there is no device, so the sudo token (a fresh LeftHandDev sign-in
+/// within five minutes) is.
+#[test]
+fn with_passwords_off_approving_rejecting_and_bulk_rejecting_need_the_sudo_token() {
+    let mut w = world();
+    w.cfg.password_login = false;
+    let a = w.admin("root@x.org");
+    let mut out = Outbox::new();
+    let (u, r) = w.applicant("t@school.org");
+    let (u2, r2) = w.applicant("t2@school.org");
+    let (u3, r3) = w.applicant("t3@school.org");
+    let one = approve_body(&u, &r);
+    let bulk = obj(json!({ "note": "n", "reason": "r", "items": [{ "user_id": u3, "request_id": r3 }] }));
+    let reject_body = obj(json!({ "user_id": u2, "request_id": r2, "note": "n", "reason": "r" }));
+    assert_eq!(code(approve(&w.ctx(), &a.read_only, &native(), &one, &mut out)), (403, "sudo_required".into()));
+    assert_eq!(code(reject(&w.ctx(), &a.read_only, &native(), &reject_body, &mut out)), (403, "sudo_required".into()));
+    assert_eq!(code(reject_bulk(&w.ctx(), &a.read_only, &native(), &bulk, &mut out)), (403, "sudo_required".into()));
+    assert_eq!(w.count("SELECT COUNT(*) FROM approval_requests WHERE decided_at IS NOT NULL"), 0, "nothing was decided");
+    // With the sudo token, and with no device token at all (there is none when everyone signs in with LeftHandDev).
+    let mut no_device = a.full.clone();
+    no_device.remove("x-device-token");
+    assert_eq!(body_of(approve(&w.ctx(), &no_device, &native(), &one, &mut out).unwrap())["decision"], "approved");
+    assert_eq!(body_of(reject(&w.ctx(), &no_device, &native(), &reject_body, &mut out).unwrap())["decision"], "rejected");
+    assert_eq!(body_of(reject_bulk(&w.ctx(), &no_device, &native(), &bulk, &mut out).unwrap())["results"][0]["status"], "rejected");
+    // The plain reads stay plain reads.
+    assert!(guard_admin(&w.ctx(), &a.read_only, &native(), false).is_ok());
+}
+
+#[test]
+fn with_passwords_on_deciding_applications_still_needs_only_the_known_device() {
+    let w = world();
+    let a = w.admin("root@x.org");
+    let mut out = Outbox::new();
+    let (u, r) = w.applicant("t@school.org");
+    let (u2, r2) = w.applicant("t2@school.org");
+    let (u3, r3) = w.applicant("t3@school.org");
+    assert_eq!(body_of(approve(&w.ctx(), &a.read_only, &native(), &approve_body(&u, &r), &mut out).unwrap())["decision"], "approved");
+    assert_eq!(body_of(reject(&w.ctx(), &a.read_only, &native(), &obj(json!({ "user_id": u2, "request_id": r2, "note": "n", "reason": "r" })), &mut out).unwrap())["decision"], "rejected");
+    let bulk = obj(json!({ "note": "n", "reason": "r", "items": [{ "user_id": u3, "request_id": r3 }] }));
+    assert_eq!(body_of(reject_bulk(&w.ctx(), &a.read_only, &native(), &bulk, &mut out).unwrap())["results"][0]["status"], "rejected");
+}
+
 /// An account made by a first LeftHandDev sign-in has a `rauthy_identities` row and no password. It must be decidable;
 /// a password-less account with no such row (nothing proves who owns the address) still must not be.
 #[test]

@@ -84,6 +84,14 @@ pub fn guard_admin(c: &Ctx, h: &HeaderMap, client: &ClientInfo, write: bool) -> 
     Ok(AdminPrincipal { user_id: p.user_id, sudo })
 }
 
+/// The guard for deciding an application (approve, reject, bulk reject). With passwords on it needs an admin on a known
+/// device, not a fresh password: the owner chose that (2026-11-07), and revoking, suspending and deleting still need
+/// the sudo token. With passwords off there is no known device to lean on, so a decision needs the sudo token too: a
+/// fresh LeftHandDev sign-in within five minutes.
+pub fn guard_decision(c: &Ctx, h: &HeaderMap, client: &ClientInfo) -> Result<AdminPrincipal, HttpError> {
+    guard_admin(c, h, client, !c.cfg.passwords_allowed(c.now))
+}
+
 /// Queues a mail to the account's current address, if it still has one.
 pub fn notify(conn: &Connection, id: &str, kind: MailKind, reason: Option<&str>, out: &mut Outbox) {
     let to: Option<String> = conn.query_row("SELECT email FROM users WHERE id = ?1 AND deleted_at IS NULL", [id], |r| r.get(0)).optional().ok().flatten();
@@ -165,9 +173,7 @@ fn decide_one(c: &Ctx, admin: &AdminPrincipal, target: &str, request_id: &str, a
 }
 
 pub fn approve(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<String, Value>, out: &mut Outbox) -> Result<Response, HttpError> {
-    // Deciding an application needs an admin on a known device, not a fresh password: the owner chose that
-    // (2026-11-07). Revoking, suspending and deleting still need the sudo token.
-    let admin = guard_admin(c, h, client, false)?;
+    let admin = guard_decision(c, h, client)?;
     let target = id_field(body, "user_id")?;
     let request_id = id_field(body, "request_id")?;
     let note = text(body, "note", true)?.unwrap_or_default();
@@ -184,9 +190,7 @@ pub fn approve(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<String, V
 }
 
 pub fn reject(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<String, Value>, out: &mut Outbox) -> Result<Response, HttpError> {
-    // Deciding an application needs an admin on a known device, not a fresh password: the owner chose that
-    // (2026-11-07). Revoking, suspending and deleting still need the sudo token.
-    let admin = guard_admin(c, h, client, false)?;
+    let admin = guard_decision(c, h, client)?;
     let target = id_field(body, "user_id")?;
     let request_id = id_field(body, "request_id")?;
     let note = text(body, "note", true)?.unwrap_or_default();
@@ -200,9 +204,7 @@ pub fn reject(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<String, Va
 
 /// Rejects up to `bulk_reject_max` named applications with one note and reason; each is gated and audited on its own.
 pub fn reject_bulk(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<String, Value>, out: &mut Outbox) -> Result<Response, HttpError> {
-    // Deciding an application needs an admin on a known device, not a fresh password: the owner chose that
-    // (2026-11-07). Revoking, suspending and deleting still need the sudo token.
-    let admin = guard_admin(c, h, client, false)?;
+    let admin = guard_decision(c, h, client)?;
     let max = c.cfg.bulk_reject_max;
     let items = match body.get("items").and_then(Value::as_array) {
         Some(a) if !a.is_empty() && a.len() as i64 <= max => a,
