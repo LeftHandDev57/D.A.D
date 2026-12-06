@@ -436,6 +436,44 @@ mod tests {
         assert_eq!(f.count("SELECT COUNT(*) FROM sessions"), 2);
     }
 
+    /// Deleting an account frees its LeftHandDev subject: the same person can sign in again later and get a NEW account.
+    /// Before this, the `rauthy_identities` row outlived the account, and the subject was refused for ever (the link
+    /// points at a deleted row, which `issue` treats as unavailable).
+    #[test]
+    fn deleting_a_linked_account_frees_its_leftanddev_subject_for_a_fresh_account() {
+        use super::super::password::{Argon2Params, hash_password};
+        const FAST: Argon2Params = Argon2Params { m: 8, t: 1, p: 1 };
+        const PW: &str = "violet-harbor-tractor";
+        let phc = hash_password(PW, FAST).unwrap().phc;
+        let mut f = Fixture::new(&format!(
+            "INSERT INTO users (id,email,pw_hash,pw_params,trust,created_at,email_verified_at)
+             VALUES ('teacher-id','teacher@example.test','{phc}','{{}}','teacher',1,1);"
+        ));
+        f.cfg.argon2 = FAST;
+        // The password account is linked by its verified address.
+        assert!(f.sign_in("sub-1", "teacher@example.test", true));
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities WHERE subject='sub-1' AND user_id='teacher-id'"), 1);
+        let ctx = Ctx { db: &f.db, cfg: &f.cfg, keys: &f.keys, now: 5000 };
+        let client = ClientInfo { mode: super::super::http::ClientMode::Native, origin: None };
+        let access = {
+            let response = issue(&ctx, &HeaderMap::new(), &client, Identity { sub: "sub-1".into(), email: "teacher@example.test".into(), email_verified: true, nonce: "fixture".into() }).unwrap();
+            let body = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async { axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap() });
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["access_token"].as_str().unwrap().to_string()
+        };
+        let mut headers = HeaderMap::new();
+        headers.append(axum::http::HeaderName::from_static("x-forwarded-for"), axum::http::HeaderValue::from_static("10.0.0.1"));
+        headers.append(axum::http::HeaderName::from_static("authorization"), axum::http::HeaderValue::from_str(&format!("Bearer {access}")).unwrap());
+        let body = serde_json::json!({ "password": PW });
+        let gone = super::super::account::delete_account(&ctx, &headers, &client, body.as_object().unwrap(), &|_, _, _| Ok(()), &mut super::super::mail::Outbox::new()).unwrap();
+        assert_eq!(gone.status(), 204);
+
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities"), 0, "the link goes with the account");
+        // The same LeftHandDev identity starts over: a new pending account, not 'rauthy_account_unavailable'.
+        assert!(f.sign_in("sub-1", "teacher@example.test", true), "the subject is free again");
+        assert_eq!(f.count("SELECT COUNT(*) FROM users WHERE email='teacher@example.test' AND trust='pending' AND deleted_at IS NULL"), 1);
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities WHERE subject='sub-1' AND user_id <> 'teacher-id'"), 1);
+    }
+
     #[test]
     fn a_linked_admin_signs_in_but_an_email_match_never_links_an_admin() {
         let f = Fixture::new(

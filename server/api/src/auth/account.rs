@@ -206,6 +206,9 @@ pub fn delete_account(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<St
         "DELETE FROM sessions WHERE user_id = ?1",
         "DELETE FROM email_tokens WHERE user_id = ?1",
         "DELETE FROM device_enrolments WHERE user_id = ?1",
+        // The LeftHandDev link goes too, so that subject is free: the person can sign in again as a new account
+        // (a link to a deleted row is refused for ever by `rauthy::issue`).
+        "DELETE FROM rauthy_identities WHERE user_id = ?1",
         // Application records stay as anonymised tombstones; the free text may hold PII and goes. An open application
         // is closed so it leaves the queue.
         "UPDATE approval_requests SET note = NULL, evidence_note = NULL, reason = NULL, display_name_snapshot = NULL,
