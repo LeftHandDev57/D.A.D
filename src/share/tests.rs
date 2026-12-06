@@ -1659,6 +1659,237 @@ fn model_sign_out_everywhere_and_delete() {
     assert_eq!(h.vault.device(), None);
 }
 
+// ---- how people may sign in (GET /auth/methods) ---------------------------------------------
+
+fn methods_say(h: &Harness, password: bool, lefthanddev: bool) {
+    h.server.with(|f| f.script.push_back(("/auth/methods".into(), Ok(ok(200, json!({ "password": password, "lefthanddev": lefthanddev }))))));
+}
+
+fn methods_asked(h: &Harness) -> usize {
+    h.server.paths().iter().filter(|p| p.as_str() == "/auth/methods").count()
+}
+
+/// The server switches passwords off: the app asks once, and every page that takes or sets a password is out of reach.
+#[test]
+fn model_asks_how_people_may_sign_in_once_and_with_passwords_off_has_no_password_page() {
+    let mut h = harness(Mode::Native);
+    h.configure();
+    h.model.go(Page::SignIn);
+    assert_eq!(methods_asked(&h), 0, "nothing is asked until a page wants it");
+    methods_say(&h, false, true);
+    h.model.want_methods();
+    h.frame();
+    h.model.want_methods();
+    h.frame();
+    assert_eq!(methods_asked(&h), 1, "once, not on every frame");
+    assert_eq!(h.server.last("/auth/methods").method, Method::Get);
+    assert_eq!(h.server.last("/auth/methods").header("Authorization"), None, "no session is needed to ask");
+    assert!(!h.model.password_login());
+    for page in [Page::SignUp, Page::Forgot, Page::CheckEmail(MailKind::Verify), Page::CheckEmail(MailKind::Reset), Page::Confirm, Page::Reset, Page::Enrol] {
+        h.model.go(page);
+        assert_eq!(h.model.page, Page::SignIn, "{page:?} is a password page");
+    }
+    // Whatever still reaches a password submission is refused here, without a request.
+    let before = h.server.count();
+    h.model.forms.email = EMAIL.into();
+    h.model.forms.password = PASSWORD.into();
+    h.model.forms.password2 = PASSWORD.into();
+    h.model.forms.adult = true;
+    for submit in [AccountModel::submit_sign_in, AccountModel::submit_sign_up, AccountModel::submit_forgot, AccountModel::submit_resend, AccountModel::submit_confirm, AccountModel::submit_reset, AccountModel::submit_enrol] {
+        h.model.notice = None;
+        submit(&mut h.model);
+        h.frame();
+        assert!(h.notice().contains("Passwords are switched off"), "{}", h.notice());
+    }
+    assert_eq!(h.server.count(), before, "no password request went out");
+    // The pages of a signed-in account are still there.
+    h.model.go(Page::Delete);
+    assert_eq!(h.model.page, Page::Delete);
+}
+
+#[test]
+fn model_keeps_every_password_page_while_the_server_says_passwords_are_on() {
+    let mut h = harness(Mode::Native);
+    h.configure();
+    methods_say(&h, true, true);
+    h.model.want_methods();
+    h.frame();
+    assert!(h.model.password_login());
+    for page in [Page::SignUp, Page::Forgot, Page::Enrol, Page::CheckEmail(MailKind::Reset)] {
+        h.model.go(page);
+        assert_eq!(h.model.page, page);
+    }
+    h.model.go(Page::SignIn);
+    h.sign_in();
+    assert_eq!(h.model.page, Page::Status, "signing in with a password works as before");
+}
+
+/// If the question fails (an older server, no network), the app behaves as it always did: passwords are shown. It does not
+/// keep asking.
+#[test]
+fn model_that_cannot_read_the_methods_shows_passwords_as_today_and_does_not_retry() {
+    let mut h = harness(Mode::Native);
+    h.configure();
+    h.server.with(|f| f.script.push_back(("/auth/methods".into(), Err(NetError::offline("Can't reach pool.test.")))));
+    h.model.want_methods();
+    h.frame();
+    assert!(h.model.password_login());
+    h.model.want_methods();
+    h.frame();
+    assert_eq!(methods_asked(&h), 1);
+    h.model.go(Page::SignUp);
+    assert_eq!(h.model.page, Page::SignUp);
+    assert!(h.model.notice.is_none() || !h.notice().contains("methods"), "no error is shown for it");
+    // An unreadable answer is the same as none.
+    let mut h = harness(Mode::Native);
+    h.configure();
+    h.server.with(|f| f.script.push_back(("/auth/methods".into(), Ok(ok(200, json!({ "password": "no" }))))));
+    h.model.want_methods();
+    h.frame();
+    assert!(h.model.password_login() && h.model.methods.is_none());
+}
+
+// ---- LeftHandDev: linking, and confirming it is you (the sudo token) ---------------------------
+
+thread_local! {
+    static PROMPTS: std::cell::RefCell<Vec<super::rauthy::Prompt>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A sign-in that already happened, remembering how LeftHandDev was asked.
+fn canned_begin(prompt: super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError> {
+    PROMPTS.with(|p| p.borrow_mut().push(prompt));
+    Ok(super::rauthy::canned())
+}
+
+fn prompts() -> Vec<super::rauthy::Prompt> {
+    PROMPTS.with(|p| p.borrow().clone())
+}
+
+const SUDO: &str = "s1.11111111-2222-4333-8444-555555555555.fam.0.9999999999.macmacmacmacmacmacmacmacmacmacmacmacmacmacmacm";
+
+/// Signed in with a password, with the methods the server said.
+fn signed_in_with_methods(password: bool) -> Harness {
+    PROMPTS.with(|p| p.borrow_mut().clear());
+    let mut h = harness(Mode::Native);
+    h.configure();
+    h.sign_in();
+    h.model.lhd_begin = canned_begin;
+    methods_say(&h, password, true);
+    h.model.want_methods();
+    h.frame();
+    h
+}
+
+fn ok_json(status: u16, v: Value) -> Result<Response, NetError> {
+    Ok(ok(status, v))
+}
+
+/// Passwords off: deleting asks LeftHandDev again (a fresh sign-in), trades the code for the sudo token, and deletes with the
+/// token and no password.
+#[test]
+fn model_delete_with_passwords_off_confirms_with_leftanddev_and_sends_the_sudo_token_not_a_password() {
+    let mut h = signed_in_with_methods(false);
+    h.server.with(|f| {
+        f.script.push_back(("/auth/rauthy/reauth".into(), ok_json(200, json!({ "sudo_token": SUDO, "expires_in": 300 }))));
+        f.script.push_back(("/account".into(), Ok(Response::new(204, ""))));
+    });
+    h.model.go(Page::Delete);
+    h.model.forms.password = PASSWORD.into();
+    h.model.submit_delete();
+    assert!(h.notice().contains("Tick the box"), "the box is still needed");
+    assert!(prompts().is_empty(), "nothing opened before the box was ticked");
+    h.model.forms.delete_ack = true;
+    h.model.submit_delete();
+    h.frame();
+    assert_eq!(prompts(), vec![super::rauthy::Prompt::Fresh], "LeftHandDev is asked to sign the person in again");
+    let reauth = h.server.last("/auth/rauthy/reauth");
+    let body = reauth.body.clone().unwrap();
+    assert_eq!((body["code"].as_str(), body.get("password")), (Some("canned-code"), None));
+    assert!(reauth.header("Authorization").is_some());
+    let del = h.server.last("/account");
+    assert_eq!(del.method, Method::Delete);
+    assert_eq!(del.header("X-Sudo-Token"), Some(SUDO));
+    assert!(del.body.as_ref().is_none_or(|b| b.get("password").is_none()), "no password goes with it: {:?}", del.body);
+    assert_eq!(h.model.page, Page::SignIn);
+    assert!(h.notice().contains("deleted"));
+}
+
+#[test]
+fn model_delete_with_passwords_off_stops_when_leftanddev_does_not_confirm() {
+    let mut h = signed_in_with_methods(false);
+    h.server.with(|f| f.script.push_back(("/auth/rauthy/reauth".into(), ok_json(403, json!({ "error": "fresh_sign_in_required" })))));
+    h.model.go(Page::Delete);
+    h.model.forms.delete_ack = true;
+    h.model.submit_delete();
+    h.frame();
+    assert!(!h.server.paths().contains(&"/account".to_string()), "no deletion without the confirmation");
+    assert!(h.notice().contains("did not confirm a sign-in just now"), "{}", h.notice());
+    assert_eq!(h.model.page, Page::Delete);
+    assert_eq!(prompts().len(), 1, "once: no automatic second try");
+}
+
+/// With passwords on the deletion is what it was: the password, no LeftHandDev.
+#[test]
+fn model_delete_with_passwords_on_still_sends_the_password() {
+    let mut h = signed_in_with_methods(true);
+    h.model.go(Page::Delete);
+    h.model.forms.password = PASSWORD.into();
+    h.model.forms.delete_ack = true;
+    h.model.submit_delete();
+    h.frame();
+    assert!(prompts().is_empty());
+    assert!(!h.server.paths().contains(&"/auth/rauthy/reauth".to_string()));
+    let del = h.server.last("/account");
+    assert_eq!((del.body.unwrap()["password"].as_str(), del.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-sudo-token"))), (Some(PASSWORD), false));
+}
+
+/// A password account joins LeftHandDev: the password again, LeftHandDev asked for a fresh sign-in.
+#[test]
+fn model_links_leftanddev_with_the_password_and_a_fresh_sign_in() {
+    let mut h = signed_in_with_methods(true);
+    h.server.with(|f| f.script.push_back(("/auth/rauthy/link".into(), ok_json(200, json!({ "ok": true, "linked": true })))));
+    h.model.forms.password.clear();
+    h.model.submit_link_lhd();
+    assert!(h.notice().contains("Enter your password to link LeftHandDev"));
+    assert!(prompts().is_empty() && !h.server.paths().contains(&"/auth/rauthy/link".to_string()));
+    h.model.forms.password = PASSWORD.into();
+    h.model.submit_link_lhd();
+    h.frame();
+    assert_eq!(prompts(), vec![super::rauthy::Prompt::Fresh], "prompt=login, so auth_time is fresh");
+    let link = h.server.last("/auth/rauthy/link").body.unwrap();
+    assert_eq!((link["code"].as_str(), link["password"].as_str()), (Some("canned-code"), Some(PASSWORD)));
+    assert!(link["verifier"].is_string() && link["nonce"].is_string());
+    assert!(h.notice().contains("LeftHandDev is linked"), "{}", h.notice());
+    assert!(h.model.forms.password.is_empty(), "the password does not stay in the form");
+    assert_eq!(h.server.paths().last().map(String::as_str), Some("/me"), "the account is read again");
+}
+
+#[test]
+fn model_link_refusals_are_said_in_words_and_never_retried() {
+    for (status, code, said) in [
+        (409, "already_linked", "already linked"),
+        (403, "fresh_sign_in_required", "did not confirm a sign-in just now"),
+        (403, "rauthy_account_unavailable", "already used by another D.A.D. account"),
+        (403, "not_eligible", "Administrator accounts are linked by hand"),
+        (401, "invalid_credentials", "Nothing was linked"),
+    ] {
+        let mut h = signed_in_with_methods(true);
+        h.server.with(|f| f.script.push_back(("/auth/rauthy/link".into(), ok_json(status, json!({ "error": code })))));
+        h.model.forms.password = PASSWORD.into();
+        h.model.submit_link_lhd();
+        h.frame();
+        assert!(h.notice().contains(said), "{code}: {}", h.notice());
+        assert_eq!(h.server.paths().iter().filter(|p| *p == "/auth/rauthy/link").count(), 1, "{code}: once");
+        assert_eq!(prompts().len(), 1);
+    }
+    // With passwords off there is nothing to link from: the button is not shown and a stray call is refused here.
+    let mut h = signed_in_with_methods(false);
+    h.model.forms.password = PASSWORD.into();
+    h.model.submit_link_lhd();
+    h.frame();
+    assert!(h.notice().contains("Passwords are switched off") && prompts().is_empty());
+}
+
 #[test]
 fn model_offline_keeps_the_session_and_the_app_usable() {
     let mut h = harness(Mode::Native);

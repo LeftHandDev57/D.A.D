@@ -1167,6 +1167,11 @@ pub trait PoolSession {
     fn device_token(&self, _account: Option<&str>) -> Option<Secret> {
         None
     }
+    /// Passwords are offered on this server (`GET /auth/methods`; true until the server said otherwise). When they are
+    /// not, a change that needs the sudo token is confirmed with a fresh LeftHandDev sign-in instead of a password.
+    fn password_login(&self) -> bool {
+        true
+    }
     /// [`send`](Self::send) for `account` only (critic 73 I2): nothing goes, and the answer is `SignedOut`, once another
     /// account is signed in. A session that retries inside one call (the real [`Client`]'s refresh-and-retry) checks
     /// again before each try.
@@ -1195,6 +1200,9 @@ impl PoolSession for Client {
     /// Native only: the device token sent as `X-Device-Token` (the browser's is a cookie).
     fn device_token(&self, account: Option<&str>) -> Option<Secret> {
         self.device_for(account)
+    }
+    fn password_login(&self) -> bool {
+        Client::password_login(self)
     }
 }
 
@@ -1225,6 +1233,9 @@ impl PoolSession for PinnedSession {
     // account, else `send`) is all a pinned session needs.
     fn account(&self) -> Option<String> {
         self.account.clone()
+    }
+    fn password_login(&self) -> bool {
+        self.inner.password_login()
     }
 }
 

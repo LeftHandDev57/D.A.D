@@ -465,6 +465,7 @@ fn the_admin_tab_draws_its_list_form_and_password_box_at_every_width() {
         school: "North High".into(),
         status: Status::Approved,
         trust: "admin".into(),
+        linked: false,
     });
     assert!(a.model.is_admin());
     let mut page = SharedUi::default();
@@ -650,7 +651,7 @@ fn the_growth_screen_draws_its_table_and_visits_at_every_width() {
     s.say(200, growth_json(30, visits_on()));
     let mut a = AccountUi::in_page();
     a.model = AccountModel::new(Arc::new(|_| panic!("no client may be built")), ModelRunner::Inline, SettingsIo::memory());
-    a.model.me = Some(Me { email: "admin@school.org".into(), display_name: "Admin".into(), school: "North High".into(), status: Status::Approved, trust: "admin".into() });
+    a.model.me = Some(Me { email: "admin@school.org".into(), display_name: "Admin".into(), school: "North High".into(), status: Status::Approved, trust: "admin".into(), linked: false });
     let mut page = SharedUi::default();
     page.admin = model();
     page.admin.open_growth(session(&s));
