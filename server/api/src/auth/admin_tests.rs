@@ -231,3 +231,34 @@ pub(crate) fn approving_and_refusing_need_the_admin_and_a_known_device_but_no_pa
     no_device.remove("x-device-token");
     assert_eq!(code(approve(&w.ctx(), &no_device, &native(), &approve_body(&u3, &r3), &mut out)), (403, "known_device_required".into()));
 }
+
+/// An account made by a first LeftHandDev sign-in has a `rauthy_identities` row and no password. It must be decidable;
+/// a password-less account with no such row (nothing proves who owns the address) still must not be.
+#[test]
+fn an_account_created_through_leftanddev_can_be_approved_and_rejected_but_a_bare_passwordless_one_cannot() {
+    let w = world();
+    let a = w.admin("root@x.org");
+    let mut out = Outbox::new();
+    let (lhd, lhd_req) = w.applicant("lhd@school.org");
+    let (lhd2, lhd2_req) = w.applicant("lhd2@school.org");
+    let (bare, bare_req) = w.applicant("bare@school.org");
+    {
+        let db = w.db.lock().unwrap();
+        db.execute("UPDATE users SET pw_hash = NULL, pw_params = NULL WHERE id IN (?1, ?2, ?3)", params![lhd, lhd2, bare]).unwrap();
+        db.execute("INSERT INTO rauthy_identities (subject, user_id) VALUES ('s1', ?1), ('s2', ?2)", params![lhd, lhd2]).unwrap();
+    }
+    assert_eq!(code(approve(&w.ctx(), &a.full, &native(), &approve_body(&bare, &bare_req), &mut out)), (409, "not_pending".into()), "no password and no LeftHandDev link: refused as before");
+    assert_eq!(w.count(&format!("SELECT COUNT(*) FROM users WHERE id = '{bare}' AND trust = 'pending'")), 1);
+    assert_eq!(body_of(approve(&w.ctx(), &a.full, &native(), &approve_body(&lhd, &lhd_req), &mut out).unwrap())["decision"], "approved");
+    assert_eq!(w.count(&format!("SELECT COUNT(*) FROM users WHERE id = '{lhd}' AND trust = 'teacher'")), 1);
+    let rej = obj(json!({ "user_id": lhd2, "request_id": lhd2_req, "note": "n", "reason": "r" }));
+    assert_eq!(body_of(reject(&w.ctx(), &a.full, &native(), &rej, &mut out).unwrap())["decision"], "rejected");
+    // A link alone is not enough: the address must be confirmed and the account still pending and active.
+    let (unconfirmed, unconfirmed_req) = w.applicant("u@school.org");
+    {
+        let db = w.db.lock().unwrap();
+        db.execute("UPDATE users SET pw_hash = NULL, email_verified_at = NULL WHERE id = ?1", [&unconfirmed]).unwrap();
+        db.execute("INSERT INTO rauthy_identities (subject, user_id) VALUES ('s3', ?1)", [&unconfirmed]).unwrap();
+    }
+    assert_eq!(code(approve(&w.ctx(), &a.full, &native(), &approve_body(&unconfirmed, &unconfirmed_req), &mut out)), (409, "not_pending".into()));
+}

@@ -118,7 +118,10 @@ fn decide_one(c: &Ctx, admin: &AdminPrincipal, target: &str, request_id: &str, a
                note = ?6, reason = ?7, decision_nonce = ?8
              WHERE id = ?11 AND user_id = ?9 AND decided_at IS NULL
                AND EXISTS (SELECT 1 FROM users WHERE id = ?9 AND trust = ?10 AND deleted_at IS NULL AND suspended_at IS NULL
-                             AND email_verified_at IS NOT NULL AND pw_hash IS NOT NULL)
+                             AND email_verified_at IS NOT NULL
+                             -- Someone owns the address: they chose a password, or LeftHandDev vouched for the mailbox
+                             -- (an account made by a LeftHandDev sign-in has a link and no password).
+                             AND (pw_hash IS NOT NULL OR EXISTS (SELECT 1 FROM rauthy_identities WHERE rauthy_identities.user_id = users.id)))
              RETURNING id",
             params![c.now, admin.user_id, decision, f.evidence, f.evidence_note, f.note, f.reason, nonce, target, AFTER_VERIFY, request_id],
             |r| r.get(0),
