@@ -10,7 +10,9 @@
 //!   signed in before, and no password (the owner's choice, 2026-11-07). If a server does answer
 //!   `sudo_required`, the password box opens: the person's own password goes to `POST /auth/reauth` for a
 //!   **sudo token** good for five minutes, sent once on the caller's thread and cleared; the token lives in
-//!   memory only.
+//!   memory only. When the server has passwords switched off (`PoolSession::password_login`), the same step is a fresh
+//!   LeftHandDev sign-in (`POST /auth/rauthy/reauth`), started by a click on "Confirm with LeftHandDev" (a pop-up needs one);
+//!   the waiting decision then goes once, and a second `sudo_required` waits for another click: nothing loops.
 //! - Nothing is decided by accident: a decision is a form the admin fills in and presses. Approving
 //!   asks which evidence was checked (the server records it), and a rejection's reason is shown to the
 //!   applicant, so it is asked for separately from the reviewer's private note.
@@ -43,6 +45,9 @@ pub const EVIDENCE: [(&str, &str); 3] = [
 
 /// The line a decision sent without a live token leaves on screen (the password box then opens).
 pub const CONFIRM_PROMPT: &str = "Confirm your password to make a change. It is used once and not kept.";
+
+/// The line a decision leaves on screen when LeftHandDev, not a password, is what confirms it.
+pub const CONFIRM_PROMPT_LHD: &str = "Confirm it is you with LeftHandDev to make a change. LeftHandDev asks you to sign in again.";
 
 /// How long the server's sudo token is good for when it does not say (the Worker's `expires_in` is 300).
 const SUDO_SECONDS: u64 = 300;
@@ -387,6 +392,11 @@ pub struct AdminModel {
     pub growth_notice: Option<String>,
     /// The report's own request, apart from the queue's so neither waits on the other.
     growth_job: Option<Receiver<(i64, Result<Growth, PoolError>)>>,
+    /// The server has passwords off, so a change is confirmed with LeftHandDev, not a password (read from the session
+    /// when a decision is sent).
+    pub lhd_only: bool,
+    /// Opens the LeftHandDev sign-in (a browser); tests put a canned one here.
+    pub lhd_begin: fn(super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError>,
 }
 
 impl std::fmt::Debug for AdminModel {
@@ -427,6 +437,8 @@ impl AdminModel {
             growth_days: GROWTH_DEFAULT_DAYS,
             growth_notice: None,
             growth_job: None,
+            lhd_only: false,
+            lhd_begin: super::rauthy::begin,
         }
     }
 
@@ -652,6 +664,7 @@ impl AdminModel {
             self.notice = Some("You are signed out. Sign in again to decide.".into());
             return;
         };
+        self.lhd_only = !session.password_login();
         // Approving and refusing go straight out: the server wants an admin on a known device, not a fresh password.
         // A live sudo token still goes along. A server that does answer `sudo_required` opens the password box
         // (the session is kept for the retry that follows the confirmation).
@@ -687,6 +700,39 @@ impl AdminModel {
         self.notice = Some("Confirming...".into());
         self.confirming = false;
         self.spawn(move || run(session, account, password, retry, tx, repaint));
+        self.job = Some(rx);
+    }
+
+    /// The sudo step when passwords are off: a fresh LeftHandDev sign-in (opened by this click) becomes the five-minute
+    /// token, and a waiting decision then goes by itself, once.
+    pub fn confirm_with_lhd(&mut self, session: Option<SharedSession>) {
+        if self.busy() {
+            return;
+        }
+        let Some(session) = session else {
+            self.notice = Some("You are signed out. Sign in again to confirm.".into());
+            return;
+        };
+        let login = match (self.lhd_begin)(super::rauthy::Prompt::Fresh) {
+            Ok(login) => login,
+            Err(e) => {
+                self.notice = Some(problem_of(&PoolError::Api(e), self.now.unwrap_or_else(Instant::now)).message);
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let (retry, repaint) = (self.retry, self.repaint.clone());
+        let account = session.account();
+        async fn run(session: SharedSession, account: Option<String>, login: super::rauthy::Login, retry: RetryPolicy, tx: Sender<Done>, repaint: Option<Arc<dyn Fn() + Send + Sync>>) {
+            let r = reauth_lhd(&*session, account.as_deref(), login, retry).await;
+            let _ = tx.send(Done::Sudo(r));
+            if let Some(f) = repaint {
+                f();
+            }
+        }
+        self.notice = Some("Confirming...".into());
+        self.confirming = false;
+        self.spawn(move || run(session, account, login, retry, tx, repaint));
         self.job = Some(rx);
     }
 
@@ -758,7 +804,11 @@ impl AdminModel {
             Done::Sudo(Ok(token)) => {
                 self.sudo = Some((token, now + Duration::from_secs(SUDO_SECONDS)));
                 self.confirming = false;
-                self.notice = Some("Your password is confirmed. Changes go through for the next five minutes.".into());
+                self.notice = Some(if self.lhd_only {
+                    "LeftHandDev confirmed it is you. Changes go through for the next five minutes.".into()
+                } else {
+                    "Your password is confirmed. Changes go through for the next five minutes.".into()
+                });
                 if self.send_after_confirm && self.decision.is_some() {
                     self.after_confirm_pending();
                 } else {
@@ -799,6 +849,10 @@ impl AdminModel {
                             self.sudo = None;
                             self.confirming = true;
                             self.send_after_confirm = self.decision.is_some();
+                            if self.lhd_only {
+                                self.notice = Some("Confirm it is you with LeftHandDev, then the change goes through.".into());
+                                return;
+                            }
                         }
                         // Somebody else decided it: the row leaves the list and the form closes.
                         "not_pending" => {
@@ -891,6 +945,26 @@ async fn reauth(session: &dyn PoolSession, account: Option<&str>, password: Secr
     }
     let v = resp.json();
     match v.get("sudo_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+        Some(t) => Ok(Secret::new(t.to_string())),
+        None => Err(PoolError::Api(ApiError::BadReply("no sudo token".into()))),
+    }
+}
+
+/// `POST /auth/rauthy/reauth`: the code from a fresh LeftHandDev sign-in becomes a five-minute token.
+async fn reauth_lhd(session: &dyn PoolSession, account: Option<&str>, login: super::rauthy::Login, _retry: RetryPolicy) -> Result<Secret, PoolError> {
+    let (code, verifier, nonce) = login.finish().await.map_err(PoolError::Api)?;
+    let base = session.base();
+    let body = json!({ "code": code, "verifier": verifier, "nonce": nonce }).to_string();
+    let build = || {
+        let mut r = request(&base, Method::Post, "/auth/rauthy/reauth", session, account);
+        r.body = Some(Secret::new(body.clone()));
+        r
+    };
+    let resp = session.send_as(account, &build).await.map_err(PoolError::Api)?;
+    if !resp.is_success() {
+        return Err(refusal(&resp));
+    }
+    match resp.json().get("sudo_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
         Some(t) => Ok(Secret::new(t.to_string())),
         None => Err(PoolError::Api(ApiError::BadReply("no sudo token".into()))),
     }

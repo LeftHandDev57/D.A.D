@@ -29,6 +29,8 @@ struct Script {
     replies: Mutex<VecDeque<Result<Response, ApiError>>>,
     seen: Mutex<Vec<Seen>>,
     device: Mutex<Option<String>>,
+    /// The server has switched passwords off (`GET /auth/methods`).
+    passwords_off: std::sync::atomic::AtomicBool,
 }
 
 impl Script {
@@ -41,6 +43,10 @@ impl Script {
     }
     fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
+    }
+    fn passwords_off(&self) -> &Self {
+        self.passwords_off.store(true, std::sync::atomic::Ordering::SeqCst);
+        self
     }
     fn known_device(&self, token: &str) -> &Self {
         *self.device.lock().unwrap() = Some(token.to_string());
@@ -67,6 +73,9 @@ impl PoolSession for Script {
     }
     fn device_token(&self, _account: Option<&str>) -> Option<super::secret::Secret> {
         self.device.lock().unwrap().clone().map(super::secret::Secret::new)
+    }
+    fn password_login(&self) -> bool {
+        !self.passwords_off.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -701,4 +710,154 @@ fn a_decision_without_a_private_note_is_held_back_in_words_because_the_server_ne
     assert!(d.problem().unwrap().contains("private note"), "refuse: the note is asked for");
     d.note = "checked".into();
     assert_eq!(d.problem(), None);
+}
+
+// ---- passwords off: the sudo step is a fresh LeftHandDev sign-in --------------------------------
+
+thread_local! {
+    static PROMPTS: std::cell::RefCell<Vec<super::rauthy::Prompt>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn canned_begin(prompt: super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError> {
+    PROMPTS.with(|p| p.borrow_mut().push(prompt));
+    Ok(super::rauthy::canned())
+}
+
+fn prompts() -> Vec<super::rauthy::Prompt> {
+    PROMPTS.with(|p| p.borrow().clone())
+}
+
+/// A model with the queue loaded and an approval filled in, on a server with passwords off.
+fn deciding_without_passwords() -> (Arc<Script>, AdminModel) {
+    PROMPTS.with(|p| p.borrow_mut().clear());
+    let s = Script::new();
+    s.passwords_off();
+    s.say(200, queue_json());
+    let mut m = loaded(&s);
+    m.lhd_begin = canned_begin;
+    let first = app(&m, 0);
+    m.open_decision(&first, true);
+    if let Some(d) = m.decision.as_mut() {
+        d.evidence_note = "staff directory".into();
+        d.note = "checked".into();
+    }
+    (s, m)
+}
+
+#[test]
+fn with_passwords_off_a_refused_decision_is_confirmed_with_leftanddev_once_and_then_goes() {
+    let (s, mut m) = deciding_without_passwords();
+    s.say(403, json!({ "error": "sudo_required" }));
+    m.decide(session(&s));
+    m.frame(Instant::now());
+    assert!(m.confirming && m.lhd_only, "the box asks for LeftHandDev, not a password");
+    assert!(m.notice.as_deref().unwrap_or("").contains("with LeftHandDev"), "{:?}", m.notice);
+    assert!(prompts().is_empty(), "no pop-up before the click");
+    s.say(200, json!({ "sudo_token": "sudo-lhd", "expires_in": 300 }));
+    s.say(200, json!({ "ok": true, "decision": "approved" }));
+    m.confirm_with_lhd(session(&s));
+    m.frame(Instant::now());
+    m.frame(Instant::now());
+    assert_eq!(prompts(), vec![super::rauthy::Prompt::Fresh], "LeftHandDev is asked to sign in again (prompt=login)");
+    let seen = s.seen();
+    assert!(seen.iter().all(|x| x.path != "/auth/reauth"), "the password route is never used");
+    let reauth = seen.iter().find(|x| x.path == "/auth/rauthy/reauth").expect("LeftHandDev re-auth");
+    let body: Value = serde_json::from_str(&reauth.body).unwrap();
+    assert_eq!(body["code"], "canned-code");
+    assert!(body.get("password").is_none());
+    let approves: Vec<_> = seen.iter().filter(|x| x.path == "/admin/approve").collect();
+    assert_eq!(approves.len(), 2, "one try without a token, one with");
+    assert_eq!((approves[0].sudo.as_deref(), approves[1].sudo.as_deref()), (None, Some("sudo-lhd")));
+    assert!(m.decision.is_none());
+    assert!(m.notice.as_deref().unwrap_or("").contains("Approved"));
+}
+
+/// The retry is one, not a loop: a server that still says `sudo_required` after a good confirmation waits for the person.
+#[test]
+fn a_decision_that_is_refused_again_after_the_confirmation_does_not_loop() {
+    let (s, mut m) = deciding_without_passwords();
+    s.say(403, json!({ "error": "sudo_required" }));
+    m.decide(session(&s));
+    m.frame(Instant::now());
+    s.say(200, json!({ "sudo_token": "sudo-lhd", "expires_in": 300 }));
+    s.say(403, json!({ "error": "sudo_required" }));
+    m.confirm_with_lhd(session(&s));
+    for _ in 0..10 {
+        m.frame(Instant::now());
+    }
+    let seen = s.seen();
+    assert_eq!(seen.iter().filter(|x| x.path == "/auth/rauthy/reauth").count(), 1, "one LeftHandDev confirmation");
+    assert_eq!(seen.iter().filter(|x| x.path == "/admin/approve").count(), 2, "one try, one retry, no more");
+    assert_eq!(prompts().len(), 1);
+    assert!(m.confirming && m.decision.is_some() && !m.busy(), "it waits for the person, with the form kept");
+    assert!(m.notice.as_deref().unwrap_or("").contains("LeftHandDev"));
+}
+
+#[test]
+fn a_leftanddev_confirmation_that_fails_sends_nothing_and_keeps_the_form() {
+    let (s, mut m) = deciding_without_passwords();
+    s.say(403, json!({ "error": "sudo_required" }));
+    m.decide(session(&s));
+    m.frame(Instant::now());
+    s.say(403, json!({ "error": "fresh_sign_in_required" }));
+    m.confirm_with_lhd(session(&s));
+    m.frame(Instant::now());
+    assert_eq!(s.seen().iter().filter(|x| x.path == "/admin/approve").count(), 1, "the decision did not go again");
+    assert!(m.confirming && m.decision.is_some());
+    assert!(m.notice.as_deref().unwrap_or("").contains("did not confirm a sign-in just now"), "{:?}", m.notice);
+}
+
+/// With passwords on the step is what it was: the password box, `/auth/reauth`, no LeftHandDev.
+#[test]
+fn with_passwords_on_the_confirmation_is_still_the_password() {
+    PROMPTS.with(|p| p.borrow_mut().clear());
+    let s = Script::new();
+    s.say(200, queue_json());
+    let mut m = loaded(&s);
+    m.lhd_begin = canned_begin;
+    let first = app(&m, 0);
+    m.open_decision(&first, true);
+    if let Some(d) = m.decision.as_mut() {
+        d.evidence_note = "x".into();
+        d.note = "y".into();
+    }
+    s.say(403, json!({ "error": "sudo_required" }));
+    m.decide(session(&s));
+    m.frame(Instant::now());
+    assert!(m.confirming && !m.lhd_only);
+    assert!(m.notice.as_deref().unwrap_or("").contains("password"));
+    assert!(prompts().is_empty());
+}
+
+/// What the open decision shows to confirm a change: the password box, or (passwords off) one LeftHandDev button.
+#[test]
+fn the_confirmation_box_is_a_leftanddev_button_when_passwords_are_off_and_the_password_box_otherwise() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let shown = |lhd_only: bool| {
+        let s = Script::new();
+        s.say(200, queue_json());
+        let mut m = loaded(&s);
+        let q = match &m.state {
+            State::Loaded(q) => q.clone(),
+            other => panic!("{other:?}"),
+        };
+        m.qa_show(q, "confirm");
+        m.lhd_only = lhd_only;
+        let mut first = true;
+        let mut h = Harness::builder().with_size(egui::vec2(900.0, 1400.0)).build_ui_state(
+            move |ui, m: &mut AdminModel| {
+                if std::mem::take(&mut first) {
+                    crate::theme::setup(ui.ctx());
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                super::admin_ui::body(ui, m, None);
+            },
+            m,
+        );
+        h.run();
+        (h.query_by_label_contains("Confirm with LeftHandDev").is_some(), h.query_by_label_contains("Confirm your password to send").is_some())
+    };
+    assert_eq!(shown(true), (true, false), "passwords off");
+    assert_eq!(shown(false), (false, true), "passwords on: as before");
 }
