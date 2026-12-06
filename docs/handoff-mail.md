@@ -58,9 +58,8 @@ and the wasm32 check green.
 is a Cloudflare Pages secret and not on disk, the GNOME keyring has no mail entries, `bw status` is
 `locked` (shuff57@gmail.com), no `msmtp`/`swaks`/`sendmail` installed locally or on the VPS.
 
-The owner's mail server is `15.204.118.73`, SSH host **`vps`** (user `debian`, key
-`~/.ssh/id_ed25519_vps`), Stalwart v0.16 in Docker, publishing 25/465/993 and 8443 (587 is not
-published externally), Pangolin + traefik in front.
+The owner's mail server is the VPS (ssh host `$VPS`), Stalwart v0.16 in Docker, publishing 25/465/993 and 8443 (587 is not
+published externally), behind a reverse proxy.
 
 - Submission refuses everything without a login, **even from the machine itself**:
   `503 5.5.1 You must authenticate first.`
@@ -99,7 +98,7 @@ published externally), Pangolin + traefik in front.
    `adult_school_employee` must be `true`.
 4. Read the server's own verdict:
    ```sh
-   ssh vps 'docker logs --since 5m stalwart | grep -iE "shuff57|gmail|dkim|queue|bounce" | tail -30'
+   ssh "$VPS" 'docker logs --since 5m stalwart | grep -iE "shuff57|gmail|dkim|queue|bounce" | tail -30'
    ```
    What to look for: an authentication success for the mailbox, a DKIM-signed outbound message, and
    no `spf.fail`/`dmarc.fail` line. Then check the Gmail inbox **and spam**.

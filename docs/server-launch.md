@@ -1,5 +1,7 @@
 # Launching the D.A.D server
 
+> `$VPS` below stands for the ssh host of the production server (set it in your shell, e.g. `VPS=myserver`).
+
 The owner's steps, in order. Written 2026-11-25 on branch `dad/server-launch`. Nothing here has been run against a real account.
 
 **What launches:** the Rust server `server/api` as a **second instance on the VPS** that already runs verSHion. It gets its own
@@ -84,12 +86,12 @@ The legal pages still describe the verSHion pool and carry a DRAFT banner. Read 
 Copy to the VPS:
 
 ```
-ssh vps 'sudo install -d -o debian -g debian /opt/dad-server /var/www/dad-server && sudo install -d -o 10001 -g 10001 /var/lib/dad-server && sudo install -d -m 700 /etc/dad-server'
+ssh "$VPS" 'sudo install -d -o "$USER" -g "$USER" /opt/dad-server /var/www/dad-server && sudo install -d -o 10001 -g 10001 /var/lib/dad-server && sudo install -d -m 700 /etc/dad-server'
 sed 's/vershion-staging/dad-server/g' server/api/staging/compose.yml > out/compose.yml
 sed 's/vershion-staging/dad-server/g' server/api/staging/Caddyfile  > out/Caddyfile
-rsync -a out/compose.yml out/Caddyfile server/api/staging/Dockerfile out/vershion-api vps:/opt/dad-server/
-rsync -a server/worker/migrations/ vps:/opt/dad-server/migrations/
-rsync -a --delete out/web/ vps:/var/www/dad-server/
+rsync -a out/compose.yml out/Caddyfile server/api/staging/Dockerfile out/vershion-api $VPS:/opt/dad-server/
+rsync -a server/worker/migrations/ $VPS:/opt/dad-server/migrations/
+rsync -a --delete out/web/ $VPS:/var/www/dad-server/
 ```
 
 After the `sed`, the containers are `dad-server-api` and `dad-server-caddy`, on the existing `pangolin_frontend` network.
@@ -141,15 +143,15 @@ BILLING_ENABLED=0
 ## 7. Start it (free)
 
 ```
-ssh vps 'cd /opt/dad-server && docker compose up -d --build && docker compose logs api | tail -20'
-ssh vps 'docker exec dad-server-caddy wget -qO- http://dad-server-api:8787/ai/health'
+ssh "$VPS" 'cd /opt/dad-server && docker compose up -d --build && docker compose logs api | tail -20'
+ssh "$VPS" 'docker exec dad-server-caddy wget -qO- http://dad-server-api:8787/ai/health'
 ```
 
 The health reply should have `"ai":true`. The log should show `listening` and the migrations being applied.
 
 ## 8. Front door (free; a second of downtime for the other hosts)
 
-- [ ] In `/home/debian/.cloudflared/config.yml` on the VPS, add above the 404 rule:
+- [ ] In the server's cloudflared tunnel config on the VPS, add above the 404 rule:
       ```
         - hostname: dad.lefthanddev.com
           service: http://dad-server-caddy:80

@@ -388,7 +388,7 @@ anyway because `choices` options are shuffled per seed. Match radio options by *
 ## The render sandbox is blocked on the school network (2026-08-31)
 
 `mom.huffpalmer.fyi` returns the district filter's **"Web Page Blocked … Category: parked"** page
-over http, and its TLS interception certificate (`issuer=CN=205.155.196.228`) over https, which
+over http, and its TLS interception certificate (`issuer=CN=<an IP address>`) over https, which
 curl, Node and Chrome all reject independently. `myopenmath.com` and `oerbookshelf.app` are fine, so
 it is specific to this host.
 
@@ -400,7 +400,7 @@ anyway — it exercises grading, which the sandbox never does.
 
 - **The render sandbox is unreachable from the school network, and the failure looks like the
   sandbox being down.** `mom.huffpalmer.fyi` resolves and pings (Cloudflare, ~11ms), but TLS is
-  intercepted: the leaf is issued by `CN=205.155.196.228` and that root is in no trust store on the
+  intercepted: the leaf is issued by `CN=<an IP address>` and that root is in no trust store on the
   machine. node reports `SELF_SIGNED_CERT_IN_CHAIN`; Chrome reports a bare navigation error; curl's
   schannel reports `SEC_E_UNTRUSTED_ROOT`. **Exporting the Windows root store into
   `NODE_EXTRA_CA_CERTS` does not fix it** -- the interception root is not in the Windows store

@@ -234,8 +234,8 @@ tests cover those; this round-trip covered a changed raw-base question).
 ### Real mail through the owner's VPS (2026-10-28)
 
 The owner asked to test an actual email flow and to route it through their own VPS (`lefthanddev.com`), the way raSHio
-does: `cloudflare:sockets` + SMTP. That VPS is `15.204.118.73` (SSH host `vps`), Stalwart v0.16 in Docker, publishing
-25/465 (587 is not published externally) plus IMAP 993 and JMAP/HTTPS on 8443; Pangolin and traefik sit in front.
+does: `cloudflare:sockets` + SMTP. That VPS (ssh host `$VPS`) runs Stalwart v0.16 in Docker, publishing
+25/465 (587 is not published externally) plus IMAP 993 and JMAP/HTTPS on 8443; a reverse proxy sits in front.
 `lefthanddev.com` has MX `smtp.huffpalmer.fyi`, SPF `v=spf1 mx -all`, DMARC `p=reject`, so mail must be submitted
 authenticated to Stalwart — no third-party sender involved.
 

@@ -1,6 +1,8 @@
 # Staging runbook: one host, two containers on the existing VPS
 
-`staging-vershion.lefthanddev.com` serves the API and the app's web build. On the VPS (`ssh vps`, Debian 12, Docker) two
+> `$VPS` below stands for the ssh host of the production server (set it in your shell, e.g. `VPS=myserver`).
+
+`staging-vershion.lefthanddev.com` serves the API and the app's web build. On the VPS (`ssh $VPS`, Debian 12, Docker) two
 containers run from `/opt/vershion-staging/compose.yml`:
 
 - `vershion-staging-api`: the Rust server, no published ports, state in `/var/lib/vershion-staging`.
@@ -9,7 +11,7 @@ containers run from `/opt/vershion-staging/compose.yml`:
   It is on the existing `pangolin_frontend` network so the Cloudflare tunnel can reach it as
   `http://vershion-staging-caddy:80`.
 
-The VPS's ports 80/443 belong to Pangolin (gerbil/Traefik) and Stalwart owns the mail ports, so nothing here binds a
+The VPS's ports 80/443 belong to its reverse proxy and Stalwart owns the mail ports, so nothing here binds a
 host port. The other containers are not touched.
 
 Page and API are one origin: the `SameSite=Strict; Secure` refresh cookie is sent and CORS never applies.
@@ -48,13 +50,13 @@ sed -i 's#https://api.example.org#https://staging-vershion.lefthanddev.com#' dis
 ## 2. Install on the VPS
 
 ```
-sudo install -d -o debian -g debian /opt/vershion-staging /var/www/vershion-staging
+sudo install -d -o "$USER" -g "$USER" /opt/vershion-staging /var/www/vershion-staging
 sudo install -d -o 10001 -g 10001 /var/lib/vershion-staging
 sudo install -d -m 700 /etc/vershion-staging
-rsync -a staging/{compose.yml,Dockerfile,Caddyfile} vps:/opt/vershion-staging/
-scp vershion-api vps:/opt/vershion-staging/vershion-api
-rsync -a server/worker/migrations/ vps:/opt/vershion-staging/migrations/
-rsync -a --delete dist-web/ vps:/var/www/vershion-staging/
+rsync -a staging/{compose.yml,Dockerfile,Caddyfile} $VPS:/opt/vershion-staging/
+scp vershion-api $VPS:/opt/vershion-staging/vershion-api
+rsync -a server/worker/migrations/ $VPS:/opt/vershion-staging/migrations/
+rsync -a --delete dist-web/ $VPS:/var/www/vershion-staging/
 ```
 
 Env file `/etc/vershion-staging/api.env` (root, mode 600): copy `api.env.example`, generate `AUTH_SECRET` and
@@ -69,7 +71,7 @@ docker compose exec caddy wget -qO- http://vershion-staging-api:8787/health
 
 ## 3. Front door (needs you)
 
-The tunnel config (`/home/debian/.cloudflared/config.yml`) has one rule, `mom.huffpalmer.fyi`. Add above the 404 rule:
+The tunnel config (the server's cloudflared tunnel config) has one rule, `mom.huffpalmer.fyi`. Add above the 404 rule:
 
 ```
   - hostname: staging-vershion.lefthanddev.com
@@ -78,7 +80,7 @@ The tunnel config (`/home/debian/.cloudflared/config.yml`) has one rule, `mom.hu
 
 then `docker restart cloudflared` (about a second of downtime for the other host), and in Cloudflare DNS add a proxied
 CNAME `staging-vershion` to `<tunnel-id>.cfargotunnel.com` (needs `lefthanddev.com` in the same Cloudflare account as the
-tunnel; otherwise use a Pangolin resource instead). Traffic arrives with `CF-Connecting-IP`, which the staging Caddy
+tunnel; otherwise route it through the reverse proxy instead). Traffic arrives with `CF-Connecting-IP`, which the staging Caddy
 turns into the single `X-Forwarded-For` entry the server requires.
 
 ## 4. Stripe test endpoint
