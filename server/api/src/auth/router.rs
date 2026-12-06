@@ -43,6 +43,8 @@ pub struct AuthState {
     pub approval_digest: bool,
     /// The growth report's visit counts (Cloudflare Web Analytics, when configured).
     pub visits: admin_growth::Visits,
+    /// The network half of the LeftHandDev code exchange (tests replace it with a signed token).
+    pub exchange: Box<dyn super::rauthy::RauthyExchange>,
 }
 
 pub fn system_now() -> i64 {
@@ -66,6 +68,7 @@ impl AuthState {
             domain_labels: Box::new(staff_domains::labels),
             approval_digest: false,
             visits: admin_growth::Visits::none(),
+            exchange: Box::new(super::rauthy::HttpExchange),
         }
     }
 }
@@ -77,8 +80,9 @@ const POST: &str = "POST";
 fn methods_for(path: &str) -> Option<&'static [&'static str]> {
     let a = PATHS.admin;
     let p = PATHS;
-    let exact: [(&str, &'static [&'static str]); 16] = [
+    let exact: [(&str, &'static [&'static str]); 17] = [
         ("/auth/rauthy/complete", &[POST]),
+        ("/auth/rauthy/link", &[POST]),
         ("/auth/methods", &[GET]),
         (p.signup, &[POST]),
         (p.login, &[POST]),
@@ -117,13 +121,13 @@ fn methods_for(path: &str) -> Option<&'static [&'static str]> {
 /// (refresh, logout, /me, export, reapply, /admin/*, /auth/rauthy/*) keeps working when passwords are switched off.
 fn is_password_route(path: &str) -> bool {
     let p = PATHS;
-    [p.signup, p.login, p.verify, p.resend, p.forgot, p.reset, p.enrol, p.enrolment_code, p.reauth].contains(&path)
+    [p.signup, p.login, p.verify, p.resend, p.forgot, p.reset, p.enrol, p.enrolment_code, p.reauth, "/auth/rauthy/link"].contains(&path)
 }
 
 /// 403 `password_login_disabled` for a password route while passwords are off (`DAD_PASSWORD_LOGIN=off`, or past
 /// `DAD_PASSWORD_LOGIN_UNTIL`).
-fn password_gate(c: &Ctx, path: &str) -> Result<(), HttpError> {
-    if is_password_route(path) && !c.cfg.passwords_allowed(c.now) {
+fn password_gate(cfg: &AuthConfig, now: i64, path: &str) -> Result<(), HttpError> {
+    if is_password_route(path) && !cfg.passwords_allowed(now) {
         return Err(HttpError::new(403, "password_login_disabled"));
     }
     Ok(())
@@ -141,7 +145,7 @@ fn run(s: &AuthState, method: &str, path: &str, h: &HeaderMap, query: &HashMap<S
     let a = p.admin;
     let hook = &*s.standing;
     // Before anything else: no rate-limit row, no hash, no mail for a route that is switched off.
-    password_gate(&c, path)?;
+    password_gate(&s.cfg, c.now, path)?;
     match (method, path) {
         (POST, x) if x == p.signup => signup::signup(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.login => session::login(&c, h, client, &required(h, bytes)?),
@@ -260,6 +264,14 @@ async fn handle(State(s): State<Arc<AuthState>>, req: Request<Body>) -> Response
         };
         return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
     }
+    if path == "/auth/rauthy/link" && parts.method == Method::POST {
+        // Async like `complete` (it waits on LeftHandDev), so it is gated here, before anything else.
+        let result = match password_gate(&s.cfg, (s.clock)(), &path).and_then(|_| client_info(&parts.headers, &s.cfg.allowed_origins)) {
+            Ok(client) => super::rauthy::link(&s, &parts.headers, &client, &bytes).await,
+            Err(error) => Err(error),
+        };
+        return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
+    }
     let query = query_of(&parts.uri);
     let headers = parts.headers;
     let st = s.clone();
@@ -283,7 +295,7 @@ fn query_of(uri: &Uri) -> HashMap<String, String> {
 pub fn router(state: Arc<AuthState>) -> Router {
     let a = PATHS.admin;
     let mut r = Router::new();
-    let mut paths: Vec<String> = ["/auth/rauthy/complete", "/auth/methods", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
+    let mut paths: Vec<String> = ["/auth/rauthy/complete", "/auth/rauthy/link", "/auth/methods", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
         .iter()
         .map(|s| s.to_string())
         .collect();

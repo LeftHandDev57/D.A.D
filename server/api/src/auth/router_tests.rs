@@ -29,6 +29,10 @@ fn app() -> App {
 }
 
 fn app_with(tweak: impl FnOnce(&mut AuthConfig)) -> App {
+    app_build(tweak, None)
+}
+
+fn app_build(tweak: impl FnOnce(&mut AuthConfig), exchange: Option<Box<dyn super::super::rauthy::RauthyExchange>>) -> App {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = db::open(&dir.path().join("t.db")).unwrap();
     db::migrate(&mut conn, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../worker/migrations")).unwrap();
@@ -39,6 +43,9 @@ fn app_with(tweak: impl FnOnce(&mut AuthConfig)) -> App {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let mut st = AuthState::new(conn, cfg, mail);
     st.mailer = Box::new(Cap(sent.clone()));
+    if let Some(x) = exchange {
+        st.exchange = x;
+    }
     let state = Arc::new(st);
     App { router: router(state.clone()), state, sent, _dir: dir }
 }
@@ -291,3 +298,6 @@ async fn auth_methods_tells_the_client_how_people_may_sign_in_and_needs_no_sessi
     let (s, h, _) = call(&a, req("OPTIONS", "/auth/methods", &[("origin", ORIGIN), ("access-control-request-method", "GET")], None)).await;
     assert_eq!((s, h["access-control-allow-origin"].to_str().unwrap()), (204, ORIGIN));
 }
+
+#[path = "router_link_tests.rs"]
+mod link;
