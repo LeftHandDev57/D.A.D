@@ -1676,6 +1676,7 @@ fn model_asks_how_people_may_sign_in_once_and_with_passwords_off_has_no_password
     h.configure();
     h.model.go(Page::SignIn);
     assert_eq!(methods_asked(&h), 0, "nothing is asked until a page wants it");
+    h.frame(); // the trust upkeep that configuring started has finished: the side lane is free
     methods_say(&h, false, true);
     h.model.want_methods();
     h.frame();
@@ -1711,9 +1712,11 @@ fn model_asks_how_people_may_sign_in_once_and_with_passwords_off_has_no_password
 fn model_keeps_every_password_page_while_the_server_says_passwords_are_on() {
     let mut h = harness(Mode::Native);
     h.configure();
+    h.frame();
     methods_say(&h, true, true);
     h.model.want_methods();
     h.frame();
+    assert_eq!(methods_asked(&h), 1);
     assert!(h.model.password_login());
     for page in [Page::SignUp, Page::Forgot, Page::Enrol, Page::CheckEmail(MailKind::Reset)] {
         h.model.go(page);
@@ -1730,19 +1733,23 @@ fn model_keeps_every_password_page_while_the_server_says_passwords_are_on() {
 fn model_that_cannot_read_the_methods_shows_passwords_as_today_and_does_not_retry() {
     let mut h = harness(Mode::Native);
     h.configure();
+    h.frame();
+    let before = h.model.notice.clone();
     h.server.with(|f| f.script.push_back(("/auth/methods".into(), Err(NetError::offline("Can't reach pool.test.")))));
     h.model.want_methods();
     h.frame();
+    assert_eq!(methods_asked(&h), 1, "it was asked");
     assert!(h.model.password_login());
+    assert_eq!(h.model.notice, before, "no error is shown for it");
     h.model.want_methods();
     h.frame();
-    assert_eq!(methods_asked(&h), 1);
+    assert_eq!(methods_asked(&h), 1, "and not again");
     h.model.go(Page::SignUp);
     assert_eq!(h.model.page, Page::SignUp);
-    assert!(h.model.notice.is_none() || !h.notice().contains("methods"), "no error is shown for it");
     // An unreadable answer is the same as none.
     let mut h = harness(Mode::Native);
     h.configure();
+    h.frame();
     h.server.with(|f| f.script.push_back(("/auth/methods".into(), Ok(ok(200, json!({ "password": "no" }))))));
     h.model.want_methods();
     h.frame();
