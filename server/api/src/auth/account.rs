@@ -140,27 +140,33 @@ pub fn export(c: &Ctx, h: &HeaderMap, extra: &dyn Fn(&Connection, &str) -> Map<S
     Ok(json(200, &body, &[]))
 }
 
-/// An admin-level account needs its known device and a sudo token (X-Sudo-Token) to delete itself.
+/// An admin-level account needs a sudo token (X-Sudo-Token) to delete itself, and, while passwords are on, its known
+/// device too (the same rule as the admin routes).
 fn deletion_guard(c: &Ctx, h: &HeaderMap, client: &ClientInfo, p: &Principal, id: &str, trust: &str, epoch: i64) -> Result<(), HttpError> {
     if !is_admin_level(trust) {
         return Ok(());
     }
-    if valid_device(c, h, client, Some(&guard::DeviceUser { id, device_epoch: epoch })).is_none() {
+    if c.cfg.passwords_allowed(c.now) && valid_device(c, h, client, Some(&guard::DeviceUser { id, device_epoch: epoch })).is_none() {
         return Err(HttpError::new(403, "known_device_required"));
     }
-    let sudo = h.get("x-sudo-token").and_then(|v| v.to_str().ok());
-    if !sudo_valid(c.keys, sudo, p, epoch, c.now) {
+    if !sudo_ok(c, h, p, epoch) {
         return Err(HttpError::new(403, "sudo_required"));
     }
     Ok(())
 }
 
+fn sudo_ok(c: &Ctx, h: &HeaderMap, p: &Principal, epoch: i64) -> bool {
+    sudo_valid(c.keys, h.get("x-sudo-token").and_then(|v| v.to_str().ok()), p, epoch, c.now)
+}
+
 /// The pool's cleanup of the author's content runs inside the deletion transaction, once the account is certainly gone.
 pub type OnDelete<'a> = &'a dyn Fn(&Transaction, &str, i64) -> rusqlite::Result<()>;
 
+/// Deleting needs proof that the person is here now: a valid sudo token (from re-entering the password, or from a fresh
+/// LeftHandDev sign-in), or, while passwords are on, the password itself. A sudo token stands in for the password for
+/// everybody, so an account with no password can delete itself; with passwords off the password is never accepted.
 pub fn delete_account(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<String, Value>, on_delete: OnDelete, out: &mut Outbox) -> Result<Response, HttpError> {
     let p = require_principal(c, h)?;
-    let password = read_password(body, "password")?;
     let ip = guard::client_ip(h)?;
     // Re-authentication: a stolen 15-minute access token alone cannot delete the account.
     guard::limit(&lock(c), c.keys, Action::Delete, &ip, Some(&format!("user:{}", p.user_id)), c.now)?;
@@ -168,35 +174,43 @@ pub fn delete_account(c: &Ctx, h: &HeaderMap, client: &ClientInfo, body: &Map<St
         .query_row("SELECT id, email, pw_hash, trust, device_epoch FROM users WHERE id = ?1 AND deleted_at IS NULL", [&p.user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()
         .map_err(dberr)?;
-    let Some((id, email, Some(pw_hash), trust, epoch)) = u else { return Err(HttpError::new(401, "unauthorized")) };
+    let Some((id, email, pw_hash, trust, epoch)) = u else { return Err(HttpError::new(401, "unauthorized")) };
     deletion_guard(c, h, client, &p, &id, &trust, epoch)?;
-    // Password attempts here count only against the per-account delete limiter above, never the login lockdown.
-    if !verify_password(&pw_hash, &password) {
-        return Err(HttpError::new(401, "invalid_credentials"));
+    if !sudo_ok(c, h, &p, epoch) {
+        if !c.cfg.passwords_allowed(c.now) {
+            return Err(HttpError::new(403, "sudo_required"));
+        }
+        // Password attempts here count only against the per-account delete limiter above, never the login lockdown.
+        let password = read_password(body, "password")?;
+        match &pw_hash {
+            Some(hash) if verify_password(hash, &password) => {}
+            _ => return Err(HttpError::new(401, "invalid_credentials")),
+        }
     }
     let email_hmac = hmac(&c.keys.email, &email);
     let now = c.now;
     let mut conn = lock(c);
     let tx = conn.transaction().map_err(dberr)?;
-    // The tombstone is written only if the password checked above is still the current one, so a reset that committed
-    // in between makes this deletion fail instead of acting on stale proof.
+    // The tombstone is written only if what was proved above still stands: the same password (or none) and the same
+    // device epoch, so a reset or a log-out-everywhere that committed in between makes this deletion fail instead of
+    // acting on stale proof.
     let upd = tx
         .execute(
             &format!(
                 "UPDATE users SET email = NULL, email_verified_at = NULL, pw_hash = NULL, pw_params = NULL, display_name = NULL,
                    profile = NULL, suspension_reason = NULL, deleted_at = ?2, deleted_email_hmac = ?3, deleted_email_hmac_expires_at = ?4,
                    device_epoch = device_epoch + 1
-                 WHERE id = ?1 AND deleted_at IS NULL AND pw_hash = ?5 AND {}",
+                 WHERE id = ?1 AND deleted_at IS NULL AND pw_hash IS ?5 AND device_epoch = ?7 AND {}",
                 not_last_admin("?6")
             ),
-            params![id, now, email_hmac, now + c.cfg.tombstone_ttl * 1000, pw_hash, admins_json()],
+            params![id, now, email_hmac, now + c.cfg.tombstone_ttl * 1000, pw_hash, admins_json(), epoch],
         )
         .map_err(dberr)?;
     if upd != 1 {
         drop(tx);
         if is_admin_level(&trust) {
-            let still: Option<String> = conn.query_row("SELECT pw_hash FROM users WHERE id = ?1 AND deleted_at IS NULL", [&id], |r| r.get(0)).optional().map_err(dberr)?;
-            if still.as_deref() == Some(pw_hash.as_str()) {
+            let still: Option<(Option<String>, i64)> = conn.query_row("SELECT pw_hash, device_epoch FROM users WHERE id = ?1 AND deleted_at IS NULL", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(dberr)?;
+            if still == Some((pw_hash.clone(), epoch)) {
                 return Err(HttpError::new(409, "last_admin"));
             }
         }

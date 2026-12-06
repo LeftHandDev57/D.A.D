@@ -12,7 +12,8 @@ use super::{
     guard,
     http::{ClientInfo, HttpError},
     password::verify_password,
-    session::{Ctx, read_password, require_origin_for_cookie, require_principal, token_response, user_agent},
+    device::issue_sudo,
+    session::{Ctx, Principal, read_password, require_origin_for_cookie, require_principal, token_response, user_agent},
 };
 use axum::{http::HeaderMap, response::Response};
 use rusqlite::{OptionalExtension, params};
@@ -349,6 +350,91 @@ pub async fn link(state: &Arc<super::router::AuthState>, headers: &HeaderMap, cl
     .await
     .map_err(|_| HttpError::new(500, "server_error"))??;
     Ok(super::http::json(200, &json!({ "ok": true, "linked": true }), &[]))
+}
+
+// ---- re-authentication -----------------------------------------------------------------------
+
+struct ReauthPre {
+    principal: Principal,
+    subject: String,
+    refund: guard::Refund,
+}
+
+/// Before the exchange: a signed-in person whose account is linked. The attempt is charged to the same limiter as the
+/// password re-entry and given back only on success (an active administrator re-authenticates every few minutes).
+fn reauth_precheck(c: &Ctx, h: &HeaderMap) -> Result<ReauthPre, HttpError> {
+    let principal = require_principal(c, h)?;
+    let ip = guard::client_ip(h)?;
+    let conn = || c.db.lock().unwrap_or_else(|e| e.into_inner());
+    let refund = guard::limit(&conn(), c.keys, Action::Reauth, &ip, Some(&format!("user:{}", principal.user_id)), c.now)?;
+    let subject: Option<String> = conn()
+        .query_row(
+            "SELECT i.subject FROM rauthy_identities i JOIN users u ON u.id = i.user_id
+             WHERE u.id = ?1 AND u.deleted_at IS NULL AND u.suspended_at IS NULL",
+            [&principal.user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(dberr)?;
+    let subject = subject.ok_or_else(|| HttpError::new(403, "not_linked"))?;
+    Ok(ReauthPre { principal, subject, refund })
+}
+
+/// After the exchange: the token must be for THIS account's linked subject and from a sign-in made just now; the
+/// session and the link are read again, so a logout or a re-link during the exchange cannot be used.
+fn reauth_finish(c: &Ctx, h: &HeaderMap, pre: &ReauthPre, identity: &Identity) -> Result<Response, HttpError> {
+    if identity.sub != pre.subject {
+        return Err(HttpError::new(403, "wrong_identity"));
+    }
+    require_fresh(identity.auth_time, c.now)?;
+    let still = require_principal(c, h)?;
+    if still != pre.principal {
+        return Err(HttpError::new(401, "unauthorized"));
+    }
+    let conn = c.db.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch: Option<i64> = conn
+        .query_row(
+            "SELECT u.device_epoch FROM users u JOIN rauthy_identities i ON i.user_id = u.id
+             WHERE u.id = ?1 AND i.subject = ?2 AND u.deleted_at IS NULL AND u.suspended_at IS NULL",
+            params![pre.principal.user_id, pre.subject],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(dberr)?;
+    let epoch = epoch.ok_or_else(|| HttpError::new(403, "not_linked"))?;
+    pre.refund.refund(&conn);
+    let (token, expires_in) = issue_sudo(c.keys, &pre.principal, epoch, c.now);
+    tracing::info!(user = pre.principal.user_id.as_str(), "auth: reauthenticated with LeftHandDev");
+    Ok(super::http::json(200, &json!({ "sudo_token": token, "expires_in": expires_in }), &[]))
+}
+
+/// `POST /auth/rauthy/reauth`: the sudo step for people who sign in with LeftHandDev. The app sends them through
+/// LeftHandDev with `prompt=login&max_age=0` and posts the code here. The id_token must be for the subject linked to
+/// this account and its `auth_time` at most 120 s old; then the usual 5-minute sudo token is issued (X-Sudo-Token),
+/// bound to this session and device epoch. Not a password route: it works with passwords off, and needs no known device.
+pub async fn reauth(state: &Arc<super::router::AuthState>, headers: &HeaderMap, client: &ClientInfo, body: &[u8]) -> Result<Response, HttpError> {
+    require_origin_for_cookie(client)?;
+    if !state.cfg.lefthanddev {
+        return Err(HttpError::new(404, "not_found"));
+    }
+    client_config(client)?;
+    let body = super::http::parse_json(headers, body, super::http::MAX_BODY_BYTES)?;
+    let proof = read_proof(&body)?;
+    let (st, h) = (state.clone(), headers.clone());
+    let pre = tokio::task::spawn_blocking(move || {
+        let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
+        reauth_precheck(&c, &h)
+    })
+    .await
+    .map_err(|_| HttpError::new(500, "server_error"))??;
+    let identity = exchange_identity(state, client, &proof).await?;
+    let (st, h) = (state.clone(), headers.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
+        reauth_finish(&c, &h, &pre, &identity)
+    })
+    .await
+    .map_err(|_| HttpError::new(500, "server_error"))?
 }
 
 fn issue(

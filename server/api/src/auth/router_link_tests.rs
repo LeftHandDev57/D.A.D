@@ -220,3 +220,167 @@ fn a_sign_in_is_fresh_for_two_minutes_and_thirty_seconds_of_clock_skew_and_a_mis
     assert!(require_fresh(Some(i64::MAX), now).is_err() && require_fresh(Some(i64::MIN), now).is_err(), "no overflow tricks");
     assert_eq!(require_fresh(None, now).unwrap_err().code, "fresh_sign_in_required");
 }
+
+// ---- re-authentication with LeftHandDev, and what it replaces --------------------------------------------------------
+
+/// Signs in through `/auth/rauthy/complete` with the fake's token; returns (user id, access token).
+async fn lhd_sign_in(a: &App) -> (String, String) {
+    let (s, _, b) = call(a, req("POST", "/auth/rauthy/complete", &[NATIVE], Some(json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE })))).await;
+    assert_eq!(s, 200, "{b}");
+    (b["user"]["id"].as_str().unwrap().to_string(), b["access_token"].as_str().unwrap().to_string())
+}
+
+async fn reauth_as(a: &App, access: &str) -> (u16, Value) {
+    let auth = format!("Bearer {access}");
+    let (s, _, b) = call(a, req("POST", "/auth/rauthy/reauth", &[NATIVE, ("authorization", &auth)], Some(json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE })))).await;
+    (s, b)
+}
+
+async fn delete_as(a: &App, access: &str, sudo: Option<&str>, body: Value) -> (u16, Value) {
+    let auth = format!("Bearer {access}");
+    let mut headers = vec![NATIVE, ("authorization", auth.as_str())];
+    if let Some(s) = sudo {
+        headers.push(("x-sudo-token", s));
+    }
+    let (s, _, b) = call(a, req("DELETE", "/account", &headers, Some(body))).await;
+    (s, b)
+}
+
+#[tokio::test]
+async fn a_leftanddev_only_person_proves_who_they_are_again_and_deletes_the_account_without_a_password() {
+    // Passwords are OFF here: everything below must work without them.
+    let (a, _) = app_lhd(token("sub-1", LHD, |_| {}), |c| c.password_login = false);
+    let (id, access) = lhd_sign_in(&a).await;
+    // Nothing but the LeftHandDev proof deletes: no sudo token, no deletion.
+    let (s, b) = delete_as(&a, &access, None, json!({})).await;
+    assert_eq!((s, b["error"].as_str()), (403, Some("sudo_required")));
+    let (s, b) = delete_as(&a, &access, None, json!({ "password": PW })).await;
+    assert_eq!((s, b["error"].as_str()), (403, Some("sudo_required")), "a password is not the way in when passwords are off");
+    assert_eq!(scalar(&a, "SELECT COUNT(*) FROM users WHERE deleted_at IS NULL"), 1);
+
+    let (s, b) = reauth_as(&a, &access).await;
+    assert_eq!((s, b["expires_in"].clone()), (200, json!(300)), "{b}");
+    let sudo = b["sudo_token"].as_str().unwrap().to_string();
+    assert_eq!(scalar(&a, "SELECT COUNT(*) FROM rauthy_identities"), 1);
+    let (s, _) = delete_as(&a, &access, Some(&sudo), json!({})).await;
+    assert_eq!(s, 204);
+    assert_eq!(scalar(&a, &format!("SELECT COUNT(*) FROM users WHERE id = '{id}' AND deleted_at IS NOT NULL AND email IS NULL")), 1);
+    assert_eq!(scalar(&a, "SELECT COUNT(*) FROM rauthy_identities"), 0, "the subject is free");
+    // The token died with the account, and the same LeftHandDev identity can start over as a NEW account.
+    assert_eq!(delete_as(&a, &access, Some(&sudo), json!({})).await.0, 401);
+    let (new_id, _) = lhd_sign_in(&a).await;
+    assert_ne!(new_id, id);
+    assert_eq!(scalar(&a, "SELECT COUNT(*) FROM users WHERE deleted_at IS NULL AND trust = 'pending'"), 1);
+}
+
+#[tokio::test]
+async fn every_reauthentication_refusal_gives_no_sudo_token() {
+    type Edit = Box<dyn Fn(&mut Value)>;
+    // (name, claims edit, setup SQL run after the sign-in, expected answer)
+    let cases: Vec<(&str, Edit, &str, (u16, &str))> = vec![
+        ("the sign-in is too old", Box::new(|c| c["auth_time"] = json!(now_s() - 300)), "", (403, "fresh_sign_in_required")),
+        ("a sign-in just over two minutes old", Box::new(|c| c["auth_time"] = json!(now_s() - 125)), "", (403, "fresh_sign_in_required")),
+        ("the sign-in has no auth_time", Box::new(|c| c["auth_time"] = Value::Null), "", (403, "fresh_sign_in_required")),
+        ("the sign-in is from the future", Box::new(|c| c["auth_time"] = json!(now_s() + 3600)), "", (403, "fresh_sign_in_required")),
+        ("the account is linked to a different LeftHandDev identity", Box::new(|_| {}), "UPDATE rauthy_identities SET subject = 'someone-else'", (403, "wrong_identity")),
+        ("the account has no LeftHandDev link", Box::new(|_| {}), "DELETE FROM rauthy_identities", (403, "not_linked")),
+    ];
+    for (name, edit, setup, expect) in cases {
+        let (a, _) = app_lhd(token("sub-1", LHD, |c| edit(c)), |_| {});
+        let (_, access) = lhd_sign_in(&a).await;
+        if !setup.is_empty() {
+            a.state.db.lock().unwrap().execute_batch(setup).unwrap();
+        }
+        let (s, b) = reauth_as(&a, &access).await;
+        assert_eq!((s, b["error"].as_str()), (expect.0, Some(expect.1)), "{name}");
+        assert!(b.get("sudo_token").is_none(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_reauthentication_code_for_a_different_nonce_is_refused() {
+    let (a, _) = app_lhd(token("sub-1", LHD, |_| {}), |_| {});
+    let (_, access) = lhd_sign_in(&a).await;
+    let auth = format!("Bearer {access}");
+    let other_nonce = "z".repeat(43);
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/reauth", &[NATIVE, ("authorization", &auth)], Some(json!({ "code": "c", "verifier": VERIFIER, "nonce": other_nonce })))).await;
+    assert_eq!((s, b["error"].as_str()), (401, Some("invalid_rauthy_code")));
+    assert!(b.get("sudo_token").is_none());
+}
+
+#[tokio::test]
+async fn reauthentication_needs_a_session_and_leftanddev_enabled_and_wrong_tries_are_limited() {
+    let (a, calls) = app_lhd(token("sub-1", LHD, |_| {}), |_| {});
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/reauth", &[NATIVE], Some(json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE })))).await;
+    assert_eq!((s, b["error"].as_str(), calls.load(Ordering::SeqCst)), (401, Some("unauthorized"), 0));
+    let (a, _) = app_lhd(token("sub-1", LHD, |c| c["auth_time"] = json!(1)), |_| {});
+    let (_, access) = lhd_sign_in(&a).await;
+    let mut stopped = false;
+    for _ in 0..30 {
+        stopped |= reauth_as(&a, &access).await.0 == 429;
+    }
+    assert!(stopped, "failed attempts are limited per account like the password re-entry");
+    let a = app_build(|_| {}, Some(Box::new(Fake { token: token("sub-1", LHD, |_| {}), calls: Arc::new(AtomicUsize::new(0)) })));
+    let (_, access) = signed_in(&a, OLD, "pending").await;
+    assert_eq!(reauth_as(&a, &access).await.0, 404, "not enabled: not there");
+}
+
+#[tokio::test]
+async fn a_sudo_token_is_for_its_own_session_and_account() {
+    let (a, _) = app_lhd(token("sub-1", LHD, |_| {}), |_| {});
+    let (id, access) = lhd_sign_in(&a).await;
+    let sudo = reauth_as(&a, &access).await.1["sudo_token"].as_str().unwrap().to_string();
+    // Another account, signed in with its own session, cannot spend it, with or without its own password.
+    let (other, other_access) = signed_in(&a, OLD, "pending").await;
+    for body in [json!({}), json!({ "password": "wrong-password-here" })] {
+        let (s, b) = delete_as(&a, &other_access, Some(&sudo), body).await;
+        assert_ne!(s, 204, "{b}");
+    }
+    assert_eq!(scalar(&a, &format!("SELECT COUNT(*) FROM users WHERE id = '{other}' AND deleted_at IS NULL")), 1);
+    // A token with a changed character is no token.
+    let mut tampered = sudo.clone();
+    tampered.pop();
+    tampered.push(if sudo.ends_with('A') { 'B' } else { 'A' });
+    let (s, b) = delete_as(&a, &access, Some(&tampered), json!({})).await;
+    assert_eq!((s, b["error"].as_str()), (400, Some("invalid_request")), "passwords on: it falls back to asking for the password");
+    assert_eq!(scalar(&a, &format!("SELECT COUNT(*) FROM users WHERE id = '{id}' AND deleted_at IS NULL")), 1);
+    // The real one works, once: deleting bumps the device epoch and ends the session.
+    assert_eq!(delete_as(&a, &access, Some(&sudo), json!({})).await.0, 204);
+}
+
+#[tokio::test]
+async fn an_admin_without_a_known_device_works_with_passwords_off_but_writes_still_need_sudo() {
+    let note = json!({ "domain": "school.example.org", "note": "a school" });
+    for off in [true, false] {
+        let (a, _) = app_lhd(token("sub-1", LHD, |_| {}), |c| c.password_login = !off);
+        // The administrator's one-time link is made by hand; a LeftHandDev sign-in then gets NO device token.
+        a.state.db.lock().unwrap().execute_batch("INSERT INTO users (id,email,email_verified_at,trust,created_at) VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','adm@x.org',1,'admin',1); INSERT INTO users (id,email,email_verified_at,trust,created_at) VALUES ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','adm2@x.org',1,'admin',1); INSERT INTO rauthy_identities (subject,user_id) VALUES ('sub-1','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')").unwrap();
+        let (id, access) = lhd_sign_in(&a).await;
+        assert_eq!(id, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        let auth = format!("Bearer {access}");
+        let read = call(&a, req("GET", "/admin/queue", &[NATIVE, ("authorization", &auth)], None)).await;
+        if off {
+            assert_eq!(read.0, 200, "no device needed when passwords are off: {}", read.2);
+            let (s, _, b) = call(&a, req("PUT", "/admin/staff-domains", &[NATIVE, ("authorization", &auth)], Some(note.clone()))).await;
+            assert_eq!((s, b["error"].as_str()), (403, Some("sudo_required")), "a write still needs the sudo step");
+            let (_, b) = reauth_as(&a, &access).await;
+            let sudo = b["sudo_token"].as_str().unwrap().to_string();
+            let (s, _, b) = call(&a, req("PUT", "/admin/staff-domains", &[NATIVE, ("authorization", &auth), ("x-sudo-token", &sudo)], Some(note.clone()))).await;
+            assert_eq!(s, 200, "{b}");
+            assert_eq!(scalar(&a, "SELECT COUNT(*) FROM staff_domain_hint"), 1);
+        } else {
+            assert_eq!((read.0, read.2["error"].as_str()), (403, Some("known_device_required")), "unchanged while passwords are on");
+        }
+    }
+}
+
+#[tokio::test]
+async fn successful_reauthentications_are_not_counted_so_an_active_administrator_is_never_locked_out() {
+    let (a, _) = app_lhd(token("sub-1", LHD, |_| {}), |c| c.password_login = false);
+    let (_, access) = lhd_sign_in(&a).await;
+    // The limiter allows five wrong tries an hour; a person who keeps succeeding (an admin's sudo token lasts five
+    // minutes) must get through far more often than that.
+    for n in 0..12 {
+        assert_eq!(reauth_as(&a, &access).await.0, 200, "attempt {n}");
+    }
+}

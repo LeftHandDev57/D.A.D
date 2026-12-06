@@ -80,8 +80,9 @@ const POST: &str = "POST";
 fn methods_for(path: &str) -> Option<&'static [&'static str]> {
     let a = PATHS.admin;
     let p = PATHS;
-    let exact: [(&str, &'static [&'static str]); 17] = [
+    let exact: [(&str, &'static [&'static str]); 18] = [
         ("/auth/rauthy/complete", &[POST]),
+        ("/auth/rauthy/reauth", &[POST]),
         ("/auth/rauthy/link", &[POST]),
         ("/auth/methods", &[GET]),
         (p.signup, &[POST]),
@@ -272,6 +273,14 @@ async fn handle(State(s): State<Arc<AuthState>>, req: Request<Body>) -> Response
         };
         return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
     }
+    if path == "/auth/rauthy/reauth" && parts.method == Method::POST {
+        // Not a password route: it is how people who sign in with LeftHandDev take the sudo step, so it is never gated.
+        let result = match client_info(&parts.headers, &s.cfg.allowed_origins) {
+            Ok(client) => super::rauthy::reauth(&s, &parts.headers, &client, &bytes).await,
+            Err(error) => Err(error),
+        };
+        return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
+    }
     let query = query_of(&parts.uri);
     let headers = parts.headers;
     let st = s.clone();
@@ -295,7 +304,7 @@ fn query_of(uri: &Uri) -> HashMap<String, String> {
 pub fn router(state: Arc<AuthState>) -> Router {
     let a = PATHS.admin;
     let mut r = Router::new();
-    let mut paths: Vec<String> = ["/auth/rauthy/complete", "/auth/rauthy/link", "/auth/methods", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
+    let mut paths: Vec<String> = ["/auth/rauthy/complete", "/auth/rauthy/link", "/auth/rauthy/reauth", "/auth/methods", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
         .iter()
         .map(|s| s.to_string())
         .collect();

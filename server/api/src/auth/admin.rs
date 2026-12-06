@@ -68,7 +68,10 @@ pub fn guard_admin(c: &Ctx, h: &HeaderMap, client: &ClientInfo, write: bool) -> 
         .optional()
         .map_err(dberr)?;
     let Some(epoch) = epoch else { return Err(HttpError::new(401, "unauthorized")) };
-    if valid_device(c, h, client, Some(&DeviceUser { id: &p.user_id, device_epoch: epoch })).is_none() {
+    // The known device is the password-era control (a stolen password alone must not open the admin side). With passwords
+    // off an administrator signs in with LeftHandDev and gets no device token, so the check would lock them out for good;
+    // writes still need the sudo step, which then comes from a fresh LeftHandDev sign-in.
+    if c.cfg.passwords_allowed(c.now) && valid_device(c, h, client, Some(&DeviceUser { id: &p.user_id, device_epoch: epoch })).is_none() {
         return Err(HttpError::new(403, "known_device_required"));
     }
     let mut sudo = false;

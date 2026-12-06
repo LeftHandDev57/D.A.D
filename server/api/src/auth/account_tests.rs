@@ -218,3 +218,72 @@ fn a_rejected_applicant_reapplies_after_the_cooldown_with_a_new_row() {
     assert_eq!(code(reapply(&w.ctx(), &h, &profile)), (409, "not_eligible".into()), "one open application at a time");
     assert_eq!(code(reapply(&w.ctx(), &h, &obj(json!({ "display_name": "x" })))).0, 400);
 }
+
+fn sudo_for(w: &World, id: &str, epoch: i64) -> String {
+    let fam: String = w.db.lock().unwrap().query_row("SELECT family_id FROM sessions WHERE user_id = ?1", [id], |r| r.get(0)).unwrap();
+    issue_sudo(&w.keys, &Principal { user_id: id.into(), session_family: fam, trust: "pending".into() }, epoch, T0).0
+}
+
+#[test]
+fn a_sudo_token_stands_in_for_the_password_for_everyone_even_an_account_that_has_none() {
+    let w = world();
+    let (id, at, _) = w.user("a@x.org", "pending");
+    let sudo = sudo_for(&w, &id, 0);
+    let plain = hdrs(&[("authorization", &bearer(&at))]);
+    let with = hdrs(&[("authorization", &bearer(&at)), ("x-sudo-token", &sudo)]);
+    // Passwords on, no proof at all: still asks for the password.
+    assert_eq!(code(delete_account(&w.ctx(), &plain, &native(), &obj(json!({})), &nothing, &mut Outbox::new())), (400, "invalid_request".into()));
+    assert_eq!(w.count("SELECT COUNT(*) FROM users WHERE deleted_at IS NULL"), 1);
+    // No password in the body, a valid sudo token: deleted.
+    assert_eq!(delete_account(&w.ctx(), &with, &native(), &obj(json!({})), &nothing, &mut Outbox::new()).unwrap().status(), 204);
+    assert_eq!(w.count("SELECT COUNT(*) FROM users WHERE deleted_at IS NOT NULL AND pw_hash IS NULL"), 1);
+
+    // An account that signed up through LeftHandDev has no password at all: a password cannot delete it, a sudo token can.
+    let w = world();
+    let (id, at, _) = w.user("b@x.org", "pending");
+    w.db.lock().unwrap().execute("UPDATE users SET pw_hash = NULL, pw_params = NULL", []).unwrap();
+    let sudo = sudo_for(&w, &id, 0);
+    let plain = hdrs(&[("authorization", &bearer(&at))]);
+    assert_eq!(code(delete_account(&w.ctx(), &plain, &native(), &obj(json!({ "password": PW })), &nothing, &mut Outbox::new())), (401, "invalid_credentials".into()));
+    let with = hdrs(&[("authorization", &bearer(&at)), ("x-sudo-token", &sudo)]);
+    assert_eq!(delete_account(&w.ctx(), &with, &native(), &obj(json!({})), &nothing, &mut Outbox::new()).unwrap().status(), 204);
+    assert_eq!(w.count("SELECT COUNT(*) FROM users WHERE deleted_at IS NULL"), 0);
+}
+
+#[test]
+fn with_passwords_off_only_a_sudo_token_deletes_and_a_stale_one_does_not() {
+    let mut w = world();
+    w.cfg.password_login = false;
+    let (id, at, _) = w.user("a@x.org", "pending");
+    let plain = hdrs(&[("authorization", &bearer(&at))]);
+    assert_eq!(code(delete_account(&w.ctx(), &plain, &native(), &obj(json!({ "password": PW })), &nothing, &mut Outbox::new())), (403, "sudo_required".into()), "the right password is not accepted");
+    assert_eq!(code(delete_account(&w.ctx(), &plain, &native(), &obj(json!({})), &nothing, &mut Outbox::new())), (403, "sudo_required".into()));
+    // A token made before the device epoch moved (a reset, a log-out-everywhere) is dead.
+    let old = sudo_for(&w, &id, 0);
+    w.db.lock().unwrap().execute("UPDATE users SET device_epoch = 1", []).unwrap();
+    let stale = hdrs(&[("authorization", &bearer(&at)), ("x-sudo-token", &old)]);
+    assert_eq!(code(delete_account(&w.ctx(), &stale, &native(), &obj(json!({})), &nothing, &mut Outbox::new())), (403, "sudo_required".into()));
+    assert_eq!(w.count("SELECT COUNT(*) FROM users WHERE deleted_at IS NULL"), 1);
+    let fresh = hdrs(&[("authorization", &bearer(&at)), ("x-sudo-token", &sudo_for(&w, &id, 1))]);
+    assert_eq!(delete_account(&w.ctx(), &fresh, &native(), &obj(json!({})), &nothing, &mut Outbox::new()).unwrap().status(), 204);
+}
+
+#[test]
+fn an_admin_with_no_known_device_deletes_with_a_sudo_token_only_while_passwords_are_off() {
+    for off in [true, false] {
+        let mut w = world();
+        w.cfg.password_login = !off;
+        let (id, at, _) = w.user("root@x.org", "admin");
+        w.db.lock().unwrap().execute("INSERT INTO users (id, email, email_verified_at, trust, created_at) VALUES ('other', 'o@x.org', 1, 'admin', 1)", []).unwrap();
+        let sudo = sudo_for(&w, &id, 0);
+        let no_sudo = hdrs(&[("authorization", &bearer(&at))]);
+        assert_eq!(code(delete_account(&w.ctx(), &no_sudo, &native(), &obj(json!({})), &nothing, &mut Outbox::new())), (403, if off { "sudo_required" } else { "known_device_required" }.into()), "off={off}");
+        let with = hdrs(&[("authorization", &bearer(&at)), ("x-sudo-token", &sudo)]);
+        let r = delete_account(&w.ctx(), &with, &native(), &obj(json!({})), &nothing, &mut Outbox::new());
+        if off {
+            assert_eq!(r.unwrap().status(), 204, "no device cookie needed, the sudo step is");
+        } else {
+            assert_eq!(code(r), (403, "known_device_required".into()), "unchanged while passwords are on");
+        }
+    }
+}
