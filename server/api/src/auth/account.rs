@@ -83,10 +83,11 @@ pub fn me(c: &Ctx, h: &HeaderMap) -> Result<Response, HttpError> {
         .map_err(dberr)?;
     let Some((id, email, verified, name, profile, trust, created, susp, reason)) = u else { return Err(HttpError::new(401, "unauthorized")) };
     let status = status_of(&conn, &id, &trust, susp, reason.as_deref(), c.now, cooldown_ms(c))?;
+    let linked: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM rauthy_identities WHERE user_id = ?1)", [&id], |r| r.get(0)).map_err(dberr)?;
     Ok(json(
         200,
         &json!({
-            "status": status, "id": id, "email": email, "email_verified": verified.is_some(), "display_name": name,
+            "status": status, "linked": linked, "id": id, "email": email, "email_verified": verified.is_some(), "display_name": name,
             "profile": profile.and_then(|p| serde_json::from_str::<Value>(&p).ok()), "trust": trust, "created_at": created,
         }),
         &[],

@@ -92,6 +92,11 @@ fn me_shows_the_account_and_its_standing() {
     assert_eq!((b["id"].as_str(), b["email"].as_str(), b["email_verified"].clone(), b["trust"].as_str()), (Some(id.as_str()), Some("a@x.org"), json!(true), Some("pending")));
     assert_eq!((b["display_name"].as_str(), b["profile"]["school"].as_str(), b["status"]["state"].as_str()), (Some("Ms R"), Some("PV"), Some("pending")));
     assert_eq!(code(me(&w.ctx(), &hdrs(&[]))).0, 401);
+    // Whether a LeftHandDev identity is linked to this account (the Account screen offers "Link LeftHandDev" only when not).
+    assert_eq!(b["linked"], json!(false));
+    w.db.lock().unwrap().execute("INSERT INTO rauthy_identities (subject, user_id) VALUES ('s1', ?1)", [&id]).unwrap();
+    assert_eq!(bytes(me(&w.ctx(), &hdrs(&[("authorization", &bearer(&at))])).unwrap())["linked"], json!(true));
+    w.db.lock().unwrap().execute("DELETE FROM rauthy_identities", []).unwrap();
     w.db
         .lock()
         .unwrap()
