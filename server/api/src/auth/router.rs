@@ -77,8 +77,9 @@ const POST: &str = "POST";
 fn methods_for(path: &str) -> Option<&'static [&'static str]> {
     let a = PATHS.admin;
     let p = PATHS;
-    let exact: [(&str, &'static [&'static str]); 15] = [
+    let exact: [(&str, &'static [&'static str]); 16] = [
         ("/auth/rauthy/complete", &[POST]),
+        ("/auth/methods", &[GET]),
         (p.signup, &[POST]),
         (p.login, &[POST]),
         (p.refresh, &[POST]),
@@ -156,6 +157,7 @@ fn run(s: &AuthState, method: &str, path: &str, h: &HeaderMap, query: &HashMap<S
         (POST, x) if x == p.resend => signup::resend(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.forgot => signup::forgot(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.reset => tokens::reset(&c, h, client, &required(h, bytes)?, out),
+        (GET, "/auth/methods") => Ok(json(200, &json!({ "password": c.cfg.passwords_allowed(c.now), "lefthanddev": c.cfg.lefthanddev }), &[])),
         (GET, x) if x == p.me => account::me(&c, h),
         ("DELETE", x) if x == p.account => account::delete_account(&c, h, client, &required(h, bytes)?, &*s.on_delete, out),
         (GET, x) if x == p.export => account::export(&c, h, &*s.export_extra),
@@ -281,7 +283,7 @@ fn query_of(uri: &Uri) -> HashMap<String, String> {
 pub fn router(state: Arc<AuthState>) -> Router {
     let a = PATHS.admin;
     let mut r = Router::new();
-    let mut paths: Vec<String> = ["/auth/rauthy/complete", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
+    let mut paths: Vec<String> = ["/auth/rauthy/complete", "/auth/methods", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
         .iter()
         .map(|s| s.to_string())
         .collect();
