@@ -46,9 +46,6 @@ pub const EVIDENCE: [(&str, &str); 3] = [
 /// The line a decision sent without a live token leaves on screen (the password box then opens).
 pub const CONFIRM_PROMPT: &str = "Confirm your password to make a change. It is used once and not kept.";
 
-/// The line a decision leaves on screen when LeftHandDev, not a password, is what confirms it.
-pub const CONFIRM_PROMPT_LHD: &str = "Confirm it is you with LeftHandDev to make a change. LeftHandDev asks you to sign in again.";
-
 /// How long the server's sudo token is good for when it does not say (the Worker's `expires_in` is 300).
 const SUDO_SECONDS: u64 = 300;
 
