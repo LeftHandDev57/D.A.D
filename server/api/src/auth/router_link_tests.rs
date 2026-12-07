@@ -207,6 +207,23 @@ async fn linking_needs_a_session_leftanddev_enabled_and_passwords_on() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+/// D.A.D only: its LeftHandDev sign-in is a development flow (`DAD_RAUTHY_DEV=1`). With the flag unset (production)
+/// every LeftHandDev route is a 404 that never reaches the exchange, and `/auth/methods` says so.
+#[tokio::test]
+async fn with_the_dev_flag_unset_every_leftanddev_route_is_a_404_that_never_asks_leftanddev() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let a = app_build(|_| {}, Some(Box::new(Fake { token: token("sub-1", LHD, |_| {}), calls: calls.clone() })));
+    let (_, access) = signed_in(&a, OLD, "pending").await;
+    let auth = format!("Bearer {access}");
+    for path in ["/auth/rauthy/complete", "/auth/rauthy/link", "/auth/rauthy/reauth"] {
+        let (s, _, b) = call(&a, req("POST", path, &[NATIVE, ("authorization", auth.as_str())], Some(json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE, "password": PW })))).await;
+        assert_eq!((s, b["error"].as_str()), (404, Some("not_found")), "{path}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let (s, _, b) = call(&a, req("GET", "/auth/methods", &[NATIVE], None)).await;
+    assert_eq!((s, b["lefthanddev"].as_bool(), b["password"].as_bool()), (200, Some(false), Some(true)));
+}
+
 #[test]
 fn a_sign_in_is_fresh_for_two_minutes_and_thirty_seconds_of_clock_skew_and_a_missing_claim_is_never_fresh() {
     let now = 1_800_000_000_000;
