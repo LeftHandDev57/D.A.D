@@ -125,8 +125,8 @@ fn is_password_route(path: &str) -> bool {
     [p.signup, p.login, p.verify, p.resend, p.forgot, p.reset, p.enrol, p.enrolment_code, p.reauth, "/auth/rauthy/link"].contains(&path)
 }
 
-/// 403 `password_login_disabled` for a password route while passwords are off (`DAD_PASSWORD_LOGIN=off`, or past
-/// `DAD_PASSWORD_LOGIN_UNTIL`).
+/// 403 `password_login_disabled` for a password route while passwords are off (`VERSHION_PASSWORD_LOGIN=off`, or past
+/// `VERSHION_PASSWORD_LOGIN_UNTIL`).
 fn password_gate(cfg: &AuthConfig, now: i64, path: &str) -> Result<(), HttpError> {
     if is_password_route(path) && !cfg.passwords_allowed(now) {
         return Err(HttpError::new(403, "password_login_disabled"));

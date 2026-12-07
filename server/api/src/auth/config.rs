@@ -170,10 +170,10 @@ pub struct AuthConfig {
     pub bulk_reject_max: i64,
     pub admin_proposal_ttl: i64,
     pub admin_self_confirm_after: i64,
-    /// Whether people may still sign in, sign up or reset with a password (`DAD_PASSWORD_LOGIN`; anything but
+    /// Whether people may still sign in, sign up or reset with a password (`VERSHION_PASSWORD_LOGIN`; anything but
     /// `off` allows it). Read the effective answer through `passwords_allowed`, which also honours the deadline.
     pub password_login: bool,
-    /// `DAD_PASSWORD_LOGIN_UNTIL`: the instant (epoch milliseconds) after which passwords behave as off.
+    /// `VERSHION_PASSWORD_LOGIN_UNTIL`: the instant (epoch milliseconds) after which passwords behave as off.
     pub password_login_until: Option<i64>,
     /// `DAD_RAUTHY_DEV=1`: LeftHandDev sign-in is enabled (`/auth/rauthy/*`).
     pub lefthanddev: bool,
@@ -234,18 +234,18 @@ impl AuthConfig {
     }
 
     /// Reads the sign-in switches from the environment (`get` is the lookup, so tests never touch the real one).
-    /// Passwords stay ON unless `DAD_PASSWORD_LOGIN` is `off`, and an `off` (or a deadline) while LeftHandDev
+    /// Passwords stay ON unless `VERSHION_PASSWORD_LOGIN` is `off`, and an `off` (or a deadline) while LeftHandDev
     /// sign-in is not enabled is ignored with an error: switching passwords off with no other way in would lock
     /// everybody out. An unreadable deadline is ignored the same way (passwords stay on, loudly).
     pub fn apply_sign_in_env(&mut self, get: impl Fn(&str) -> Option<String>) {
         self.lefthanddev = get("DAD_RAUTHY_DEV").as_deref() == Some("1");
-        let off = get("DAD_PASSWORD_LOGIN").is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
-        let until = match get("DAD_PASSWORD_LOGIN_UNTIL").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        let off = get("VERSHION_PASSWORD_LOGIN").is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        let until = match get("VERSHION_PASSWORD_LOGIN_UNTIL").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             None => None,
             Some(v) => match v.parse::<i64>() {
                 Ok(secs) if secs > 0 => Some(secs.saturating_mul(1000)),
                 _ => {
-                    tracing::error!("auth: DAD_PASSWORD_LOGIN_UNTIL is not a number of unix seconds: ignored, passwords stay on");
+                    tracing::error!("auth: VERSHION_PASSWORD_LOGIN_UNTIL is not a number of unix seconds: ignored, passwords stay on");
                     None
                 }
             },
@@ -313,27 +313,27 @@ mod tests {
         let now = 1_800_000_000_000;
         let mut c = AuthConfig::new(SECRET, vec![]).unwrap();
         assert!(c.passwords_allowed(now) && !c.lefthanddev, "default: on");
-        for on in [&[][..], &[("DAD_RAUTHY_DEV", "1")], &[("DAD_RAUTHY_DEV", "1"), ("DAD_PASSWORD_LOGIN", "on")], &[("DAD_RAUTHY_DEV", "1"), ("DAD_PASSWORD_LOGIN", "0")], &[("DAD_RAUTHY_DEV", "1"), ("DAD_PASSWORD_LOGIN", "")]] {
+        for on in [&[][..], &[("DAD_RAUTHY_DEV", "1")], &[("DAD_RAUTHY_DEV", "1"), ("VERSHION_PASSWORD_LOGIN", "on")], &[("DAD_RAUTHY_DEV", "1"), ("VERSHION_PASSWORD_LOGIN", "0")], &[("DAD_RAUTHY_DEV", "1"), ("VERSHION_PASSWORD_LOGIN", "")]] {
             c.apply_sign_in_env(env(on));
             assert!(c.passwords_allowed(now), "{on:?}: anything but off allows passwords");
         }
-        c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "1"), ("DAD_PASSWORD_LOGIN", "off")]));
+        c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "1"), ("VERSHION_PASSWORD_LOGIN", "off")]));
         assert!(!c.passwords_allowed(now) && c.lefthanddev);
         // Off with no LeftHandDev sign-in would lock everyone out: stays on.
-        c.apply_sign_in_env(env(&[("DAD_PASSWORD_LOGIN", "off")]));
+        c.apply_sign_in_env(env(&[("VERSHION_PASSWORD_LOGIN", "off")]));
         assert!(c.passwords_allowed(now) && !c.lefthanddev);
-        c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "0"), ("DAD_PASSWORD_LOGIN", "off"), ("DAD_PASSWORD_LOGIN_UNTIL", "5")]));
+        c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "0"), ("VERSHION_PASSWORD_LOGIN", "off"), ("VERSHION_PASSWORD_LOGIN_UNTIL", "5")]));
         assert!(c.passwords_allowed(now), "a deadline without LeftHandDev is ignored too");
     }
 
     #[test]
     fn the_deadline_is_unix_seconds_and_an_unreadable_one_keeps_passwords_on() {
         let mut c = AuthConfig::new(SECRET, vec![]).unwrap();
-        c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "1"), ("DAD_PASSWORD_LOGIN_UNTIL", "1800000000")]));
+        c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "1"), ("VERSHION_PASSWORD_LOGIN_UNTIL", "1800000000")]));
         assert_eq!(c.password_login_until, Some(1_800_000_000_000));
         assert!(c.passwords_allowed(1_800_000_000_000 - 1) && !c.passwords_allowed(1_800_000_000_000), "off from that instant (milliseconds)");
         for bad in ["soon", "-5", "0", "1.5", "2026-12-31"] {
-            c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "1"), ("DAD_PASSWORD_LOGIN_UNTIL", bad)]));
+            c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "1"), ("VERSHION_PASSWORD_LOGIN_UNTIL", bad)]));
             assert!(c.passwords_allowed(i64::MAX - 1) && c.password_login_until.is_none(), "{bad}");
         }
     }
