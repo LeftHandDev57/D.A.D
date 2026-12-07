@@ -301,6 +301,9 @@ pub struct AccountModel {
     pub methods: Option<Methods>,
     methods_asked: bool,
     /// Opens the LeftHandDev sign-in (a browser); tests put a canned one here.
+    /// This copy was built with LeftHandDev sign-in (`DAD_RAUTHY_DEV=1`). Without it nothing new shows or is asked: the
+    /// copy behaves exactly as it did before LeftHandDev-only sign-in existed.
+    pub lhd_built: bool,
     pub lhd_begin: fn(super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError>,
 }
 
@@ -362,6 +365,7 @@ impl AccountModel {
             repaint: None,
             methods: None,
             methods_asked: false,
+            lhd_built: super::rauthy::enabled() || cfg!(test),
             lhd_begin: super::rauthy::begin,
         }
     }
@@ -372,15 +376,16 @@ impl AccountModel {
         self.methods.is_none_or(|m| m.password)
     }
 
-    /// The LeftHandDev button is offered: what the server said, else what this build was made for.
+    /// The LeftHandDev button is offered: only in a copy built with it, and then as the server said (when it said).
     pub fn lefthanddev_offered(&self) -> bool {
-        self.methods.map_or_else(super::rauthy::enabled, |m| m.lefthanddev)
+        self.lhd_built && self.methods.is_none_or(|m| m.lefthanddev)
     }
 
     /// Asks the server how people may sign in, once per opening of the screen (the pages call this every frame). A
     /// failed or unreadable answer is not asked again and changes nothing: the pages stay as they always were.
     pub fn want_methods(&mut self) {
-        if self.methods_asked || self.side.is_some() {
+        // A copy built without LeftHandDev never asks: nothing about it may differ from before this existed.
+        if !self.lhd_built || self.methods_asked || self.side.is_some() {
             return;
         }
         let Some(c) = self.client.clone() else { return };

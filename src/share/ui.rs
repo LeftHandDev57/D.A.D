@@ -1209,8 +1209,34 @@ mod alpha_note_tests {
         let m = |password, lefthanddev| Some(super::api::Methods { password, lefthanddev });
         assert_eq!(shown(m(false, true)), (true, false, false, false, false), "passwords off: the button only");
         assert_eq!(shown(m(true, true)), (true, true, true, true, true), "on: the button joins the form");
-        assert_eq!(shown(None), (false, true, true, true, true), "unknown: as before this change");
+        assert_eq!(shown(None), (true, true, true, true, true), "unknown, in a build with LeftHandDev: the button as that build always showed it");
         assert_eq!(shown(m(true, false)), (false, true, true, true, true), "on and no LeftHandDev: as before");
+    }
+
+    /// A copy built without LeftHandDev looks as it always did, even if a server's answer says LeftHandDev is on: no button
+    /// on the sign-in page, no "Link LeftHandDev" card on the account page.
+    #[test]
+    fn a_build_without_leftanddev_shows_neither_the_button_nor_the_link_card() {
+        let sign_in = {
+            let mut h = harness(Page::SignIn, false);
+            h.state_mut().model.lhd_built = false;
+            h.state_mut().model.trusted = true;
+            h.state_mut().model.methods = Some(super::api::Methods { password: true, lefthanddev: true });
+            h.run();
+            (h.query_by_label_contains("Sign in with Rauthy").is_some(), h.query_by_label_contains("Forgot your password?").is_some())
+        };
+        assert_eq!(sign_in, (false, true));
+        let status = |built: bool| {
+            let mut h = harness(Page::Status, true);
+            h.state_mut().model.lhd_built = built;
+            h.state_mut().model.trusted = true;
+            h.state_mut().model.methods = Some(super::api::Methods { password: true, lefthanddev: true });
+            h.state_mut().model.me.as_mut().unwrap().trust = "pending".into();
+            h.run();
+            h.query_all_by_label_contains("Link LeftHandDev").count() > 0
+        };
+        assert!(status(true), "with LeftHandDev built in, the card is there");
+        assert!(!status(false), "without it, it is not");
     }
 
     #[test]

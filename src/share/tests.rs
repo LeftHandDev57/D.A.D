@@ -1708,6 +1708,30 @@ fn model_asks_how_people_may_sign_in_once_and_with_passwords_off_has_no_password
     assert_eq!(h.model.page, Page::Delete);
 }
 
+/// D.A.D: a copy built without `DAD_RAUTHY_DEV` has no LeftHandDev sign-in and must behave exactly as before this work: it
+/// never asks the server how people may sign in (no extra request), every password page stays, and it never offers
+/// LeftHandDev, whatever a server would answer.
+#[test]
+fn model_built_without_leftanddev_never_asks_how_people_sign_in_and_keeps_every_password_page() {
+    let mut h = harness(Mode::Native);
+    h.model.lhd_built = false;
+    h.configure();
+    h.model.go(Page::SignIn);
+    h.frame();
+    methods_say(&h, false, true);
+    h.model.want_methods();
+    h.frame();
+    h.model.want_methods();
+    h.frame();
+    assert_eq!(methods_asked(&h), 0, "no /auth/methods request from a build without LeftHandDev");
+    assert!(h.model.password_login(), "passwords are on, as they always were");
+    assert!(!h.model.lefthanddev_offered());
+    for page in [Page::SignUp, Page::Forgot, Page::Reset] {
+        h.model.go(page);
+        assert_eq!(h.model.page, page, "{page:?} is still reachable");
+    }
+}
+
 #[test]
 fn model_keeps_every_password_page_while_the_server_says_passwords_are_on() {
     let mut h = harness(Mode::Native);
