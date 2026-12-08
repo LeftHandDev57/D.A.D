@@ -176,7 +176,7 @@ function dad_assess_question(AssessStandalone $a2, array $st, bool $withHtml): a
     // The live player sets this from assessment settings before rendering. The standalone
     // sandbox opts in so IMathAS can expose its editor on the answer types that support it.
     $GLOBALS['useeqnhelper'] = true;
-    $disp = $a2->displayQuestion($qn, ['maxtries' => DAD_ASSESS_TRIES, 'showansafter' => 1]);
+    $disp = $a2->displayQuestion($qn, ['maxtries' => DAD_ASSESS_TRIES, 'showans' => true]);
     $answeights = $a2->getQuestion() ? $a2->getQuestion()->getAnswerPartWeights() : [1];
     $wsum = array_sum($answeights) ?: 1;
     $score = 0;
@@ -192,7 +192,12 @@ function dad_assess_question(AssessStandalone $a2, array $st, bool $withHtml): a
     $score = round($score, 3);
     $status = $tries === 0 ? 'unattempted'
         : ($score >= DAD_ASSESS_POINTS * 0.99 ? 'correct' : ($score > 0 ? 'partial' : 'incorrect'));
-    $html = $disp['html'];   // already IMathAS's <div class="question qscope1" ...>
+    // Open the native per-part answers in this teacher sandbox, as MyOpenMath does in review.
+    $html = preg_replace_callback(
+        '/<input\b[^>]*\bclass="sabtn"[^>]*>\s*<span id="(ans\d+(?:-\d+)?)" class="hidden">/',
+        static fn(array $match): string => '<span>' . _('Answer:') . ' </span><span id="' . $match[1] . '">',
+        $disp['html']
+    );
     return $q + [
         'gbscore' => $score, 'gbrawscore' => $score / DAD_ASSESS_POINTS, 'parts' => $parts,
         'status' => $status, 'score' => $score, 'rawscore' => $score / DAD_ASSESS_POINTS, 'info' => true,

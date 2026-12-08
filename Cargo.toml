@@ -26,6 +26,8 @@ path = "src/pdf_worker.rs"
 # - Without it a release build has sharing switched off ("not set up"): no password page at all.
 # - Typing a server address in the app exists only in debug builds, or with the feature below.
 [features]
+# Opt-in desktop CEF build. The standard desktop and web builds need no CEF runtime.
+cef-preview = ["dep:egui_webview"]
 # Development only: typed pool server addresses in a release build. OFF by default; never ship
 # with it (anyone at the keyboard could point the app at their own server).
 pool-custom-server = []
@@ -82,6 +84,7 @@ share-core = { path = "server/share-core" }
 egui_kittest = "0.36"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+egui_webview = { path = "vendor/egui_webview", features = ["cef"], optional = true }
 eframe ={ version = "0.36", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links"] }
 rfd = "0.17"
 tempfile = "3"

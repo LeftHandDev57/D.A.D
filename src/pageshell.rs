@@ -453,7 +453,8 @@ pub fn primary_on(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
         .fill(fill)
         .stroke(Stroke::new(1.0, edge))
         .corner_radius(CornerRadius::same(12))
-        .min_size(Vec2::new(0.0, 40.0))
+        // As wide as the live button of the same words, so a button that turns on does not shove its neighbours.
+        .min_size(Vec2::new(button_width(ui, text), 40.0))
         .sense(Sense::hover()),
     )
 }

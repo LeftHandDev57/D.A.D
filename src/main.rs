@@ -31,6 +31,8 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.ui(ui);
+        #[cfg(feature = "cef-preview")]
+        vershion::mom::cef_preview::end_frame(ui.ctx());
     }
 }
 
@@ -76,6 +78,10 @@ fn handle_headless() -> bool {
 }
 
 fn main() -> Result<(), eframe::Error> {
+    #[cfg(feature = "cef-preview")]
+    if let Some(code) = egui_webview::run_cef_subprocess() {
+        std::process::exit(code);
+    }
     // Copy the pre-rename data dir once, then install the filesystem backend.
     store::migrate_legacy_dir();
     store::init(Box::new(store::FsBackend::from_env()));
@@ -111,6 +117,7 @@ fn main() -> Result<(), eframe::Error> {
     // override the saved settings, DAD_AI_THINK sets reasoning (off/low/medium/high), DAD_TOOLS=1 gives it the reference as a function tool; DAD_TRIES caps the attempts (default 4).
     // The MyOpenMath helper server for the web app: DAD_BROWSER_SERVER=127.0.0.1:8793
     // DAD_BROWSER_TOKENS=<token>[,<token>…] (each teacher's access code; required).
+    // DAD_BROWSER_MAX_SESSIONS=1 DAD_BROWSER_RECONNECT_SECS=20 DAD_BROWSER_IDLE_SECS=300
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok(addr) = vershion::env_var("DAD_BROWSER_SERVER") {
         let tokens: Vec<String> = vershion::env_var("DAD_BROWSER_TOKENS").unwrap_or_default()

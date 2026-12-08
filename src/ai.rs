@@ -430,7 +430,7 @@ fn account_base() -> String {
     ACCOUNT_AI.lock().ok().and_then(|a| a.as_ref().map(|(b, _)| format!("{}/ai", b.trim_end_matches('/')))).unwrap_or_default()
 }
 
-fn account_token() -> Option<String> {
+pub(crate) fn account_token() -> Option<String> {
     let src = ACCOUNT_AI.lock().ok().and_then(|a| a.as_ref().map(|(_, t)| t.clone()))?;
     src()
 }

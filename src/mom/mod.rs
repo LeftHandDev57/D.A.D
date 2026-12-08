@@ -2,6 +2,8 @@
 //! wire types. Pure logic, no I/O; builds for wasm32. See `docs/dad/PLAN.md`.
 
 pub mod author;
+#[cfg(all(not(target_arch = "wasm32"), feature = "cef-preview"))]
+pub mod cef_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod browserd;
 #[cfg(not(target_arch = "wasm32"))]

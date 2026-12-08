@@ -66,6 +66,7 @@ pub struct TestTypes {
     /// synced to the teacher's D.A.D account (`share::presets_sync`).
     pub updated_at: u64,
     pub types: Vec<TestType>,
+    pub default_name: Option<String>,
 }
 
 impl TestTypes {
@@ -77,15 +78,60 @@ impl TestTypes {
         self.types.iter().find(|t| t.name.eq_ignore_ascii_case(name.trim()))
     }
 
+    pub fn selected_default(&self) -> Option<&TestType> {
+        self.default_name.as_deref().and_then(|name| self.find(name))
+    }
+
+    /// Use the active preset for its own course and kind, or a saved match for an explicit request.
+    pub fn for_assignment(&self, book: Option<&str>, kind: Option<Kind>) -> Option<&TestType> {
+        let selected = self.selected_default()?;
+        if book.is_none_or(|book| selected.book.as_deref().is_none_or(|saved| saved == book))
+            && kind.is_none_or(|kind| selected.kind.is_none_or(|saved| saved == kind))
+        {
+            return Some(selected);
+        }
+        // An explicit book alone uses the default assignment kind if there is one.
+        let book = book.or(selected.book.as_deref())?;
+        let kind = kind.or(selected.kind)?;
+        self.types.iter().find(|preset| preset.book.as_deref() == Some(book) && preset.kind == Some(kind))
+    }
+
+    pub fn set_default(&mut self, name: Option<&str>) {
+        let name = name.and_then(|name| self.find(name)).map(|preset| preset.name.clone());
+        if self.default_name != name {
+            self.default_name = name;
+            self.touch();
+        }
+    }
+
     /// Adds a type, or replaces the one with the same name. A name is needed.
     pub fn put(&mut self, ty: TestType) -> Result<(), String> {
+        let existing = self.find(&ty.name).map(|preset| preset.name.clone());
+        self.save_edit(existing.as_deref(), ty)
+    }
+
+    /// Saves the preset selected for editing, or creates a new one. A rename keeps its place
+    /// in the list and carries the default selection over to the new name.
+    pub fn save_edit(&mut self, original: Option<&str>, ty: TestType) -> Result<(), String> {
         let ty = ty.tidy();
-        if ty.name.is_empty() { return Err("Give the test type a name first.".into()); }
+        if ty.name.is_empty() { return Err("Give the preset a name first.".into()); }
         if Kind::ALL.iter().any(|kind| kind.label().eq_ignore_ascii_case(&ty.name)) {
             return Err(format!("“{}” is already a kind of test. Pick another name.", ty.name));
         }
-        match self.types.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&ty.name)) {
-            Some(old) => *old = ty,
+        let original_index = original.map(|name| {
+            self.types.iter().position(|preset| preset.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| "This preset has been removed. Start a new preset to save these settings.".to_owned())
+        }).transpose()?;
+        if self.types.iter().enumerate().any(|(index, preset)| Some(index) != original_index && preset.name.eq_ignore_ascii_case(&ty.name)) {
+            return Err(format!("A preset named “{}” already exists. Choose another name.", ty.name));
+        }
+        match original_index {
+            Some(index) => {
+                if self.default_name.as_deref().is_some_and(|name| self.types[index].name.eq_ignore_ascii_case(name)) {
+                    self.default_name = Some(ty.name.clone());
+                }
+                self.types[index] = ty;
+            }
             None => self.types.push(ty),
         }
         self.touch();
@@ -96,7 +142,10 @@ impl TestTypes {
         let before = self.types.len();
         self.types.retain(|t| !t.name.eq_ignore_ascii_case(name.trim()));
         let removed = self.types.len() != before;
-        if removed { self.touch(); }
+        if removed {
+            if self.selected_default().is_none() { self.default_name = None; }
+            self.touch();
+        }
         removed
     }
 
@@ -144,6 +193,57 @@ mod tests {
         assert_eq!(all.find("Friday quiz").unwrap().count, 5);
         assert!(all.remove("FRIDAY QUIZ"));
         assert!(!all.remove("Friday quiz"));
+    }
+
+    #[test]
+    fn the_default_round_trips_and_clears_when_the_preset_is_removed() {
+        let mut all = TestTypes::default();
+        all.put(quiz()).unwrap();
+        all.set_default(Some("friday quiz"));
+        let restored: TestTypes = serde_json::from_str(&serde_json::to_string(&all).unwrap()).unwrap();
+        assert_eq!(restored.selected_default(), Some(&quiz()));
+        assert!(all.remove("Friday quiz"));
+        assert_eq!(all.default_name, None);
+        let old: TestTypes = serde_json::from_value(serde_json::json!({"types": [quiz()]})).unwrap();
+        assert_eq!(old.types.len(), 1);
+        assert!(old.selected_default().is_none());
+    }
+
+    #[test]
+    fn editing_a_preset_can_rename_the_default_without_overwriting_other_presets() {
+        let mut all = TestTypes::default();
+        let original = quiz();
+        let other = TestType { name: "Monday quiz".into(), ..quiz() };
+        all.save_edit(None, original.clone()).unwrap();
+        all.save_edit(None, other.clone()).unwrap();
+        all.set_default(Some(&original.name));
+
+        let before = all.clone();
+        assert!(all.save_edit(None, original.clone()).is_err());
+        assert!(all.save_edit(Some(&original.name), TestType { name: " monday QUIZ ".into(), ..quiz() }).is_err());
+        assert_eq!(all, before);
+
+        let renamed = TestType { name: "Chapter quiz".into(), ..quiz() };
+        all.save_edit(Some(&original.name), renamed.clone()).unwrap();
+        assert_eq!(all.selected_default(), Some(&renamed));
+        assert_eq!(all.types, vec![renamed, other]);
+    }
+
+    #[test]
+    fn explicit_assignments_use_their_own_course_and_kind() {
+        use crate::mom::testrequest::INTRO_STATS;
+
+        let mut all = TestTypes::default();
+        let selected = TestType { name: "Stats Individual".into(), book: Some(INTRO_STATS.into()), ..quiz() };
+        let group = TestType { name: "IM1 Group".into(), kind: Some(Kind::Group), ..quiz() };
+        all.put(selected.clone()).unwrap();
+        all.put(group.clone()).unwrap();
+        assert!(all.for_assignment(group.book.as_deref(), group.kind).is_none());
+        all.set_default(Some(&selected.name));
+        assert_eq!(all.for_assignment(Some(INTRO_STATS), None), Some(&selected));
+        assert_eq!(all.for_assignment(group.book.as_deref(), group.kind), Some(&group));
+        assert!(all.for_assignment(Some(INTRO_STATS), Some(Kind::Group)).is_none());
+        assert!(all.for_assignment(Some("Integrated Math 3"), Some(Kind::Individual)).is_none());
     }
 
     #[test]

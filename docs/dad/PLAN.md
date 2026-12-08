@@ -45,8 +45,33 @@ teacher prompt
 
 ## Browser control and handoff (modelled on T3 Code)
 
+The desktop `cef-preview` build uses OGRE's CEF-backed egui widget for the local student preview.
+Float, Split, and Full share that browser instance. The MyOpenMath transfer and ebook browsers
+still use Chrome with their existing profiles. The standard desktop build uses Chrome for all
+three.
+
+On Linux, build against the CEF distribution used by OGRE. Its library directory contains
+`libcef.so`, the Chromium resource packs, and `locales/`.
+
+```bash
+export CEF_PATH="${CEF_PATH:-$HOME/.cache/ogre-cef}"
+cargo build --features cef-preview --bin vershion
+cef_runtime=$(find "$CEF_PATH/156.0.26" -name libcef.so -print -quit)
+LD_LIBRARY_PATH="$(dirname "$cef_runtime")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" target/debug/vershion
+```
+
+Set `DAD_STUDENT_BROWSER=chrome` before launch to compare the same desktop build with the Chrome
+preview. The opt-in CEF build currently has Linux desktop verification.
+
 The web build now uses the bookmark below in the teacher's normal MyOpenMath tab.
 The streamed web browser described here was an earlier design.
+
+The standalone web browser helper defaults to one active session
+(`DAD_BROWSER_MAX_SESSIONS`). It holds a disconnected session for 20 seconds
+(`DAD_BROWSER_RECONNECT_SECS`) and ends an idle session after 300 seconds
+(`DAD_BROWSER_IDLE_SECS`). Ending a session or verifying a publish closes Chrome
+and deletes its temporary profile. Publication records survive so retries can
+recover the same transfer.
 
 How T3 does it (read from source, `t3code` 2026-11-03):
 

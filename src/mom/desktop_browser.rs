@@ -87,12 +87,20 @@ pub fn set_login_popup(popup: Option<LiveTab>) {
 }
 
 pub fn disconnected(surface: Surface) -> bool {
+    #[cfg(feature = "cef-preview")]
+    if surface == Surface::Student && let Some(tab) = super::cef_preview::tab() {
+        return !tab.alive();
+    }
     surface.session().try_lock().ok().and_then(|slot| slot.as_ref()?.tab.clone())
         .is_some_and(|tab| !tab.alive())
 }
 
 /// Called only on a worker. The UI uses try_lock so Chrome startup cannot block drawing.
 pub fn tab(surface: Surface, dpr: f64) -> Result<LiveTab, String> {
+    #[cfg(feature = "cef-preview")]
+    if surface == Surface::Student && let Some(tab) = super::cef_preview::tab() {
+        return Ok(tab);
+    }
     let mut slot = surface.session().lock().map_err(|_| "Could not lock the browser panel.")?;
     if STOPPING.load(Ordering::Relaxed) { return Err("D.A.D is closing.".into()); }
     if !slot.as_mut().is_some_and(|s| s.chrome.alive()) {
@@ -124,6 +132,8 @@ pub fn start_screencast(tab: &LiveTab, dpr: f64) {
 }
 
 pub fn stop() {
+    #[cfg(feature = "cef-preview")]
+    super::cef_preview::close();
     STOPPING.store(true, Ordering::Relaxed);
     for slot in [&STUDENT, &TRANSFER, &EBOOK, &EBOOK_WORK, &EBOOK_PERSONAL] {
         if let Some(session) = slot.lock().ok().and_then(|mut slot| slot.take()) {
@@ -176,10 +186,7 @@ impl Panel {
     pub fn open(&mut self, surface: Surface) {
         if self.surface == Some(surface) { return; }
         self.close();
-        // Trying a question as a student is its own task: the page fills the workspace (floating, it
-        // covered the revise card; split, the workspace was too narrow for its controls).
-        let layout = if surface == Surface::Student { Layout::Full } else { Layout::default() };
-        *self = Self { surface: Some(surface), focus_browser: true, layout, ..Self::default() };
+        *self = Self { surface: Some(surface), focus_browser: surface != Surface::Student, ..Self::default() };
     }
 
     pub fn surface(&self) -> Option<Surface> { self.surface }
@@ -199,7 +206,19 @@ impl Panel {
         self.layout == Layout::Full || self.input_id.is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
     }
 
-    pub fn has_page(&self) -> bool { self.texture.is_some() }
+    pub fn has_page(&self) -> bool {
+        #[cfg(feature = "cef-preview")]
+        if self.surface == Some(Surface::Student) && super::cef_preview::tab().is_some() {
+            return self.input_id.is_some() && super::cef_preview::has_frame();
+        }
+        self.texture.is_some()
+    }
+
+    pub(crate) fn prepare_student(&self, _ctx: &Context) -> Result<(), String> {
+        #[cfg(feature = "cef-preview")]
+        super::cef_preview::prepare(_ctx)?;
+        Ok(())
+    }
 
     pub fn connection(&self) -> Option<&LiveTab> {
         self.connection.as_ref().filter(|tab| tab.alive())
@@ -221,6 +240,12 @@ impl Panel {
 
     pub fn show(&mut self, ui: &mut egui::Ui, busy: bool, status: Option<&str>) {
         let Some(surface) = self.surface else { return };
+        #[cfg(feature = "cef-preview")]
+        if surface == Surface::Student && super::cef_preview::tab().is_some() {
+            if let Some(status) = status { ui.add(egui::Label::new(status).wrap()); }
+            self.input_id = super::cef_preview::show(ui, busy);
+            return;
+        }
         let ctx = ui.ctx().clone();
         let browser = surface.session().try_lock().ok().and_then(|slot| {
             let session = slot.as_ref()?;

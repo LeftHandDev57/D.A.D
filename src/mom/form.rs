@@ -498,6 +498,9 @@ pub fn plain_progress(line: &str, max_tries: usize) -> Option<String> {
     None
 }
 
+/// What a teacher is told when an AI on this computer has signed out (its own message says to run a command).
+pub const AI_SIGNED_OUT: &str = "Your AI is signed out. Press Change AI to see how to sign back in, or to pick another AI.";
+
 /// An error as a teacher should see it.
 pub fn plain_error(e: &str) -> String {
     // D.A.D AI's own sentences (`ai::account_message`) already say what to do, and name D.A.D's places.
@@ -509,6 +512,9 @@ pub fn plain_error(e: &str) -> String {
     // itself, and buying credit is not the only way out.
     if l.contains("usage limit") {
         return "Your AI has reached its usage limit for now. Try again later, or pick another AI in Settings.".into();
+    }
+    if l.contains("not logged in") || l.contains("/login") || l.contains("not signed in") || l.contains("tool isn't signed in") {
+        return AI_SIGNED_OUT.into();
     }
     if l.contains("api key") || l.contains("401") || l.contains("unauthorized") {
         return "The AI isn't set up yet. Open Settings, then AI, and add your key.".into();
@@ -540,6 +546,20 @@ pub fn plain_error(e: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_s_own_cli_sign_in_sentence_is_said_in_teacher_words() {
+        // The wording ai.rs gives when the AI tool wants a login; the raw line in brackets may hold "401".
+        let said = plain_error("The AI tool isn't signed in. Open a terminal and run it once to sign in. (error 401: please login)");
+        assert_eq!(said, AI_SIGNED_OUT);
+    }
+
+    #[test]
+    fn a_signed_out_ai_is_said_in_teacher_words() {
+        let said = plain_error("Claude Code: Not logged in · Please run /login");
+        assert_eq!(said, AI_SIGNED_OUT);
+        assert!(!said.contains("/login"));
+    }
 
     #[test]
     fn every_course_but_other_has_topics() {

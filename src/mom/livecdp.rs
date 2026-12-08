@@ -54,6 +54,8 @@ pub struct LiveTab {
     shared: Arc<Shared>,
     next: Arc<AtomicU64>,
     address: Arc<str>,
+    #[cfg(feature = "cef-preview")]
+    repaint: Option<egui::Context>,
 }
 
 impl LiveTab {
@@ -63,19 +65,9 @@ impl LiveTab {
         if let MaybeTlsStream::Plain(s) = ws.get_ref() {
             let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
         }
-        let (out, rx) = channel::<String>();
-        let shared = Arc::new(Shared {
-            pending: Mutex::new(HashMap::new()),
-            page_address: Mutex::new(None),
-            page_loading: AtomicBool::new(false),
-            latest: Mutex::new(None),
-            viewport_change: Mutex::new(()),
-            frame_no: AtomicU64::new(0),
-            alive: AtomicBool::new(true),
-            input: Mutex::new(InputState::default()),
-            input_changed: Condvar::new(),
-        });
-        let tab = LiveTab { out: out.clone(), shared: shared.clone(), next: Arc::new(AtomicU64::new(1_000_000)), address: ws_url.into() };
+        let (tab, rx) = Self::with_channel(ws_url);
+        let out = tab.out.clone();
+        let shared = tab.shared.clone();
         std::thread::spawn(move || pump(ws, rx, out, shared));
         tab.call("Page.enable", json!({}))?;
         if let Ok(tree) = tab.call("Page.getFrameTree", json!({})) {
@@ -91,6 +83,49 @@ impl LiveTab {
         Ok(tab)
     }
 
+    fn with_channel(ws_url: &str) -> (Self, Receiver<String>) {
+        let (out, rx) = channel::<String>();
+        let shared = Arc::new(Shared {
+            pending: Mutex::new(HashMap::new()),
+            page_address: Mutex::new(None),
+            page_loading: AtomicBool::new(false),
+            latest: Mutex::new(None),
+            viewport_change: Mutex::new(()),
+            frame_no: AtomicU64::new(0),
+            alive: AtomicBool::new(true),
+            input: Mutex::new(InputState::default()),
+            input_changed: Condvar::new(),
+        });
+        let tab = LiveTab {
+            out, shared, next: Arc::new(AtomicU64::new(1_000_000)), address: ws_url.into(),
+            #[cfg(feature = "cef-preview")]
+            repaint: None,
+        };
+        (tab, rx)
+    }
+
+    /// Commands for an in-process CEF tab are drained by the UI thread.
+    #[cfg(feature = "cef-preview")]
+    pub(super) fn embedded(ctx: egui::Context) -> (Self, Receiver<String>) {
+        let (mut tab, receiver) = Self::with_channel("cef:student-preview");
+        tab.repaint = Some(ctx);
+        (tab, receiver)
+    }
+
+    #[cfg(feature = "cef-preview")]
+    pub(super) fn embedded_message(&self, bytes: &[u8]) {
+        if let Ok(message) = serde_json::from_slice(bytes) {
+            handle_message(&self.shared, message);
+        }
+    }
+
+    #[cfg(feature = "cef-preview")]
+    pub(super) fn embedded_closed(&self) {
+        self.shared.alive.store(false, Ordering::Relaxed);
+        if let Ok(mut pending) = self.shared.pending.lock() { pending.clear(); }
+        self.shared.input_changed.notify_all();
+    }
+
     pub fn alive(&self) -> bool { self.shared.alive.load(Ordering::Relaxed) }
 
     pub fn same_connection(&self, other: &Self) -> bool {
@@ -103,6 +138,8 @@ impl LiveTab {
         let (tx, rx) = channel();
         self.shared.pending.lock().map_err(|_| "lock")?.insert(id, tx);
         self.out.send(json!({"id": id, "method": method, "params": params}).to_string()).map_err(|_| "The Chrome tab is gone")?;
+        #[cfg(feature = "cef-preview")]
+        if let Some(ctx) = &self.repaint { ctx.request_repaint(); }
         let v = rx.recv_timeout(CALL_TIMEOUT).map_err(|_| {
             if let Ok(mut pending) = self.shared.pending.lock() { pending.remove(&id); }
             format!("Chrome didn't answer {method} in time")
@@ -224,11 +261,12 @@ impl LiveTab {
     /// A full-density still of the visible viewport. An explicit clip avoids changing the
     /// live capture surface while Chromium takes the screenshot.
     fn capture(&self) -> Option<Frame> {
-        let m = self.eval("[innerWidth, innerHeight]").ok()?;
+        let m = self.eval("[innerWidth, innerHeight, visualViewport?.pageLeft ?? scrollX, visualViewport?.pageTop ?? scrollY]").ok()?;
         let (width, height) = (m[0].as_f64()?, m[1].as_f64()?);
+        let (x, y) = (m[2].as_f64()?, m[3].as_f64()?);
         let r = self.call("Page.captureScreenshot", json!({
             "format": "png", "captureBeyondViewport": true,
-            "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}
+            "clip": {"x": x, "y": y, "width": width, "height": height, "scale": 1}
         })).ok()?;
         let bytes = base64_decode(r["data"].as_str()?)?;
         Some(Frame { bytes, width, height })
@@ -320,39 +358,7 @@ fn pump(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, rx: Receiver<String>, out:
         match ws.read() {
             Ok(Message::Text(t)) => {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
-                if let Some(id) = v["id"].as_u64() {
-                    if let Ok(mut input) = shared.input.lock() {
-                        if input.pending.remove(&id) {
-                            input.failed |= v.get("error").is_some();
-                            shared.input_changed.notify_all();
-                        }
-                    }
-                    if let Some(tx) = shared.pending.lock().ok().and_then(|mut p| p.remove(&id)) { let _ = tx.send(v); }
-                } else if matches!(v["method"].as_str(), Some("Page.frameStartedLoading" | "Page.frameStoppedLoading")) {
-                    let id = v["params"]["frameId"].as_str();
-                    if shared.page_address.lock().is_ok_and(|address| {
-                        address.as_ref().is_some_and(|(frame, _)| Some(frame.as_str()) == id)
-                    }) {
-                        shared.page_loading.store(v["method"] == "Page.frameStartedLoading", Ordering::Relaxed);
-                    }
-                } else if v["method"] == "Page.frameNavigated" {
-                    let f = &v["params"]["frame"];
-                    if f["parentId"].is_null()
-                        && let (Some(id), Some(url)) = (f["id"].as_str(), f["url"].as_str())
-                        && let Ok(mut address) = shared.page_address.lock()
-                    {
-                        *address = Some((id.into(), format!("{}{}", url, f["urlFragment"].as_str().unwrap_or_default())));
-                    }
-                } else if v["method"] == "Page.navigatedWithinDocument" {
-                    let p = &v["params"];
-                    if let Ok(mut address) = shared.page_address.lock()
-                        && let Some((id, url)) = address.as_mut()
-                        && Some(id.as_str()) == p["frameId"].as_str()
-                        && let Some(new_url) = p["url"].as_str()
-                    {
-                        *url = new_url.into();
-                    }
-                } else if v["method"] == "Page.screencastFrame" {
+                if v["method"] == "Page.screencastFrame" {
                     let p = &v["params"];
                     if let Some(bytes) = p["data"].as_str().and_then(base64_decode) {
                         let m = &p["metadata"];
@@ -369,12 +375,50 @@ fn pump(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, rx: Receiver<String>, out:
                     }
                     ack_id += 1;
                     let _ = out.send(json!({"id": ack_id, "method": "Page.screencastFrameAck", "params": {"sessionId": p["sessionId"]}}).to_string());
+                } else {
+                    handle_message(&shared, v);
                 }
             }
             Ok(Message::Close(_)) => { shared.alive.store(false, Ordering::Relaxed); return; }
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => { shared.alive.store(false, Ordering::Relaxed); return; }
+        }
+    }
+}
+
+fn handle_message(shared: &Shared, v: Value) {
+    if let Some(id) = v["id"].as_u64() {
+        if let Ok(mut input) = shared.input.lock() {
+            if input.pending.remove(&id) {
+                input.failed |= v.get("error").is_some();
+                shared.input_changed.notify_all();
+            }
+        }
+        if let Some(tx) = shared.pending.lock().ok().and_then(|mut p| p.remove(&id)) { let _ = tx.send(v); }
+    } else if matches!(v["method"].as_str(), Some("Page.frameStartedLoading" | "Page.frameStoppedLoading")) {
+        let id = v["params"]["frameId"].as_str();
+        if shared.page_address.lock().is_ok_and(|address| {
+            address.as_ref().is_some_and(|(frame, _)| Some(frame.as_str()) == id)
+        }) {
+            shared.page_loading.store(v["method"] == "Page.frameStartedLoading", Ordering::Relaxed);
+        }
+    } else if v["method"] == "Page.frameNavigated" {
+        let f = &v["params"]["frame"];
+        if f["parentId"].is_null()
+            && let (Some(id), Some(url)) = (f["id"].as_str(), f["url"].as_str())
+            && let Ok(mut address) = shared.page_address.lock()
+        {
+            *address = Some((id.into(), format!("{}{}", url, f["urlFragment"].as_str().unwrap_or_default())));
+        }
+    } else if v["method"] == "Page.navigatedWithinDocument" {
+        let p = &v["params"];
+        if let Ok(mut address) = shared.page_address.lock()
+            && let Some((id, url)) = address.as_mut()
+            && Some(id.as_str()) == p["frameId"].as_str()
+            && let Some(new_url) = p["url"].as_str()
+        {
+            *url = new_url.into();
         }
     }
 }

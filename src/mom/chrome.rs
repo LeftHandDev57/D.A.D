@@ -28,6 +28,7 @@ pub struct Chrome {
     /// None when we attached to a Chrome a previous run left open on the same profile.
     child: Option<Child>,
     port: u16,
+    separate_process_group: bool,
 }
 
 /// One tab, driven over its DevTools WebSocket.
@@ -71,28 +72,32 @@ pub fn find_executable() -> Option<PathBuf> {
 impl Chrome {
     /// Starts Chrome on `profile` (created if missing). `headless`: no window (the server browser).
     pub fn launch(profile: &Path, headless: bool) -> Result<Chrome, String> {
-        Self::launch_with_options(profile, headless, false, None)
+        Self::launch_with_options(profile, headless, false, None, false)
+    }
+
+    pub(super) fn launch_server(profile: &Path) -> Result<Chrome, String> {
+        Self::launch_with_options(profile, true, false, None, true)
     }
 
     /// A hidden Chrome that unlocks cookies with a named Linux keyring ("kwallet6",
     /// "gnome-libsecret"), for a session that doesn't say which desktop it is.
     pub(crate) fn launch_with_password_store(profile: &Path, store: &str) -> Result<Chrome, String> {
-        Self::launch_with_options(profile, true, false, Some(store))
+        Self::launch_with_options(profile, true, false, Some(store), false)
     }
 
     pub(crate) fn launch_student_preview(profile: &Path) -> Result<Chrome, String> {
-        Self::launch_with_options(profile, true, true, None)
+        Self::launch_with_options(profile, true, true, None, false)
     }
 
-    fn launch_with_options(profile: &Path, headless: bool, student_preview: bool, password_store: Option<&str>) -> Result<Chrome, String> {
+    fn launch_with_options(profile: &Path, headless: bool, student_preview: bool, password_store: Option<&str>, separate_process_group: bool) -> Result<Chrome, String> {
         let exe = find_executable().ok_or("Chrome or Edge isn't installed on this computer. Install Google Chrome, then try again.")?;
         std::fs::create_dir_all(profile).map_err(|e| format!("Could not make the browser folder: {e}"))?;
         let port_file = profile.join("DevToolsActivePort");
         // A Chrome from an earlier run may still have this profile open (the teacher kept the
         // window): use it, since a second Chrome cannot open the same profile.
         if let Some(port) = std::fs::read_to_string(&port_file).ok().and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u16>().ok())) {
-            if http_get(port, "/json/version").is_ok() {
-                return Ok(Chrome { child: None, port });
+            if !separate_process_group && http_get(port, "/json/version").is_ok() {
+                return Ok(Chrome { child: None, port, separate_process_group });
             }
         }
         let _ = std::fs::remove_file(&port_file);
@@ -112,6 +117,11 @@ impl Chrome {
         } else if let Some(store) = password_store {
             cmd.arg(format!("--password-store={store}"));
         }
+        #[cfg(unix)]
+        if separate_process_group {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
         let mut child = cmd.spawn().map_err(|e| format!("Could not start {}: {e}", exe.display()))?;
         let start = Instant::now();
         let port = loop {
@@ -124,12 +134,12 @@ impl Chrome {
                 return Err(format!("Chrome closed right away ({status}). Is another copy using the same profile?"));
             }
             if start.elapsed() > LAUNCH_TIMEOUT {
-                let _ = child.kill();
+                kill_child(&mut child, separate_process_group);
                 return Err("Chrome didn't start in time.".into());
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        Ok(Chrome { child: Some(child), port })
+        Ok(Chrome { child: Some(child), port, separate_process_group })
     }
 
     /// Whether Chrome is still running and answering.
@@ -164,19 +174,37 @@ impl Chrome {
         Ok(tab)
     }
 
-    /// Asks Chrome to quit, then makes sure it has.
+    /// Asks Chrome to quit over its browser endpoint, which also works without an open tab.
     pub fn close(mut self) {
-        if let Ok(mut tab) = self.tab() {
-            let _ = tab.call("Browser.close", json!({}));
-        }
+        let request = || -> Option<()> {
+            let info: Value = serde_json::from_str(&http_get(self.port, "/json/version").ok()?).ok()?;
+            let url = info["webSocketDebuggerUrl"].as_str()?;
+            let timeout = Duration::from_secs(2);
+            let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), timeout).ok()?;
+            stream.set_read_timeout(Some(timeout)).ok()?;
+            stream.set_write_timeout(Some(timeout)).ok()?;
+            let (mut ws, _) = tungstenite::client(url, stream).ok()?;
+            ws.send(Message::text(json!({"id": 1, "method": "Browser.close"}).to_string())).ok()
+        };
+        let _ = request();
         let Some(mut child) = self.child.take() else { return };
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             if matches!(child.try_wait(), Ok(Some(_))) { return; }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = child.kill();
+        kill_child(&mut child, self.separate_process_group);
     }
+}
+
+fn kill_child(child: &mut Child, separate_process_group: bool) {
+    #[cfg(unix)]
+    if separate_process_group {
+        // Only server browsers are started in their own process group.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Tab {
@@ -254,7 +282,9 @@ impl Tab {
 }
 
 fn http_get(port: u16, path: &str) -> Result<String, String> {
-    ureq::get(&format!("http://127.0.0.1:{port}{path}")).call()
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(2))).build().into();
+    agent.get(&format!("http://127.0.0.1:{port}{path}")).call()
         .map_err(|e| e.to_string())?
         .body_mut().read_to_string().map_err(|e| e.to_string())
 }

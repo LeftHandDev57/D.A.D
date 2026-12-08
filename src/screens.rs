@@ -782,6 +782,16 @@ pub const SETTINGS_MOM: usize = 1;
 pub const SETTINGS_STORAGE: usize = 2;
 /// The help section's place in Settings' section list.
 pub const SETTINGS_HELP: usize = 3;
+#[cfg(not(target_arch = "wasm32"))]
+const SETTINGS_ASSIGNMENTS: usize = 5;
+#[cfg(not(target_arch = "wasm32"))]
+const ASSIGNMENT_SETTINGS_REQUEST: &str = "dad_assignment_settings_request";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_assignment_settings(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(ASSIGNMENT_SETTINGS_REQUEST), open));
+    ctx.request_repaint();
+}
 
 impl crate::App {
     /// Draws the whole pass: the AI poll, the active screen, then the shell
@@ -793,6 +803,16 @@ impl crate::App {
     /// exam-worker screens call [`shell_frame`] (`ctx`-based) themselves; the
     /// shell screens draw through `shell_frame` too.
     pub fn draw_screen(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(open) = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new(ASSIGNMENT_SETTINGS_REQUEST))) {
+            self.screen = if open {
+                crate::pageshell::select_section(ctx, "settings", SETTINGS_ASSIGNMENTS);
+                crate::Screen::Settings
+            } else {
+                crate::momui::request_destination(ctx, crate::momui::Destination::Questions);
+                crate::Screen::Mom
+            };
+        }
         self.poll_ai();
         // Pages being read for the Grade screen finish whatever screen is open.
         self.poll_grade_work();
@@ -2385,7 +2405,7 @@ impl crate::App {
                 // Wider than the other pages' 980: at 980 the page left a dead strip of grid right of
                 // its column on a desktop window.
                 ui.set_max_width(ui.available_width().min(1160.0));
-                pageshell::header_with(ui, "", "D.A.D Settings", Some("Manage your MyOpenMath connection and the AI that writes or converts your questions."), |ui| {
+                pageshell::header_with(ui, "", "D.A.D Settings", Some("Manage your connections, writing preferences and account."), |ui| {
                     // A quiet help action, the tertiary tier: as a full outlined button it
                     // outweighed Connect, the card's real action.
                     if kit::tertiary(ui, egui_phosphor::regular::QUESTION, "How it works", 34.0).clicked() {
@@ -2402,6 +2422,8 @@ impl crate::App {
                     pageshell::NavItem { icon: crate::handicons::BANKS, label: "My Questions" },
                     pageshell::NavItem { icon: crate::handicons::HELP, label: "Help & community" },
                     pageshell::NavItem { icon: crate::handicons::PERSON, label: "D.A.D account (optional)" },
+                    #[cfg(not(target_arch = "wasm32"))]
+                    pageshell::NavItem { icon: egui_phosphor::regular::SLIDERS_HORIZONTAL, label: "Assignment presets" },
                 ];
                 pageshell::sections_aside(ui, "settings", &items, &[SETTINGS_ACCOUNT], |_| {}, |ui, section| {
                 // fields and menus share the buttons' 12 px corners
@@ -2469,6 +2491,8 @@ impl crate::App {
                 });
                 }
                 SETTINGS_MOM => crate::momui::connection_settings(ui),
+                #[cfg(not(target_arch = "wasm32"))]
+                SETTINGS_ASSIGNMENTS => crate::momui::assignment_presets(ui),
                 SETTINGS_STORAGE => {
                 pageshell::card(ui, |ui| {
                     pageshell::heading(ui, "My Questions storage");

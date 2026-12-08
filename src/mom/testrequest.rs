@@ -39,6 +39,8 @@ pub const BOOKS: [(&str, &[&str]); 4] = [
     ("Introduction to Stats — SH", &["intro to stats", "intro stats", "introduction to stats", "intro statistics", "stats"]),
 ];
 
+pub const INTRO_STATS: &str = BOOKS[3].0;
+
 /// What a sentence names. `None` for a field means the sentence did not say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ask {
@@ -87,6 +89,67 @@ pub fn parse(text: &str) -> Option<Ask> {
 }
 
 fn words_joined(text: &str) -> String { words(text).join(" ") }
+
+/// A saved course makes a standalone chapter number an individual-test request.
+pub fn parse_for_course(text: &str, course: Option<&'static str>) -> Option<Ask> {
+    if let Some(mut ask) = parse(text) {
+        ask.book = ask.book.or(course);
+        return Some(ask);
+    }
+    let book = course?;
+    let words = words(text);
+    let chapter = match words.as_slice() {
+        [label, _] if CHAPTER_WORDS.contains(&label.as_str()) => chapter_of(&words),
+        [ordinal, label] if label == "chapter" && ordinal_of(ordinal).is_some() => chapter_of(&words),
+        [label] if CHAPTER_WORDS.iter().any(|prefix| label.starts_with(prefix)) => chapter_of(&words),
+        // "Chapter 5 te" is still on its way to "Chapter 5 test": hold the view while the word is typed,
+        // or the composer flips to a single question and back with every other keystroke.
+        [label, _, fragment] if CHAPTER_WORDS.contains(&label.as_str()) && (typing_toward_kind(fragment) || names_a_kind(fragment)) => chapter_of(&words[..2]),
+        // "Chapter 5 group te": the kind is said and "test" is on its way.
+        [label, _, kind, fragment] if CHAPTER_WORDS.contains(&label.as_str()) && names_a_kind(kind) && typing_toward_test(fragment) => chapter_of(&words[..2]),
+        _ => None,
+    }?;
+    Some(Ask { kind: Some(Kind::Individual), book: Some(book), chapter: Some(chapter) })
+}
+
+/// The kind a half-typed request already names ("Chapter 5 group", "Chapter 5 ho"): what the teacher is
+/// asking for before the last word is finished, so the draft shown is the one that will be made.
+pub fn kind_being_typed(text: &str) -> Option<Kind> {
+    let words = words(text);
+    let after: &[String] = words.get(2..)?;
+    let from_word = |word: &str| match word {
+        "group" => Some(Kind::Group),
+        "practice" => Some(Kind::Practice),
+        "individual" | "ind" => Some(Kind::Individual),
+        _ => None,
+    };
+    if let Some(kind) = after.iter().find_map(|word| from_word(word)) { return Some(kind); }
+    let last = after.last()?;
+    let toward = |word: &str| word.len() > last.len() && word.starts_with(last.as_str());
+    if toward("homework") { Some(Kind::Homework) } else if toward("lab") { Some(Kind::Lab) }
+    else if toward("group") { Some(Kind::Group) } else if toward("practice") { Some(Kind::Practice) }
+    else if toward("individual") { Some(Kind::Individual) } else { None }
+}
+
+/// "Chapter 5 t", "Chapter 5 tes": the last word is the start of "test", "quiz" or "exam", so a test is being asked for.
+pub fn test_word_being_typed(text: &str) -> bool {
+    let words = words(text);
+    matches!(words.as_slice(), [label, _, fragment] if CHAPTER_WORDS.contains(&label.as_str()) && typing_toward_test(fragment))
+}
+
+/// An unfinished start of a word that names the kind of assignment ("t", "ho", "indiv").
+fn typing_toward_kind(fragment: &str) -> bool {
+    ["test", "quiz", "exam", "homework", "lab", "practice", "group", "individual"]
+        .iter().any(|word| word.len() > fragment.len() && word.starts_with(fragment))
+}
+
+/// A kind said in full that is usually followed by "test" ("group", "practice").
+fn names_a_kind(word: &str) -> bool { matches!(word, "group" | "practice" | "individual" | "ind") }
+
+/// An unfinished start of "test", "quiz" or "exam".
+fn typing_toward_test(fragment: &str) -> bool {
+    ["test", "quiz", "exam"].iter().any(|word| word.len() > fragment.len() && word.starts_with(fragment))
+}
 
 /// "5", "five" or "5th".
 fn number_of(word: &str) -> Option<u32> {
@@ -140,6 +203,30 @@ mod tests {
         assert_eq!(ask, Ask { kind: Some(Kind::Group), book: Some("Integrated Math 1"), chapter: Some(5) });
         assert_eq!(parse("Intergrated Math 1 chapter 5 individual test").unwrap().kind, Some(Kind::Individual));
         assert_eq!(parse("practice test for im1, ch. 3").unwrap(), Ask { kind: Some(Kind::Practice), book: Some("Integrated Math 1"), chapter: Some(3) });
+    }
+
+    #[test]
+    fn a_half_typed_kind_keeps_the_chapter_request() {
+        let course = Some(INTRO_STATS);
+        for text in ["Chapter 5", "Chapter 5 t", "Chapter 5 te", "chapter 5 tes", "ch 5 ho",
+            "Chapter 5 group", "Chapter 5 practice", "Chapter 5 group t", "Chapter 5 group tes", "Chapter 5 practice qu"] {
+            assert!(parse_for_course(text, course).is_some_and(|ask| ask.chapter == Some(5)), "{text}");
+        }
+        // Words that are not on their way to a kind are not a chapter request.
+        assert!(parse_for_course("Chapter 5 zebra", course).is_none());
+        assert!(parse_for_course("Chapter 5 t", None).is_none());
+    }
+
+    #[test]
+    fn a_half_typed_request_already_names_its_kind() {
+        assert_eq!(kind_being_typed("Chapter 5 group"), Some(Kind::Group));
+        assert_eq!(kind_being_typed("Chapter 5 group tes"), Some(Kind::Group));
+        assert_eq!(kind_being_typed("Chapter 5 practice qu"), Some(Kind::Practice));
+        assert_eq!(kind_being_typed("Chapter 5 ho"), Some(Kind::Homework));
+        assert_eq!(kind_being_typed("Chapter 5 t"), None);
+        assert!(test_word_being_typed("Chapter 5 t") && test_word_being_typed("Chapter 5 tes") && test_word_being_typed("ch 5 qu"));
+        assert!(!test_word_being_typed("Chapter 5") && !test_word_being_typed("Chapter 5 test") && !test_word_being_typed("Chapter 5 zebra"));
+        assert_eq!(kind_being_typed("Chapter 5"), None);
     }
 
     #[test]

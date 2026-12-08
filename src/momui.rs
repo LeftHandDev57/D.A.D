@@ -432,6 +432,15 @@ fn start_new_question(st: &mut State) {
     // "New" means a blank description; course, topic and question options stay picked.
     st.form.topic_text.clear();
     st.compose_count = None;
+    st.compose_revision = st.compose_revision.wrapping_add(1);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        st.test_pick = TestPick::default();
+        st.test_reuse = None;
+        st.test_default = None;
+        st.test_draft = Default::default();
+        st.test_off.clear();
+    }
     st.worksheet_files.clear();
     st.step = Step::Describe;
     st.worksheet_mode = false;
@@ -1014,6 +1023,7 @@ struct WorksheetBatch {
 
 /// What the three lists under the box say. They are filled from the sentence each time it changes,
 /// and the teacher can change any of them.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default, Clone)]
 struct TestPick {
     from: String,
@@ -1039,12 +1049,17 @@ struct TestPool {
     failed: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TestPick {
     /// Re-reads the sentence when it has changed. It moves only the fields whose words changed, so a
     /// list the teacher set stays when an unrelated word is typed, and a word taken out lets go of its list.
-    fn read_sentence(&mut self, text: &str) {
-        if self.from == text { return; }
-        let ask = crate::mom::testrequest::parse(text).unwrap_or_default();
+    #[cfg(test)]
+    fn read_sentence(&mut self, text: &str, course: Option<&'static str>) {
+        self.read_ask(text, crate::mom::testrequest::parse_for_course(text, course).unwrap_or_default());
+    }
+
+    fn read_ask(&mut self, text: &str, ask: crate::mom::testrequest::Ask) {
+        if self.from == text && self.seen == ask { return; }
         self.from = text.to_owned();
         if ask.kind != self.seen.kind { self.kind = ask.kind; self.my = None; }
         if ask.book != self.seen.book { self.book = ask.book; }
@@ -1126,7 +1141,7 @@ struct State {
     test_pick: TestPick,
     #[cfg(not(target_arch = "wasm32"))]
     test_reuse: Option<usize>,
-    /// The teacher's saved test types, read from disk when the Test strip is first drawn.
+    /// The teacher’s saved assignment presets.
     #[cfg(not(target_arch = "wasm32"))]
     test_types: Option<crate::mom::testtypes::TestTypes>,
     /// The points and class the strip shows; a saved test type fills them.
@@ -1138,6 +1153,8 @@ struct State {
     /// Lessons of the chapter the teacher unticked; the rest are covered.
     #[cfg(not(target_arch = "wasm32"))]
     test_off: Vec<String>,
+    /// Create Draft was pressed while the Library was still being read; it starts when the read ends.
+    test_go_when_ready: bool,
     /// The title of the test being drafted, so its plan reads as a draft test.
     #[cfg(not(target_arch = "wasm32"))]
     test_title: Option<String>,
@@ -1150,7 +1167,9 @@ struct State {
     #[cfg(not(target_arch = "wasm32"))]
     test_fill_tried: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    test_save_name: String,
+    test_preset_edit: Option<PresetEditor>,
+    #[cfg(not(target_arch = "wasm32"))]
+    test_default: Option<crate::mom::testtypes::TestType>,
     #[cfg(not(target_arch = "wasm32"))]
     test_note: Option<String>,
     tool_page: Option<Destination>,
@@ -1207,10 +1226,14 @@ struct State {
     #[cfg(not(target_arch = "wasm32"))]
     browser: crate::mom::desktop_browser::Panel,
     #[cfg(not(target_arch = "wasm32"))]
+    student_layout: crate::mom::desktop_browser::Layout,
+    #[cfg(not(target_arch = "wasm32"))]
     settings_browser: Option<Arc<Mutex<Option<Result<&'static str, String>>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     focus_student_review: bool,
     focus_question_feedback: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    review_replies: std::collections::HashMap<String, String>,
     #[cfg(not(target_arch = "wasm32"))]
     student_text_mode: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1246,6 +1269,7 @@ struct State {
     /// The "How many" choice in the composer, when the teacher picked one (else the request's own
     /// count, else 1).
     compose_count: Option<usize>,
+    compose_revision: u64,
     /// The composer's book-section field is open.
     compose_book: bool,
     /// The name the next set will carry (a file, a section, or the request), until it is read.
@@ -1516,7 +1540,7 @@ impl crate::App {
         crate::screens::shell_frame(self, ctx, !browser_full, |_app, ui| {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(surface) = st.browser.surface() {
-                browser_layout(ui, st.browser.layout(), |ui, browser| {
+                browser_layout(ui, st.browser.layout(), surface == crate::mom::desktop_browser::Surface::Student, |ui, browser| {
                     if browser {
                         if st.browser.surface() == Some(surface) {
                             if matches!(surface, crate::mom::desktop_browser::Surface::Ebook(_)) {
@@ -1642,7 +1666,11 @@ fn take(st: &mut State, outcome: Outcome) {
                     current.follow_up_failed = true;
                     // The AI's own failure (busy, no answer) is not the checker's.
                     current.follow_up_why = Some(match &error {
-                        Some(e) => format!("The rewrite didn't come back: {} Your question below is unchanged.", form::plain_error(e)),
+                        Some(e) => {
+                            let why = form::plain_error(e);
+                            let why = if why == form::AI_SIGNED_OUT { "Your AI is signed out. Go back to step 1 (Ask), press Change in Your AI, and sign back in or pick another AI.".to_owned() } else { why };
+                            format!("The rewrite didn't come back: {why} Your question below is unchanged.")
+                        }
                         None => "The rewrite didn't pass the checker, so it wasn't used. Your question below is unchanged.".into(),
                     });
                 }
@@ -2437,6 +2465,17 @@ fn questions_header(ui: &mut Ui, worksheet: bool) {
 }
 
 fn page(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg, chosen: bool) {
+    // "Change AI" on an error message opens the Your AI card in this same frame. The card lives on
+    // Ask, so from a later step the press goes back there.
+    if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("mom_open_ai_card"))).unwrap_or(false) {
+        st.ai_open = true;
+        if st.step != Step::Describe && !busy(st) { st.step = Step::Describe; }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if st.step == Step::Try && st.current.is_some() {
+        review_workspace(ui, ctx, st, cfg);
+        return;
+    }
     questions_header(ui, false);
     ui.add_space(12.0);
     let wide = ui.available_width() >= 900.0;
@@ -2468,7 +2507,8 @@ fn page(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg
     } else {
         // An AI that isn't ready blocks Write, and the form says to finish it in the Your AI card:
         // stacked, that card comes first so the fix is on screen. A ready AI stays under the form.
-        let fix_first = st.step == Step::Describe && !busy(st) && !ai_ready(cfg)
+        let signed_out_open = st.ai_open && st.error.as_deref().is_some_and(|e| form::plain_error(e) == form::AI_SIGNED_OUT);
+        let fix_first = st.step == Step::Describe && !busy(st) && (!ai_ready(cfg) || signed_out_open)
             && !(!st.worksheet_mode && st.form.line_variant.as_ref().is_some_and(|line| line.enabled));
         column(ui, "mom_stack", |ui| {
             if fix_first {
@@ -2480,6 +2520,93 @@ fn page(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg
             if fix_first { side(ui, ctx, st) } else { side_column(ui, ctx, st, cfg, chosen) }
         });
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn review_workspace(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg) {
+    st.ready_unseen = false;
+    st.failed_unseen = false;
+    let current_id = st.current.as_ref().and_then(|c| c.saved_id.as_deref());
+    let origin = st.library.questions.iter().find(|draft| Some(draft.id.as_str()) == current_id)
+        .and_then(|draft| draft.worksheet_origin.as_ref());
+    let batch = st.library.worksheet.as_ref().filter(|batch| origin.is_some_and(|o| o.batch == batch.id));
+    let drafts = origin.map_or_else(Vec::new, |origin| worksheet_drafts(&st.library, &origin.batch));
+    let title = batch.map(|batch| batch.title.as_str()).filter(|title| !title.is_empty()).unwrap_or("Question review");
+    let working = busy(st);
+    let mut show_draft = false;
+    let mut new = false;
+    ui.horizontal_wrapped(|ui| {
+        pageshell::heading(ui, title);
+        if !drafts.is_empty() {
+            let approved = drafts.iter().filter(|(_, draft)| draft.reviewed).count();
+            ui.label(theme::muted(format!("{approved} of {} approved", drafts.len())));
+        }
+        if batch.is_some() {
+            let label = if drafts.iter().all(|(_, draft)| draft.reviewed) { "Draft and posting" } else { "Draft overview" };
+            show_draft = ui.add_enabled(!working, egui::Button::new(label)).clicked();
+        }
+        new = ui.add_enabled(!working, egui::Button::new("New Question")).clicked();
+    });
+    if new { start_new_question(st); return; }
+    if show_draft {
+        st.worksheet_mode = true;
+        st.step = Step::Describe;
+        st.scroll_to_question = true;
+        return;
+    }
+    ui.separator();
+    let mut selected = None;
+    if !drafts.is_empty() {
+        let labels = |number: usize, draft: &Saved| {
+            let caption = draft.src.lines().find_map(|line| line.strip_prefix("// === NAME - DESCRIPTION: "))
+                .map(|name| name.trim_end_matches(" ===").split(" - ").next().unwrap_or(name))
+                .filter(|name| !name.is_empty()).unwrap_or("Question");
+            format!("{} {number}. {caption}", if draft.reviewed { "✓" } else { "○" })
+        };
+        let mut picker = |ui: &mut Ui| {
+            for (number, draft) in &drafts {
+                let on = Some(draft.id.as_str()) == current_id;
+                let label = labels(*number, draft);
+                let button = egui::Button::selectable(on, &label).truncate().min_size(egui::vec2(ui.available_width().min(200.0), 31.0));
+                if ui.add_enabled(!working && !on, button).on_hover_text(&label).clicked() {
+                    selected = Some((*draft).clone());
+                }
+            }
+        };
+        if ui.available_width() >= 740.0 {
+            egui::Panel::left(ui.id().with("test_question_rail")).exact_size(216.0).resizable(false).show(ui, |ui| {
+                ui.label(theme::strong("Questions"));
+                egui::ScrollArea::vertical().id_salt("test_questions").show(ui, &mut picker);
+            });
+        } else {
+            let label = origin.map_or_else(|| "Questions".into(), |origin| format!("Question {} of {}", origin.number, drafts.len()));
+            egui::ComboBox::from_id_salt("test_questions_compact").selected_text(label).show_ui(ui, &mut picker);
+        }
+    }
+    if let Some(draft) = selected {
+        if st.browser.surface() == Some(crate::mom::desktop_browser::Surface::Student) {
+            switch_student_draft(st, ctx, draft);
+        } else {
+            open_worksheet_draft(st, draft);
+        }
+        ctx.request_repaint();
+        return;
+    }
+    egui::Panel::bottom(ui.id().with("review_composer")).show(ui, |ui| {
+        question_follow_ups(ui, ctx, st, cfg, true);
+    });
+    column(ui, "mom_review", |ui| {
+        if let Some(c) = &st.current {
+            egui::CollapsingHeader::new("Original request").id_salt("review_request").show(ui, |ui| {
+                ui.add(egui::Label::new(&c.request).wrap());
+            });
+        }
+        try_it(ui, ctx, st, cfg, true);
+        if st.step == Step::Try {
+            if let Some(c) = &st.current { follow_up_history(ui, c); }
+            advanced(ui, ctx, st, cfg);
+        }
+    });
 }
 
 /// The Questions page's side column: which AI writes (while describing), then My Questions.
@@ -2716,7 +2843,7 @@ fn main(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg
                 if std::mem::take(&mut st.scroll_to_question) { ui.scroll_to_cursor(Some(egui::Align::Min)); }
                 if st.worksheet_mode { batch_view(ui, ctx, st, cfg); } else { describe(ui, ctx, st, cfg); }
             }
-            Step::Try => try_it(ui, ctx, st, cfg),
+            Step::Try => try_it(ui, ctx, st, cfg, false),
             Step::Copy => { leave(false); copy_step(ui, ctx, st) }
         }
     }
@@ -3170,7 +3297,9 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let class = st.poster.class().or_else(|| st.test_draft.class.clone()).map_or_else(|| "class chosen when you add it".to_owned(), |(_, name)| name);
-                    let points = st.test_draft.points(batch_pending_len(st)).map(|p| format!(" · {} each, {} in all", crate::mom::testtypes::points_text(p.each), crate::mom::testtypes::points_text(p.total))).unwrap_or_default();
+                    let points = st.test_draft.points(batch_pending_len(st)).map(|p| {
+                        format!(" · {} planned", crate::mom::testtypes::points_text(p.total))
+                    }).unwrap_or_default();
                     ui.add(egui::Label::new(theme::strong(format!("{}{points}", { let mut class = class; if let Some(first) = class.get_mut(0..1) { first.make_ascii_uppercase(); } class })).size(13.0)).wrap());
                 }
                 // Nothing is written yet, so going back costs only the plan; the settings stay.
@@ -3241,7 +3370,11 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
             #[cfg(not(target_arch = "wasm32"))]
             {
                 st.poster.load();
-                batch_place = st.poster.last_place();
+                batch_place = if draft_test(st) {
+                    st.poster.place_in_class(st.test_draft.class.as_ref().map(|(id, _)| *id))
+                } else {
+                    st.poster.last_place()
+                };
             }
             // Adding, and then what happened, sit here in place of the buttons, where the press was.
             #[cfg(not(target_arch = "wasm32"))]
@@ -3743,6 +3876,8 @@ fn ai_name(cfg: &crate::ai::AiCfg) -> String {
 /// "Your AI": which AI writes the questions. One line when it works; open, it lists the same AIs as
 /// Settings → AI, and an AI with no key shows its key field (the one way forward).
 fn ai_card(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg, chosen: bool) {
+    // "Change AI" on an error message anywhere in the page opens this card.
+    if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("mom_open_ai_card"))).unwrap_or(false) { st.ai_open = true; }
     #[cfg(not(target_arch = "wasm32"))]
     let local = crate::ai::cli::installed();
     #[cfg(target_arch = "wasm32")]
@@ -3792,6 +3927,23 @@ fn ai_card(ui: &mut Ui, st: &mut State, cfg: &crate::ai::AiCfg, chosen: bool) {
                 st.ai_open = true;
             }
         });
+        // The last draft failed because this AI is signed out: say the way back right where Change leads.
+        if open && st.error.as_deref().is_some_and(|e| form::plain_error(e) == form::AI_SIGNED_OUT) {
+            ui.add_space(4.0);
+            let how = match cfg.provider.as_str() {
+                "claude-cli" => "Open Claude Code on this computer, type /login and sign in",
+                "codex-cli" => "Open Codex on this computer and sign in",
+                _ => "Sign in to it outside D.A.D",
+            };
+            ui.add(egui::Label::new(RichText::new(format!("{} is signed out. {how}, then come back and press “I’ve signed in”. Or switch to another AI below.", ai_name(cfg)))
+                .color(theme::on_attention()).size(13.0)).wrap());
+            ui.add_space(2.0);
+            if crate::kit::secondary(ui, "I’ve signed in", 32.0).clicked() {
+                // The error was about the old sign-in: clear it, and the one button is ready to press again.
+                st.error = None;
+                st.ai_open = false;
+            }
+        }
         // A key turned down that also looks like another site's key is said once, under the key
         // field, with that cause first; the top line would only repeat it in other words.
         let shape_problem = (crate::ai::clean_key(&st.ai_card_key).len() >= 8)
@@ -4214,6 +4366,12 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
         // Files from the composer's Attach (or Sources' "Bring in a worksheet").
         let mut attach = std::mem::take(&mut st.attach_now);
         let worksheet_job = batch_busy(st) || st.job.lock().map(|j| j.busy && matches!(j.what, "Reading worksheet" | "Planning questions" | "Planning assignment from ebook")).unwrap_or(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        if st.ebook_books.as_ref().is_none_or(|(space, _)| *space != st.ebook_space) {
+            st.ebook_books = Some((st.ebook_space, crate::mom::ebook::saved_books(st.ebook_space)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        prepare_test(st, ui.ctx());
         let count = compose_count(st);
         // What the one button does follows what is in the box: files are read into a plan, a
         // book section is found, a count is planned, and anything else is one question.
@@ -4242,6 +4400,14 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
         };
         let mut send_key = false;
         let mut press = false;
+        let mut edited = false;
+        // While the Library is still being read the button stays live: a press is remembered below.
+        #[cfg(not(target_arch = "wasm32"))]
+        let reading_library = action == ComposeAction::Test && missing == Some(LIBRARY_WAIT) && !working;
+        #[cfg(target_arch = "wasm32")]
+        let reading_library = false;
+        let queued_press = st.test_go_when_ready;
+        let can_press = (missing.is_none() || reading_library) && !working && !queued_press;
         let mut wrap_primary: Option<String> = None;
         // One box, framed like a chat composer: what is attached, the words, then its controls.
         let frame = egui::Frame::new().fill(theme::card()).stroke(egui::Stroke::new(1.5, theme::edge()))
@@ -4257,15 +4423,17 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             let hint = if cfg!(target_arch = "wasm32") {
                 "For example: Compare two linear graphs, or 5 questions on slope, getting harder."
             } else {
-                "For example: Slope from two points · 5 questions on slope, getting harder · Integrated Math 1, 3.1 homework"
+                "Chapter 5 test · 5 questions on slope · Integrated Math 1 section 3.1 homework"
             };
             // With a book section open, the box stays for anything to add to it.
             let hint = if book_open { "Anything to add? For example: make them harder, or word problems only (optional)" } else { hint };
             {
                 let description = ui.add(egui::TextEdit::multiline(&mut f.topic_text).desired_width(f32::INFINITY)
                     .frame(egui::Frame::NONE).margin(egui::Margin::symmetric(2, 4))
-                    .desired_rows(if book_open || action == ComposeAction::Test { 2 } else { 3 }).hint_text(hint));
+                    // Fixed height: the box must not resize as the words change what the button does.
+                    .desired_rows(if book_open { 2 } else { 3 }).hint_text(hint));
                 description.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Describe the question or the set"));
+                edited = description.changed();
                 // Enter stays a new line (it is a paragraph box); Ctrl+Enter (⌘Enter on a Mac) sends it.
                 send_key |= description.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
             }
@@ -4280,29 +4448,17 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
                         "A worksheet (PDF, Word, text or photos) to turn into a set, or a picture to write one question from"
                     })
                     .clicked();
-                #[cfg(not(target_arch = "wasm32"))]
-                if !book_open && crate::kit::tertiary(ui, egui_phosphor::regular::BOOK_OPEN, "Book section", 32.0)
-                    .on_hover_text("Plan a set from a section of your ebook").clicked() {
-                    st.compose_book = true;
-                    st.focus_book = true;
-                }
-                ui.add_space(8.0);
-                // A test's size is set with its mix, below.
-                if action != ComposeAction::Test {
-                    ui.label(theme::muted("How many").size(12.5));
-                    compose_count_picker(ui, st, count);
-                }
                 // The button sits at the row's end when it fits; otherwise on its own line below,
                 // never over the count.
-                let label = action.label(st, count);
+                // A press made while the Library is read says it is on its way.
+                let label = if queued_press { "Creating Draft…".to_owned() } else { action.label(st, count) };
                 let need = 48.0 + label.chars().count() as f32 * 9.0;
                 // A wrapping row reports its whole width as available; measure from the cursor.
                 let room = ui.max_rect().right() - ui.cursor().min.x - 8.0;
-                // A test's button sits at the foot of its own settings, below.
-                if action == ComposeAction::Test {
-                } else if room >= need {
+                // The button keeps one place for every kind of request; only its words change.
+                if room >= need {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        press = pageshell::primary_on(ui, &label, missing.is_none() && !working).clicked();
+                        press = pageshell::primary_on(ui, &label, can_press).clicked();
                     });
                 } else {
                     wrap_primary = Some(label);
@@ -4311,17 +4467,47 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             if let Some(label) = wrap_primary.take() {
                 ui.add_space(4.0);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    press = pageshell::primary_on(ui, &label, missing.is_none() && !working).clicked();
+                    press = pageshell::primary_on(ui, &label, can_press).clicked();
                 });
             }
         });
         let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
-        if action != ComposeAction::Test { ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            let verb = match action { ComposeAction::Write => "writes it", ComposeAction::Plan => "plans the set", ComposeAction::Read => "reads the files", ComposeAction::Book | ComposeAction::Cpm | ComposeAction::Saved => "finds the section", ComposeAction::Test => "makes the draft" };
-            ui.label(theme::muted(format!("{shortcut} {verb}")).size(11.5));
-        }); }
+        if action != ComposeAction::Test {
+            egui::CollapsingHeader::new("Writing options").id_salt(("compose_overrides", st.compose_revision)).show(ui, |ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !st.compose_book && crate::kit::tertiary(ui, egui_phosphor::regular::BOOK_OPEN, "Book section", 32.0).clicked() {
+                    st.compose_book = true;
+                    st.focus_book = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("How many");
+                    compose_count_picker(ui, st, count);
+                });
+                compose_course_topic(ui, &mut st.form, action != ComposeAction::Write);
+                if action == ComposeAction::Write {
+                    let set = more_options_set(&st.form);
+                    let label = if set == 0 { "Answer setup".to_owned() } else { format!("Answer setup ({set} set)") };
+                    egui::CollapsingHeader::new(label).id_salt("mom_more_options").show(ui, |ui| more_options(ui, st));
+                }
+            });
+        }
+        // A chapter assignment shows its summary and setup here, where "Writing options" sits for the rest.
         #[cfg(not(target_arch = "wasm32"))]
-        if action == ComposeAction::Test { press |= test_strip(ui, st, count, missing, working); }
+        {
+            // A draft that failed says so right under the button that started it.
+            if action == ComposeAction::Test {
+                error_box(ui, st);
+            }
+            reveal(ui, egui::Id::new("compose_test_strip"), action == ComposeAction::Test, |ui| test_strip(ui, st, missing));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let verb = match action { ComposeAction::Write => "writes it", ComposeAction::Plan => "plans the set", ComposeAction::Read => "reads the files", ComposeAction::Book | ComposeAction::Cpm | ComposeAction::Saved => "finds the section", ComposeAction::Test => "creates the draft" };
+            ui.label(theme::muted(format!("{shortcut} {verb}")).size(11.5));
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::kit::link(ui, "Assignment presets", true).on_hover_text("Manage the defaults for chapter assignments").clicked() {
+            crate::screens::request_assignment_settings(ui.ctx(), true);
+        }
         if attach {
             let mut offered: Vec<&str> = worksheet::EXTENSIONS.iter().chain(worksheet::IPHONE_PHOTOS).copied().collect();
             offered.dedup();
@@ -4356,8 +4542,21 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             request_destination(ui.ctx(), Destination::Import);
             return;
         }
-        let go = (press || send_key) && missing.is_none() && !working;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if (press || send_key) && reading_library { st.test_go_when_ready = true; }
+            else if action != ComposeAction::Test || working || edited || (missing.is_some() && missing != Some(LIBRARY_WAIT)) {
+                st.test_go_when_ready = false;
+            }
+        }
+        // A failure belongs to the words that caused it: new words, a clean slate.
+        if edited && action == ComposeAction::Test { st.error = None; }
+        let queued = st.test_go_when_ready && missing.is_none();
+        if queued { st.test_go_when_ready = false; }
+        let go = (press || send_key || queued) && missing.is_none() && !working
+            && (action != ComposeAction::Test || test_missing(st).is_none());
         if go && action != ComposeAction::Write {
+            let count = compose_count(st);
             let _ = crate::store::save_json(FORM, &st.form);
             match action {
                 ComposeAction::Read => {
@@ -4396,59 +4595,10 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
             }
             return;
         }
-        // A set is planned from the box (or a book): its course level applies to every question in
-        // it; Topic and More options shape one question, so they show for one question only.
-        let set_action = action != ComposeAction::Write;
         // A test is set up in its own settings above: its book already says the course.
-        if action == ComposeAction::Test {
-            error_box(ui, st);
-            return;
-        }
-        let f = &mut st.form;
+        if action == ComposeAction::Test { return; }
 
-        // Course and Topic side by side: two choices that narrow the same thing.
-        let pair_w = ((ui.available_width() - 16.0) / 2.0).clamp(140.0, 320.0);
-        ui.horizontal_wrapped(|ui| {
-            let spacing = ui.spacing().item_spacing.x;
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.x = spacing;
-                // A level, not the MyOpenMath course picked in step 3.
-                field_label(ui, "Course level");
-                let names: Vec<&str> = COURSES.iter().map(|c| c.0).collect();
-                // Two pathways in one list: each under its own heading, so a teacher scans only theirs.
-                // (Indexes into the full list, after "Let the AI choose".)
-                let integrated = names.iter().position(|n| n.starts_with("Integrated")).map(|i| i + 1);
-                let traditional = names.iter().position(|n| !n.starts_with("Integrated")).map(|i| i + 1);
-                let heads: Vec<(usize, &str)> = integrated.map(|i| (i, "Integrated Math"))
-                    .into_iter().chain(traditional.map(|i| (i, "Traditional courses"))).collect();
-                let mut all = vec![AI_CHOOSES];
-                all.extend_from_slice(&names);
-                let mut k = f.course.map(|i| i + 1).unwrap_or(0);
-                if dropdown_grouped(ui, "mom_course", &all, &mut k, pair_w, &heads) {
-                    f.course = k.checked_sub(1);
-                    f.topic = Topic::Ai;
-                    f.fix();
-                }
-            });
-            // Without a course the Topic menu has nothing to list: it appears once a course is picked.
-            if f.course.is_none() || set_action { return; }
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.x = spacing;
-                field_label(ui, "Topic");
-                let mut topics: Vec<&str> = vec![AI_CHOOSES];
-                topics.extend_from_slice(f.topics());
-                topics.push("Use my description or picture");
-                let other = topics.len() - 1;
-                let mut ti = match f.topic { Topic::Ai => 0, Topic::Listed(i) => i + 1, Topic::Typed => other };
-                if dropdown(ui, "mom_topic", &topics, &mut ti, pair_w) {
-                    f.topic = if ti == 0 { Topic::Ai } else if ti == other { Topic::Typed } else { Topic::Listed(ti - 1) };
-                }
-            });
-        });
-
-        if set_action {
+        if action != ComposeAction::Write {
             ui.add_space(8.0);
             if let Some(why) = missing {
                 if why == BOOK_HINT { crate::kit::gated_hint(ui, why); } else { crate::kit::gated_reason(ui, why); }
@@ -4515,27 +4665,48 @@ fn describe(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::A
         } else {
             error_box(ui, st);
         }
+    });
+}
 
-        ui.add_space(12.0);
-        let set = more_options_set(&st.form);
-        let more = if set == 0 { "More options".to_string() } else { format!("More options ({set} set)") };
-        // A 32 px row to press, not just its text.
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 32.0;
-            let reveal = egui::Id::new("mom_more_options_reveal");
-            let r = egui::CollapsingHeader::new(theme::strong(more).size(14.0)).id_salt("mom_more_options").show(ui, |ui| {
-                more_options(ui, st);
-            });
-            // Just opened: scroll so the heading sits at the top and what it holds fills the view
-            // below it (its controls sat under the fold), for as long as the opening takes.
-            let now = ui.input(|i| i.time);
-            if ui.ctx().data(|d| d.get_temp::<f64>(reveal)).is_some_and(|t| now - t < 0.5) {
-                r.header_response.scroll_to_me(Some(egui::Align::Min));
-                ui.ctx().request_repaint();
+fn compose_course_topic(ui: &mut Ui, f: &mut Form, set_action: bool) {
+    // Course and Topic side by side: two choices that narrow the same thing.
+    let pair_w = ((ui.available_width() - 16.0) / 2.0).clamp(140.0, 320.0);
+    ui.horizontal_wrapped(|ui| {
+        let spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            // A level, not the MyOpenMath course picked in step 3.
+            field_label(ui, "Course level");
+            let names: Vec<&str> = COURSES.iter().map(|c| c.0).collect();
+            // Two pathways in one list: each under its own heading, so a teacher scans only theirs.
+            // (Indexes into the full list, after "Let the AI choose".)
+            let integrated = names.iter().position(|n| n.starts_with("Integrated")).map(|i| i + 1);
+            let traditional = names.iter().position(|n| !n.starts_with("Integrated")).map(|i| i + 1);
+            let heads: Vec<(usize, &str)> = integrated.map(|i| (i, "Integrated Math"))
+                .into_iter().chain(traditional.map(|i| (i, "Traditional courses"))).collect();
+            let mut all = vec![AI_CHOOSES];
+            all.extend_from_slice(&names);
+            let mut k = f.course.map(|i| i + 1).unwrap_or(0);
+            if dropdown_grouped(ui, "mom_course", &all, &mut k, pair_w, &heads) {
+                f.course = k.checked_sub(1);
+                f.topic = Topic::Ai;
+                f.fix();
             }
-            if r.header_response.clicked() && r.openness < 0.5 {
-                let now = ui.input(|i| i.time);
-                ui.ctx().data_mut(|d| d.insert_temp(reveal, now));
+        });
+        // Without a course the Topic menu has nothing to list: it appears once a course is picked.
+        if f.course.is_none() || set_action { return; }
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            field_label(ui, "Topic");
+            let mut topics: Vec<&str> = vec![AI_CHOOSES];
+            topics.extend_from_slice(f.topics());
+            topics.push("Use my description or picture");
+            let other = topics.len() - 1;
+            let mut ti = match f.topic { Topic::Ai => 0, Topic::Listed(i) => i + 1, Topic::Typed => other };
+            if dropdown(ui, "mom_topic", &topics, &mut ti, pair_w) {
+                f.topic = if ti == 0 { Topic::Ai } else if ti == other { Topic::Typed } else { Topic::Listed(ti - 1) };
             }
         });
     });
@@ -4572,7 +4743,7 @@ impl ComposeAction {
             Self::Plan => format!("Plan {count} Questions"),
             Self::Read => if st.worksheet_files.len() == 1 { "Read It and Plan".into() } else { format!("Read {} Files and Plan", st.worksheet_files.len()) },
             Self::Book => "Find the Section".into(),
-            Self::Test => "Make the Draft Test".into(),
+            Self::Test => "Create Draft".into(),
             Self::Cpm => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(section) = crate::mom::ebook::cpm_section(&st.form.topic_text) { return format!("Plan From Section {section}"); }
@@ -4592,6 +4763,18 @@ fn book_brief_empty(st: &State) -> bool { st.ebook_brief.trim().is_empty() && st
 #[cfg(target_arch = "wasm32")]
 fn book_brief_empty(_st: &State) -> bool { true }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn test_course_book(st: &State) -> Option<&'static str> {
+    use crate::mom::{ebook, testrequest};
+    if let Some(book) = st.test_types.as_ref().and_then(|types| types.selected_default()).and_then(test_preset_book) {
+        return Some(book);
+    }
+    let book = st.ebook_books.as_ref()?.1.first()?;
+    let url = ebook::reader_url(&book.link)?;
+    (ebook::is_bookshelf(&url) && url.path().trim_end_matches('/') == "/introduction-to-stats")
+        .then_some(testrequest::INTRO_STATS)
+}
+
 fn compose_action(st: &State, count: usize) -> ComposeAction {
     if !st.worksheet_files.is_empty() { return ComposeAction::Read; }
     #[cfg(not(target_arch = "wasm32"))]
@@ -4599,7 +4782,7 @@ fn compose_action(st: &State, count: usize) -> ComposeAction {
         if st.compose_book { return ComposeAction::Book; }
         // "A group test for Integrated Math 1 chapter 5": the kind, book and chapter are asked for below.
         // Asked first, so "a test on sections 5.1 and 5.2" is not taken for one section's homework.
-        if crate::mom::testrequest::parse(&st.form.topic_text).is_some() { return ComposeAction::Test; }
+        if crate::mom::testrequest::parse_for_course(&st.form.topic_text, test_course_book(st)).is_some() { return ComposeAction::Test; }
         // A section by name plans a set when the teacher asks for homework or more than one; "one
         // question for section 3.1" stays one question.
         let text = &st.form.topic_text;
@@ -4617,7 +4800,9 @@ fn compose_action(st: &State, count: usize) -> ComposeAction {
 fn compose_count(st: &State) -> usize {
     // A test is about ten questions unless the teacher says otherwise.
     #[cfg(not(target_arch = "wasm32"))]
-    let usual = if crate::mom::testrequest::parse(&st.form.topic_text).is_some() && !st.compose_book { 10 } else { 1 };
+    let usual = if crate::mom::testrequest::parse_for_course(&st.form.topic_text, test_course_book(st)).is_some() && !st.compose_book {
+        st.test_default.as_ref().map_or(10, |preset| preset.count)
+    } else { 1 };
     #[cfg(target_arch = "wasm32")]
     let usual = 1;
     st.compose_count.or_else(|| requested_count(&st.form.topic_text)).unwrap_or(usual).clamp(1, 20)
@@ -4633,6 +4818,9 @@ fn requested_count(text: &str) -> Option<usize> {
     for (i, word) in words.iter().enumerate() {
         let Some(n) = number(word) else { continue };
         if !(2..=20).contains(&n) { continue; }
+        if i > 0 && matches!(words[i - 1].as_str(), "chapter" | "chap" | "ch" | "section" | "sections" | "lesson" | "lessons" | "math") {
+            continue;
+        }
         // The noun within three words after it ("5 practice questions", "8 more word problems").
         let noun = words[i + 1..].iter().take(4).any(|w| matches!(w.as_str(), "questions" | "problems" | "items" | "exercises"));
         let set = i >= 2 && words[i - 2] == "set" && words[i - 1] == "of";
@@ -4830,25 +5018,20 @@ fn find_book_section(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg
 #[cfg(target_arch = "wasm32")]
 fn test_missing(_st: &State) -> Option<&'static str> { None }
 
-/// What stops "Make the Draft": the lists under the box until each is filled, the read of the
+/// Why a chapter draft cannot start yet while the Library is still being read. Pressing the button then
+/// is remembered and starts the draft the moment the read ends, instead of being ignored.
+#[cfg(not(target_arch = "wasm32"))]
+const LIBRARY_WAIT: &str = "Checking the Library for reusable questions…";
+
+/// What stops "Create Draft": the lists under the box until each is filled, the read of the
 /// Library, and a chapter with every lesson unticked.
 #[cfg(not(target_arch = "wasm32"))]
 fn test_missing(st: &State) -> Option<&'static str> {
     let pick = &st.test_pick;
-    if pick.kind.is_none() || pick.book.is_none() || pick.chapter.is_none() {
-        let empty: Vec<&str> = [(pick.kind.is_none(), "kind of test"), (pick.book.is_none(), "book"), (pick.chapter.is_none(), "chapter")]
-            .into_iter().filter(|(none, _)| *none).map(|(_, name)| name).collect();
-        Some(match empty.as_slice() {
-            ["kind of test"] => "Choose the kind of test below, then press Make the Draft.",
-            ["book"] => "Choose the book below, then press Make the Draft.",
-            ["chapter"] => "Choose the chapter below, then press Make the Draft.",
-            ["kind of test", "book"] => "Choose the kind of test and the book below, then press Make the Draft.",
-            ["kind of test", "chapter"] => "Choose the kind of test and the chapter below, then press Make the Draft.",
-            ["book", "chapter"] => "Choose the book and the chapter below, then press Make the Draft.",
-            _ => "Choose the kind of test, the book and the chapter below, then press Make the Draft.",
-        })
-    }
-    else if test_available(st).is_none() { Some("Counting your saved questions for this chapter…") }
+    if pick.kind.is_none() { Some("Choose an assignment type in Draft setup.") }
+    else if pick.book.is_none() { Some("Choose a source ebook in Draft setup.") }
+    else if pick.chapter.is_none() { Some("Name a chapter in the prompt or choose one in Draft setup.") }
+    else if test_available(st).is_none() { Some(LIBRARY_WAIT) }
     else if st.test_pool.lock().is_ok_and(|pool| !pool.lessons.is_empty() && pool.lessons.iter().all(|lesson| st.test_off.contains(lesson))) {
         Some("Choose at least one section of the chapter to cover.")
     }
@@ -4898,7 +5081,8 @@ fn test_available(st: &State) -> Option<usize> {
 #[cfg(not(target_arch = "wasm32"))]
 fn test_saved_now(st: &State, count: usize) -> usize {
     let available = test_available(st).unwrap_or(0);
-    st.test_reuse.unwrap_or(available).min(count).min(available)
+    st.test_reuse.or_else(|| st.test_default.as_ref().map(|preset| preset.saved))
+        .unwrap_or(available).min(count).min(available)
 }
 
 /// Whether the plan on screen is a draft test set up from the Test settings.
@@ -4932,84 +5116,217 @@ fn ringed_dropdown(ui: &mut Ui, id: &str, labels: &[&str], at: &mut usize, width
     shown.inner
 }
 
-/// The one screen a typed test is set up on: kind, book, chapter and sections, how many questions
-/// and how many are saved, and the class, all filled from the sentence, with the button that makes
-/// the draft right under them. Returns true when that button is pressed.
 #[cfg(not(target_arch = "wasm32"))]
-fn test_strip(ui: &mut Ui, st: &mut State, count: usize, blocked: Option<&str>, working: bool) -> bool {
-    use crate::mom::testrequest::{self, Kind};
-    // Re-read the sentence when it changes. It moves only the fields whose words changed, so a list the
-    // teacher set stays when an unrelated word is typed, and a word taken out lets its list go.
-    st.test_pick.read_sentence(&st.form.topic_text);
-    refresh_test_pool(st, ui.ctx());
-    ui.add_space(6.0);
-    ui.label(theme::strong("Your test").size(16.0));
-    match blocked {
-        Some(reason) => { crate::kit::gated_hint(ui, reason); }
-        None => { ui.add(egui::Label::new(theme::muted("D.A.D filled in what it understood from your words. Change anything that is wrong.").size(12.5)).wrap()); }
+fn test_preset_book(preset: &crate::mom::testtypes::TestType) -> Option<&'static str> {
+    crate::mom::testrequest::BOOKS.iter().find(|(title, _)| Some(*title) == preset.book.as_deref()).map(|(title, _)| *title)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_overridden(st: &State) -> bool {
+    let pick = &st.test_pick;
+    pick.my.is_some() || pick.kind != pick.seen.kind || pick.book != pick.seen.book || pick.chapter != pick.seen.chapter
+        || st.compose_count.is_some() || st.test_reuse.is_some() || !st.test_off.is_empty()
+        || st.test_default.as_ref().map_or_else(|| st.test_draft != Default::default(), |preset| st.test_draft != *preset)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reset_test_overrides(st: &mut State, ctx: &egui::Context) {
+    st.test_pick = TestPick::default();
+    st.compose_count = None;
+    st.test_reuse = None;
+    st.test_off.clear();
+    st.test_draft = st.test_default.clone().unwrap_or_default();
+    prepare_test(st, ctx);
+    ctx.request_repaint();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_plan_summary(ui: &mut Ui, st: &State) {
+    use crate::mom::{testrequest, testtypes::points_text};
+    let pick = &st.test_pick;
+    let count = compose_count(st);
+    let preset = (!st.test_draft.name.is_empty()).then_some(st.test_draft.name.as_str());
+    ui.label(theme::strong(testrequest::title_for(pick.my.as_deref(), pick.kind, pick.chapter)));
+    let mut details = vec![format!("{count} {}", if count == 1 { "question" } else { "questions" })];
+    if let Some(book) = pick.book { details.insert(0, book.to_owned()); }
+    if pick.book.is_some() && pick.chapter.is_some() && test_available(st).is_none() {
+        // The read takes a moment: hold the place so the line does not grow in the middle.
+        details.push("Checking saved questions…".into());
     }
-    ui.add_space(4.0);
-    // The teacher's own test types follow the built-in kinds in the Test list.
-    if crate::share::presets_sync::take_pulled("test-types") { st.test_types = None; } // the account's copy just replaced the file
-    let mine = st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load).types.clone();
-    let mut applied = None;
-    egui::Grid::new("test_lists").num_columns(6).spacing([10.0, 8.0]).show(ui, |ui| {
-        let pick = &mut st.test_pick;
-        ui.label(theme::strong("Test"));
-        let own_at = Kind::ALL.len() + 1;
-        let kinds: Vec<&str> = std::iter::once("Choose").chain(Kind::ALL.iter().map(|kind| kind.label()))
-            .chain(mine.iter().map(|ty| ty.name.as_str())).collect();
-        let mut at = match &pick.my {
-            Some(name) => mine.iter().position(|ty| ty.name == *name).map_or(0, |i| own_at + i),
-            None => pick.kind.and_then(|kind| Kind::ALL.iter().position(|k| *k == kind)).map_or(0, |i| i + 1),
-        };
-        if ringed_dropdown(ui, "test_kind", &kinds, &mut at, 150.0, &if mine.is_empty() { vec![] } else { vec![(own_at, "My test types")] }) {
-            if at >= own_at { applied = mine.get(at - own_at).cloned(); }
-            else { pick.kind = at.checked_sub(1).map(|i| Kind::ALL[i]); pick.my = None; }
+    if pick.book.is_some() && pick.chapter.is_some() && test_available(st).is_some() {
+        let saved = test_saved_now(st, count);
+        if saved == 0 {
+            details.push("All new".into());
+        } else {
+            if saved < count { details.push(format!("At least {} new", count - saved)); }
+            details.push(format!("Up to {saved} reused"));
         }
-        ui.label(theme::strong("Book"));
-        let books: Vec<&str> = std::iter::once("Choose").chain(testrequest::BOOKS.iter().map(|(title, _)| *title)).collect();
-        let mut at = pick.book.and_then(|book| testrequest::BOOKS.iter().position(|(title, _)| *title == book)).map_or(0, |i| i + 1);
-        if ringed_dropdown(ui, "test_book", &books, &mut at, 190.0, &[]) { pick.book = at.checked_sub(1).map(|i| testrequest::BOOKS[i].0); }
-        ui.label(theme::strong("Chapter"));
-        // 1 to 14, and a higher chapter the sentence named as one more entry.
-        let mut numbers: Vec<u32> = (1..=14).collect();
-        if let Some(named) = pick.chapter.filter(|named| !numbers.contains(named)) { numbers.push(named); }
-        let chapters: Vec<String> = std::iter::once("Choose".to_owned()).chain(numbers.iter().map(u32::to_string)).collect();
-        let labels: Vec<&str> = chapters.iter().map(String::as_str).collect();
-        let mut at = pick.chapter.and_then(|named| numbers.iter().position(|n| *n == named)).map_or(0, |i| i + 1);
-        if ringed_dropdown(ui, "test_chapter", &labels, &mut at, 76.0, &[]) { pick.chapter = at.checked_sub(1).map(|i| numbers[i]); }
-    });
-    if let Some(ty) = applied {
-        st.test_pick.kind = ty.kind;
-        st.test_pick.my = Some(ty.name.clone());
-        if let Some(book) = &ty.book { st.test_pick.book = testrequest::BOOKS.iter().find(|(title, _)| title == book).map(|(title, _)| *title); }
-        st.compose_count = Some(ty.count);
-        st.test_reuse = Some(ty.saved);
-        if let Some((id, _)) = &ty.class { st.poster.use_class(*id); }
-        st.test_save_name.clone_from(&ty.name);
-        st.test_note = None;
-        st.test_draft = ty;
+        if let Ok(pool) = st.test_pool.lock() && !pool.lessons.is_empty() {
+            let selected = pool.lessons.iter().filter(|lesson| !st.test_off.contains(lesson)).count();
+            if selected == pool.lessons.len() {
+                details.push("All sections".into());
+            } else {
+                details.push(format!("{selected} of {} sections", pool.lessons.len()));
+            }
+        }
     }
-    test_sections_row(ui, st);
-    test_mix_row(ui, st, count);
-    test_class_row(ui, st);
-    // The one button, right under the choices, and what it leads to.
-    ui.add_space(4.0);
-    let mut pressed = false;
-    let label = match (st.test_pick.kind, st.test_pick.chapter) {
-        (Some(_), Some(_)) => format!("Make the Draft: {}", testrequest::title_for(st.test_pick.my.as_deref(), st.test_pick.kind, st.test_pick.chapter)),
-        _ => "Make the Draft".to_owned(),
-    };
-    ui.horizontal_wrapped(|ui| {
-        pressed = pageshell::primary_on(ui, &label, blocked.is_none() && !working).clicked();
-        let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
-        ui.label(theme::muted(format!("or {shortcut}")).size(11.5));
+    if let Some(points) = st.test_draft.points(count) { details.push(format!("{} planned", points_text(points.total))); }
+    ui.add(egui::Label::new(theme::text(details.join(" · ")).size(13.0)).wrap());
+    let class = st.test_draft.class.as_ref().map_or("Choose a class at transfer", |(_, name)| name.as_str());
+    let is_default = preset.is_some_and(|name| st.test_types.as_ref().and_then(|types| types.selected_default()).is_some_and(|d| d.name == name));
+    let destination = preset.map_or_else(|| class.to_owned(), |preset| {
+        if is_default { format!("Your default preset: {preset} · {class}") } else { format!("From your {preset} preset · {class}") }
     });
-    ui.add(egui::Label::new(theme::muted("You will see the questions to look over. Nothing goes to MyOpenMath until you add it.").size(12.5)).wrap());
-    let reuse = test_saved_now(st, count);
-    test_more_row(ui, st, count, reuse);
-    pressed
+    ui.add(egui::Label::new(theme::muted(destination).size(12.5)).wrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_test_types(st: &mut State) -> &mut crate::mom::testtypes::TestTypes {
+    if crate::share::presets_sync::take_pulled("test-types") { st.test_types = None; }
+    st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_ask<'a>(text: &str, course: Option<&'static str>, types: &'a crate::mom::testtypes::TestTypes)
+    -> Option<(crate::mom::testrequest::Ask, Option<&'a crate::mom::testtypes::TestType>)>
+{
+    use crate::mom::testrequest::{self, Kind};
+    let mut ask = testrequest::parse_for_course(text, course)?;
+    // A named test with no subtype can use a test default. Chapter-only prompts still use
+    // whichever assignment type the teacher saved, including Homework and Lab.
+    let default_test_kind = || types.selected_default().and_then(|preset| preset.kind)
+        .filter(|kind| matches!(kind, Kind::Individual | Kind::Group | Kind::Practice))
+        .unwrap_or(Kind::Individual);
+    // "Chapter 5 group", "Chapter 5 t": the half-typed word already says what is being asked for, so
+    // the draft shown (and made by a press now) is that one, not the default's.
+    let kind = testrequest::parse(text).map(|typed| typed.kind.unwrap_or_else(default_test_kind))
+        .or_else(|| testrequest::kind_being_typed(text))
+        .or_else(|| testrequest::test_word_being_typed(text).then(default_test_kind));
+    let preset = types.for_assignment(ask.book, kind);
+    ask.kind = kind.or(preset.and_then(|preset| preset.kind)).or(ask.kind);
+    Some((ask, preset))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_test(st: &mut State, ctx: &egui::Context) {
+    load_test_types(st);
+    let text = &st.form.topic_text;
+    let course = test_course_book(st);
+    let Some((ask, preset)) = st.test_types.as_ref().and_then(|types| test_ask(text, course, types)) else { return };
+    let preset = preset.cloned();
+    if st.test_default != preset {
+        st.test_pick = TestPick::default();
+        st.test_reuse = None;
+        st.compose_count = None;
+        st.test_draft = preset.clone().unwrap_or_default();
+        st.test_default = preset;
+    }
+    st.test_pick.read_ask(text, ask);
+    refresh_test_pool(st, ctx);
+}
+
+/// Content that opens down and fades in over 0.18 s when `on` turns true, so what is below slides
+/// to make room instead of jumping. Instant when motion is reduced; nothing is drawn while off.
+/// The height it opens to is the one it measured the last time it was shown.
+#[cfg(not(target_arch = "wasm32"))]
+fn reveal(ui: &mut Ui, id: egui::Id, on: bool, add: impl FnOnce(&mut Ui)) {
+    // Leaving is at once: the request has already changed, so nothing of the old view may linger
+    // under the new one (or keep reading a pick that no longer applies).
+    let secs = if pageshell::reduced_motion() || !on { 0.0 } else { 0.18 };
+    let t = pageshell::ease_out(ui.ctx().animate_bool_with_time(id, on, secs));
+    if !on { return; }
+    let measured = id.with("height");
+    if t >= 1.0 || secs == 0.0 {
+        let inner = ui.scope(add);
+        let h = inner.response.rect.height();
+        ui.data_mut(|d| d.insert_temp(measured, h));
+        return;
+    }
+    let full = ui.data(|d| d.get_temp::<f32>(measured)).unwrap_or(0.0);
+    let width = ui.available_width();
+    let (slot, _) = ui.allocate_exact_size(egui::vec2(width, full * t), egui::Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new()
+        .max_rect(egui::Rect::from_min_size(slot.min, egui::vec2(width, 4000.0)))
+        .layout(egui::Layout::top_down(egui::Align::LEFT)));
+    child.set_clip_rect(slot.intersect(ui.clip_rect()));
+    child.set_opacity(t);
+    add(&mut child);
+    // Re-measuring while it opens would let the height wobble as the content settles; the settled
+    // measure (taken once it is fully open) is the one to ease toward.
+    if full <= 0.0 {
+        let h = child.min_rect().height();
+        ui.data_mut(|d| d.insert_temp(measured, h));
+    }
+}
+
+/// Shows the draft action and exposes settings only while overriding this assignment.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_strip(ui: &mut Ui, st: &mut State, blocked: Option<&str>) {
+    use crate::mom::testrequest::{self, Kind};
+    let mine = load_test_types(st).types.clone();
+    ui.add_space(4.0);
+    test_plan_summary(ui, st);
+    let needs_setup = st.test_pick.kind.is_none() || st.test_pick.book.is_none() || st.test_pick.chapter.is_none();
+    let heading = if needs_setup { "Draft setup" } else if test_overridden(st) { "Draft setup · overrides applied" } else { "Draft setup · override for this draft" };
+    egui::CollapsingHeader::new(heading).id_salt(("test_overrides", st.compose_revision)).default_open(needs_setup).show(ui, |ui| {
+        let mut applied = None;
+        ui.horizontal_wrapped(|ui| {
+            let pick = &mut st.test_pick;
+            ui.vertical(|ui| {
+                ui.label(theme::strong("Assignment type"));
+                let own_at = Kind::ALL.len() + 1;
+                let kinds: Vec<&str> = std::iter::once("Choose").chain(Kind::ALL.iter().map(|kind| kind.label()))
+                    .chain(mine.iter().map(|ty| ty.name.as_str())).collect();
+                let mut at = match &pick.my {
+                    Some(name) => mine.iter().position(|ty| ty.name == *name).map_or(0, |i| own_at + i),
+                    None => pick.kind.and_then(|kind| Kind::ALL.iter().position(|k| *k == kind)).map_or(0, |i| i + 1),
+                };
+                if ringed_dropdown(ui, "test_kind", &kinds, &mut at, 190.0, &if mine.is_empty() { vec![] } else { vec![(own_at, "Saved presets")] }) {
+                    if at >= own_at { applied = mine.get(at - own_at).cloned(); }
+                    else { pick.kind = at.checked_sub(1).map(|i| Kind::ALL[i]); pick.my = None; }
+                }
+            });
+            ui.vertical(|ui| {
+                ui.label(theme::strong("Source ebook"));
+                let books: Vec<&str> = std::iter::once("Choose").chain(testrequest::BOOKS.iter().map(|(title, _)| *title)).collect();
+                let mut at = pick.book.and_then(|book| testrequest::BOOKS.iter().position(|(title, _)| *title == book)).map_or(0, |i| i + 1);
+                if ringed_dropdown(ui, "test_book", &books, &mut at, 190.0, &[]) { pick.book = at.checked_sub(1).map(|i| testrequest::BOOKS[i].0); }
+            });
+            ui.vertical(|ui| {
+                ui.label(theme::strong("Chapter"));
+                // 1 to 14, and a higher chapter the sentence named as one more entry.
+                let mut numbers: Vec<u32> = (1..=14).collect();
+                if let Some(named) = pick.chapter.filter(|named| !numbers.contains(named)) { numbers.push(named); }
+                let chapters: Vec<String> = std::iter::once("Choose".to_owned()).chain(numbers.iter().map(u32::to_string)).collect();
+                let labels: Vec<&str> = chapters.iter().map(String::as_str).collect();
+                let mut at = pick.chapter.and_then(|named| numbers.iter().position(|n| *n == named)).map_or(0, |i| i + 1);
+                if ringed_dropdown(ui, "test_chapter", &labels, &mut at, 76.0, &[]) { pick.chapter = at.checked_sub(1).map(|i| numbers[i]); }
+            });
+        });
+        if let Some(ty) = applied {
+            st.test_pick.kind = ty.kind.or(st.test_pick.seen.kind).or(st.test_pick.kind);
+            st.test_pick.my = Some(ty.name.clone());
+            if let Some(book) = &ty.book { st.test_pick.book = testrequest::BOOKS.iter().find(|(title, _)| title == book).map(|(title, _)| *title); }
+            st.compose_count = Some(ty.count);
+            st.test_reuse = Some(ty.saved);
+            st.test_draft = ty;
+        }
+        refresh_test_pool(st, ui.ctx());
+        let count = compose_count(st);
+        test_sections_row(ui, st);
+        test_mix_row(ui, st, count);
+        test_class_row(ui, st);
+        test_points_row(ui, &mut st.test_draft);
+        if test_overridden(st) && crate::kit::link(ui, "Reset draft overrides", false).clicked() {
+            reset_test_overrides(st, ui.ctx());
+        }
+    });
+    // The button lives in the box above; here is only why it is off, and what it leads to.
+    ui.add_space(4.0);
+    // The Library read lasts a moment and the button already waits for it: a line that comes and goes
+    // would push everything below it up and down.
+    if let Some(reason) = blocked.filter(|reason| *reason != LIBRARY_WAIT) { crate::kit::gated_hint(ui, reason); }
+    ui.add(egui::Label::new(theme::muted("You review the questions before anything goes to MyOpenMath.").size(12.5)).wrap());
 }
 
 /// The chapter's lessons, all covered unless the teacher unticks some.
@@ -5027,7 +5344,7 @@ fn test_sections_row(ui: &mut Ui, st: &mut State) {
     let on = lessons.len() - off;
     let head = if off == 0 { format!("Sections: all {} lessons", lessons.len()) } else { format!("Sections: {on} of {} lessons", lessons.len()) };
     egui::CollapsingHeader::new(theme::strong(head)).id_salt("test_sections").show(ui, |ui| {
-        ui.add(egui::Label::new(theme::muted("The test covers the ticked lessons.").size(12.5)).wrap());
+        if off > 0 && crate::kit::link(ui, "Select all sections", false).clicked() { st.test_off.clear(); }
         square_checks(ui);
         egui::ScrollArea::vertical().id_salt("test_sections_list").max_height(120.0).show(ui, |ui| {
             for lesson in &lessons {
@@ -5047,14 +5364,15 @@ fn test_mix_row(ui: &mut Ui, st: &mut State, count: usize) {
     let (book, chapter) = (st.test_pick.book, st.test_pick.chapter);
     let available = test_available(st).filter(|_| book.is_some() && chapter.is_some());
     let mut saved = test_saved_now(st, count.max(1));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add(egui::DragValue::new(&mut n).range(1..=crate::mom::testtypes::MAX_QUESTIONS).speed(0.1)).on_hover_text("How many questions the test has. Click to type a number.");
         ui.label("questions");
         if let Some(available) = available.filter(|available| *available > 0) {
-            ui.add_space(10.0);
-            ui.label("All new");
-            if track_slider(ui, &mut saved, n.min(available), 170.0).on_hover_text("Slide to take more questions from the ones you already have saved").changed() { st.test_reuse = Some(saved); }
-            ui.label(if n.min(available) == n { "All saved" } else { "Most saved" });
+            ui.horizontal(|ui| {
+                ui.label("Reuse");
+                if track_slider(ui, &mut saved, n.min(available), 130.0).on_hover_text("How many questions to reuse from your Library").changed() { st.test_reuse = Some(saved); }
+                ui.label(saved.min(n).to_string());
+            });
         }
     });
     if n != count { st.compose_count = Some(n); }
@@ -5082,7 +5400,7 @@ fn test_mix_row(ui: &mut Ui, st: &mut State, count: usize) {
 #[cfg(not(target_arch = "wasm32"))]
 fn test_class_row(ui: &mut Ui, st: &mut State) {
     let classes = st.poster.class_list();
-    let chosen = st.poster.class().or_else(|| st.test_draft.class.clone());
+    let chosen = st.test_draft.class.clone();
     if classes.is_empty() {
         match chosen {
             Some((_, name)) => { ui.label(theme::text(format!("Class: {name}"))); }
@@ -5095,10 +5413,7 @@ fn test_class_row(ui: &mut Ui, st: &mut State) {
         let names: Vec<&str> = std::iter::once("Choose when I add it").chain(classes.iter().map(|(_, name)| name.as_str())).collect();
         let mut at = chosen.and_then(|(id, _)| classes.iter().position(|(cid, _)| *cid == id)).map_or(0, |i| i + 1);
         if dropdown(ui, "test_class", &names, &mut at, 230.0) {
-            match at.checked_sub(1).and_then(|i| classes.get(i)) {
-                Some((id, _)) => st.poster.use_class(*id),
-                None => { st.poster.clear_class(); st.test_draft.class = None; }
-            }
+            st.test_draft.class = at.checked_sub(1).and_then(|i| classes.get(i)).cloned();
         }
     });
 }
@@ -5113,60 +5428,235 @@ fn points_field(ui: &mut Ui, value: &mut Option<f32>, hint: &str) -> bool {
     changed
 }
 
-/// What each question and the whole test are worth, and keeping these settings as the teacher's own
-/// test type. Both are optional, so they stay folded below the button.
 #[cfg(not(target_arch = "wasm32"))]
-fn test_more_row(ui: &mut Ui, st: &mut State, count: usize, reuse: usize) {
-    use crate::mom::testtypes::points_text;
-    let head = match st.test_draft.points(count) {
-        Some(points) => format!("More choices: {} each · {} in all", points_text(points.each), points_text(points.total)),
-        None => "More choices: points, and keeping these settings (optional)".to_owned(),
-    };
-    egui::CollapsingHeader::new(theme::muted(head).size(12.5)).id_salt("test_more").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Points for each question");
-            if points_field(ui, &mut st.test_draft.points_each, "What each question is worth. Leave it at none to keep MyOpenMath's own.") { st.test_draft.total_points = None; }
-            ui.label("or for the whole test");
-            if points_field(ui, &mut st.test_draft.total_points, "What the whole test is worth. Each question gets an equal share.") { st.test_draft.points_each = None; }
-        });
-        test_save_row(ui, st, count, reuse);
+fn test_points_row(ui: &mut Ui, preset: &mut crate::mom::testtypes::TestType) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Points per question");
+        if points_field(ui, &mut preset.points_each, "Leave blank to keep MyOpenMath’s default.") { preset.total_points = None; }
+        ui.label("or total points");
+        if points_field(ui, &mut preset.total_points, "Each question gets an equal share.") { preset.points_each = None; }
     });
 }
 
-/// Keeps what the strip shows as one of the teacher's own test types, or removes the one picked.
 #[cfg(not(target_arch = "wasm32"))]
-fn test_save_row(ui: &mut Ui, st: &mut State, count: usize, reuse: usize) {
-    use crate::mom::testtypes::TestType;
-    ui.add_space(6.0);
-    ui.label(theme::strong("Keep these settings as my own test type").size(13.0));
-    {
-        ui.horizontal_wrapped(|ui| {
-            field_label(ui, "Name");
-            ui.add(egui::TextEdit::singleline(&mut st.test_save_name).hint_text("Friday quiz").desired_width(200.0));
-            if ui.button("Save").on_hover_text("Keep the kind, book, number of questions, saved/new mix, points and class").clicked() {
-                let ty = TestType {
-                    name: st.test_save_name.clone(), kind: st.test_pick.kind, book: st.test_pick.book.map(str::to_owned),
-                    count, saved: reuse, points_each: st.test_draft.points_each, total_points: st.test_draft.total_points,
-                    class: st.poster.class().or_else(|| st.test_draft.class.clone()),
-                };
-                let types = st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load);
-                st.test_note = Some(match types.put(ty).and_then(|()| types.save()) {
-                    Ok(()) => { st.test_pick.my = Some(st.test_save_name.trim().to_owned()); format!("Saved “{}”. It is in the Test list now.", st.test_save_name.trim()) }
+struct PresetEditor {
+    original: Option<crate::mom::testtypes::TestType>,
+    draft: crate::mom::testtypes::TestType,
+    confirm_delete: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PresetEditor {
+    fn new(original: Option<&crate::mom::testtypes::TestType>) -> Self {
+        Self { original: original.cloned(), draft: original.cloned().unwrap_or_else(Self::blank), confirm_delete: false }
+    }
+
+    fn blank() -> crate::mom::testtypes::TestType {
+        use crate::mom::{testrequest::Kind, testtypes::TestType};
+        TestType { count: 10, kind: Some(Kind::Individual), ..Default::default() }
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.original.as_ref().map(|preset| preset.name.as_str())
+    }
+
+    fn changed(&self) -> bool {
+        self.original.as_ref().map_or_else(|| self.draft != Self::blank(), |original| self.draft != *original)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn assignment_presets(ui: &mut Ui) {
+    use crate::mom::{testrequest::{BOOKS, Kind}, testtypes::MAX_QUESTIONS};
+    ST.with(|state| {
+        let mut st = state.borrow_mut();
+        let mut presets = load_test_types(&mut st).clone();
+        let classes = st.poster.class_list();
+        let first_choice = || presets.selected_default().or_else(|| presets.types.first());
+        let mut editor = st.test_preset_edit.take().unwrap_or_else(|| PresetEditor::new(first_choice()));
+        let mut focus_name = false;
+        if editor.confirm_delete && editor.name().is_none_or(|name| presets.find(name).is_none()) {
+            editor.confirm_delete = false;
+        }
+        if !editor.changed() && !editor.confirm_delete && let Some(name) = editor.name() {
+            let stored = presets.find(name);
+            if stored != editor.original.as_ref() { editor = PresetEditor::new(stored.or_else(first_choice)); }
+        }
+        pageshell::card(ui, |ui| {
+            // The way back sits on the heading's row, so the page spends its height on the presets.
+            ui.horizontal(|ui| {
+                pageshell::heading(ui, "Assignment presets");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::kit::link(ui, "Back to Questions", false).clicked() {
+                        crate::screens::request_assignment_settings(ui.ctx(), false);
+                    }
+                });
+            });
+            let default = if editor.changed() || editor.confirm_delete {
+                "Save or discard your edits below to switch presets.".to_owned()
+            } else {
+                presets.selected_default().map_or_else(
+                    || "Choose a default to fill in missing details when you draft a chapter assignment.".to_owned(),
+                    |preset| format!("{} fills in details you leave out of a chapter assignment.", preset.name),
+                )
+            };
+            ui.add(egui::Label::new(theme::muted(default)).wrap());
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!editor.changed() && !editor.confirm_delete, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for preset in &presets.types {
+                        let is_default = Some(preset) == presets.selected_default();
+                        let label = if is_default { format!("{} · Default", preset.name) } else { preset.name.clone() };
+                        let book = preset.book.as_deref().unwrap_or("Ebook from prompt");
+                        let tip = format!("{book} · {} questions · Reuse up to {}", preset.count, preset.saved);
+                        if ui.selectable_label(editor.name() == Some(&preset.name), label).on_hover_text(tip).clicked() {
+                            editor = PresetEditor::new(Some(preset));
+                            st.test_note = None;
+                        }
+                    }
+                    if crate::kit::link(ui, "+ New preset", false).clicked() {
+                        editor = PresetEditor::new(None);
+                        focus_name = true;
+                        st.test_note = None;
+                    }
+                });
+            });
+        });
+        pageshell::card(ui, |ui| {
+            // An existing preset is named by its highlighted chip above; only a new one needs a heading.
+            if editor.name().is_none() { pageshell::heading(ui, "New preset"); }
+            let name_id = ui.make_persistent_id("preset_name");
+            let edit = &mut editor.draft;
+            // One aligned form: labels in a column, so the eye runs down the fields and Save stays in view.
+            egui::Grid::new("preset_form").num_columns(2).spacing([14.0, 8.0]).min_col_width(120.0).show(ui, |ui| {
+                ui.label("Name");
+                let name = ui.add(egui::TextEdit::singleline(&mut edit.name).id(name_id).hint_text("e.g. Friday quiz").desired_width(260.0).margin(egui::Margin::symmetric(8, 8)));
+                if focus_name { name.request_focus(); }
+                ui.end_row();
+                ui.label("Assignment type");
+                egui::ComboBox::from_id_salt("assignment_kind").width(260.0).selected_text(edit.kind.map_or("From prompt", Kind::label))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut edit.kind, None, "From prompt");
+                        for kind in Kind::ALL { ui.selectable_value(&mut edit.kind, Some(kind), kind.label()); }
+                    });
+                ui.end_row();
+                ui.label("Source ebook");
+                egui::ComboBox::from_id_salt("assignment_book").width(260.0).selected_text(edit.book.as_deref().unwrap_or("From prompt or saved book"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut edit.book, None, "From prompt or saved book");
+                        for (book, _) in BOOKS { ui.selectable_value(&mut edit.book, Some(book.to_owned()), book); }
+                    });
+                ui.end_row();
+                ui.label("Questions");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut edit.count).range(1..=MAX_QUESTIONS));
+                    edit.saved = edit.saved.min(edit.count);
+                    ui.label("Reuse up to");
+                    ui.add(egui::DragValue::new(&mut edit.saved).range(0..=edit.count));
+                    let mix = match edit.saved {
+                        0 => "All new".to_owned(),
+                        saved if saved == edit.count => "Fill with new questions as needed".to_owned(),
+                        saved => format!("At least {} new", edit.count - saved),
+                    };
+                    ui.label(theme::muted(mix));
+                });
+                ui.end_row();
+                ui.label("Points");
+                ui.vertical(|ui| {
+                    test_points_row(ui, edit);
+                    ui.add(egui::Label::new(theme::muted("A planning target. The MyOpenMath assessment sets the actual scoring.").size(12.0)).wrap());
+                });
+                ui.end_row();
+                ui.label("MyOpenMath class");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("assignment_class").width(260.0)
+                        .selected_text(edit.class.as_ref().map_or("Choose when transferring", |(_, name)| name))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut edit.class, None, "Choose when transferring");
+                            for class in &classes { ui.selectable_value(&mut edit.class, Some(class.clone()), &class.1); }
+                        });
+                });
+                ui.end_row();
+            });
+            if classes.is_empty() {
+                ui.label(theme::muted("Open a MyOpenMath class to load your class list.").size(12.0));
+            }
+            ui.separator();
+            let dirty = editor.changed();
+            if dirty { editor.confirm_delete = false; }
+            let saved = editor.name().and_then(|name| presets.find(name)).cloned();
+            let is_default = saved.is_some() && saved.as_ref() == presets.selected_default();
+            let mut after_save = None;
+            ui.horizontal_wrapped(|ui| {
+                if pageshell::primary_on(ui, "Save preset", dirty && !editor.draft.name.trim().is_empty() && !editor.confirm_delete).clicked() {
+                    let first = presets.types.is_empty();
+                    let result = if editor.original != saved {
+                        Err("This preset changed on another device. Discard edits to load the current version.".to_owned())
+                    } else {
+                        presets.save_edit(editor.name(), editor.draft.clone())
+                    };
+                    match result {
+                        Ok(()) => {
+                            let name = editor.draft.name.trim();
+                            if first { presets.set_default(Some(name)); }
+                            after_save = Some((PresetEditor::new(presets.find(name)), "Preset saved."));
+                        }
+                        Err(error) => st.test_note = Some(error),
+                    }
+                }
+                if dirty {
+                    if ui.button("Discard edits").clicked() {
+                        let previous = saved.as_ref().or_else(|| {
+                            if editor.original.is_none() { None } else { presets.selected_default().or_else(|| presets.types.first()) }
+                        });
+                        editor = PresetEditor::new(previous);
+                        st.test_note = None;
+                    }
+                    let why = if editor.draft.name.trim().is_empty() { "Name the preset to save it" } else { "Unsaved changes" };
+                    ui.label(theme::muted(why).size(12.5));
+                } else if let Some(preset) = saved.as_ref().filter(|_| !editor.confirm_delete) {
+                    let default_label = if is_default { "Clear default" } else { "Make default" };
+                    if ui.button(default_label).clicked() {
+                        presets.set_default((!is_default).then_some(preset.name.as_str()));
+                        after_save = Some((PresetEditor::new(Some(preset)), if is_default { "Default cleared." } else { "Default updated." }));
+                    }
+                    if ui.button("Duplicate").clicked() {
+                        editor = PresetEditor::new(None);
+                        editor.draft = preset.clone();
+                        editor.draft.name = format!("Copy of {}", preset.name);
+                        ui.memory_mut(|memory| memory.request_focus(name_id));
+                        st.test_note = None;
+                    }
+                    if ui.button("Delete preset").clicked() { editor.confirm_delete = true; }
+                    ui.label(theme::muted("No changes to save").size(12.5));
+                }
+            });
+            if editor.confirm_delete && let Some(preset) = saved.as_ref() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Delete “{}”?", preset.name));
+                    if ui.button("Delete").clicked() {
+                        presets.remove(&preset.name);
+                        let next = presets.selected_default().or_else(|| presets.types.first());
+                        after_save = Some((PresetEditor::new(next), "Preset deleted."));
+                    }
+                    if ui.button("Cancel").clicked() { editor.confirm_delete = false; }
+                });
+            }
+            if let Some((next, note)) = after_save {
+                st.test_note = Some(match presets.save() {
+                    Ok(()) => {
+                        st.test_types = Some(presets);
+                        editor = next;
+                        note.into()
+                    }
                     Err(error) => error,
                 });
             }
-            if let Some(name) = st.test_pick.my.clone() {
-                if ui.button("Delete").on_hover_text(format!("Remove “{name}” from the Test list")).clicked() {
-                    let types = st.test_types.get_or_insert_with(crate::mom::testtypes::TestTypes::load);
-                    types.remove(&name);
-                    st.test_note = Some(match types.save() { Ok(()) => format!("Removed “{name}”."), Err(error) => error });
-                    st.test_pick.my = None;
-                }
-            }
+            if let Some(note) = &st.test_note { ui.add(egui::Label::new(theme::muted(note)).wrap()); }
+            if let Some(note) = crate::share::presets_sync::note("test-types") { ui.label(theme::muted(note)); }
         });
-        if let Some(note) = &st.test_note { ui.add(egui::Label::new(theme::muted(note.as_str()).size(12.0)).wrap()); }
-    }
-    if let Some(note) = crate::share::presets_sync::note("test-types") { ui.add(egui::Label::new(theme::muted(note).size(12.0)).wrap()); }
+        st.test_preset_edit = Some(editor);
+    });
 }
 
 /// Plans a test from the chapter's saved questions: the same checklist a book section makes, with
@@ -5176,6 +5666,7 @@ fn plan_test(st: &mut State, ctx: &egui::Context, cfg: &crate::ai::AiCfg, count:
     use crate::mom::{ebook, testrequest};
     let TestPick { kind, book: Some(book), chapter: Some(chapter), .. } = st.test_pick.clone() else { return };
     let title = testrequest::title_for(st.test_pick.my.as_deref(), kind, Some(chapter));
+    if let Some((id, _)) = &st.test_draft.class { st.poster.use_class(*id); }
     let reuse_target = test_saved_now(st, count);
     let off = st.test_off.clone();
     let index = ebook::bank_index();
@@ -5532,6 +6023,12 @@ fn error_box(ui: &mut Ui, st: &State) {
     if let Some(e) = &st.error {
         ui.add_space(8.0);
         ui.add(egui::Label::new(RichText::new(form::plain_error(e)).color(theme::red()).size(14.0)).wrap());
+        // A signed-out AI is fixed in the Your AI card, on every screen that shows this message: one
+        // press opens it, on the message's own line above the technical details.
+        if form::plain_error(e) == form::AI_SIGNED_OUT && crate::kit::secondary(ui, "Change AI", 32.0).clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("mom_open_ai_card"), true));
+            ui.ctx().request_repaint();
+        }
         egui::CollapsingHeader::new(theme::muted("Show details").size(12.0)).id_salt("mom_err_details").show(ui, |ui| {
             ui.add(egui::Label::new(theme::muted(e).size(12.0)).wrap());
         });
@@ -5630,13 +6127,13 @@ fn writing(ui: &mut Ui, st: &State) -> bool {
     stop
 }
 
-fn try_it(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg) {
+fn try_it(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg, in_thread: bool) {
     if std::mem::take(&mut st.scroll_to_question) { ui.scroll_to_cursor(Some(egui::Align::Min)); }
     #[cfg(not(target_arch = "wasm32"))]
     let student_review_open = st.browser.surface() == Some(crate::mom::desktop_browser::Surface::Student);
     #[cfg(target_arch = "wasm32")]
     let student_review_open = false;
-    if !student_review_open && worksheet_navigation(ui, st) { return; }
+    if !in_thread && !student_review_open && worksheet_navigation(ui, st) { return; }
     let Some(c) = st.current.as_ref() else { st.step = Step::Describe; return };
     let working = busy(st);
     let src = c.q.emit();
@@ -5747,7 +6244,7 @@ fn try_it(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiC
             } else if stale {
                 ui.label(theme::muted("Preparing the student preview…"));
             } else if !working {
-                let reopen = pageshell::outline(ui, "Reopen student preview");
+                let reopen = pageshell::outline(ui, "Try it");
                 if std::mem::take(&mut st.focus_student_review) { reopen.request_focus(); }
                 if reopen.clicked() { open_sandbox(st, ctx, false); }
             }
@@ -5791,14 +6288,16 @@ fn try_it(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiC
                 ui.label(RichText::new(done).color(theme::green()));
                 if pageshell::primary(ui, next).clicked() { st.step = Step::Copy; }
             });
-        } else if !student_review_open {
-            ui.label(theme::strong("Happy with it?").size(15.0));
+        } else if !student_review_open || in_thread {
+            if !in_thread { ui.label(theme::strong("Happy with it?").size(15.0)); }
             ui.add_space(4.0);
             // One press approves: opening the student preview is the check (approve() refuses
             // without it), so a checkbox restating it was a second decision for the same thing.
-            if pageshell::primary_on(ui, "Looks Good", seen && !working).clicked() && seen && !working {
+            let label = if in_thread { "Approve question" } else { "Looks Good" };
+            if pageshell::primary_on(ui, label, seen && !working).clicked() && seen && !working {
                 if let Some(c) = st.current.as_mut() { c.preview_confirmed = true; }
                 approve(st);
+                if in_thread { st.step = Step::Try; }
             }
             if !seen { crate::kit::gated_hint(ui, "Review the student preview first."); }
         }
@@ -5806,9 +6305,9 @@ fn try_it(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiC
         error_box(ui, st);
 
     });
-    if st.step == Step::Try {
+    if st.step == Step::Try && !in_thread {
         ui.add_space(12.0);
-        question_follow_ups(ui, ctx, st, cfg);
+        question_follow_ups(ui, ctx, st, cfg, false);
         if st.current.as_ref().is_some_and(|current| current.passed != Some(false)) {
             ui.add_space(12.0);
             question_video(ui, ctx, st, cfg);
@@ -5907,20 +6406,27 @@ fn follow_up_context(current: &Current) -> String {
 fn focus_feedback(st: &mut State) {
     st.focus_question_feedback = true;
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        if let Some(current) = st.current.as_mut() { current.preview_dismissed = true; }
-        st.browser.close();
+    if st.browser.surface() == Some(crate::mom::desktop_browser::Surface::Student)
+        && st.browser.layout() == crate::mom::desktop_browser::Layout::Full {
+        st.browser.set_layout(crate::mom::desktop_browser::Layout::Split);
+        st.student_layout = st.browser.layout();
     }
 }
 
-fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg) {
+fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai::AiCfg, in_thread: bool) {
     let working = busy(st);
     let revising = st.job.lock().is_ok_and(|job| job.busy && job.what == "Revising");
     let Some(current) = st.current.as_mut() else { return };
     let problem = current.saved_id.as_ref().and_then(|id| st.library.questions.iter().find(|draft| &draft.id == id))
         .and_then(|draft| draft.worksheet_origin.as_ref()).map(|origin| origin.number);
-    let heading = problem.map_or_else(|| "Not quite right?".to_string(), |number| format!("Feedback for problem {number}"));
+    let heading = match (in_thread, problem) {
+        (true, Some(number)) => format!("Reply to question {number}"),
+        (true, None) => "Reply to this question".to_owned(),
+        (_, Some(number)) => format!("Feedback for problem {number}"),
+        _ => "Not quite right?".to_owned(),
+    };
     let mut send = None;
+    let mut stop = false;
     pageshell::card(ui, |ui| {
         control_edges(ui);
         // Heading, then the changes: short enough that the card's controls finish in view.
@@ -5960,7 +6466,7 @@ fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &c
             let has_screenshot = current.feedback_screenshot.is_some();
             #[cfg(target_arch = "wasm32")]
             let has_screenshot = false;
-            ui.horizontal_wrapped(|ui| {
+            if !in_thread { ui.horizontal_wrapped(|ui| {
                 for change in [Change::Easier, Change::Harder, Change::Numbers] { chip(ui, change, current); }
                 ui.add_space(8.0);
                 let can_send = !current.follow_up_draft.trim().is_empty() || has_screenshot;
@@ -5973,20 +6479,22 @@ fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &c
                     pageshell::unavailable(ui, "Rewrite It", 40.0, "Pick a change above, or type one below, first.");
                     false
                 };
-            });
+            }); }
             // A disabled button says what it waits for.
-            if current.follow_up_draft.trim().is_empty() && !has_screenshot {
+            if !in_thread && current.follow_up_draft.trim().is_empty() && !has_screenshot {
                 crate::kit::gated_hint(ui, "Pick a change above, or type one below, then press Rewrite It.");
             }
-            egui::CollapsingHeader::new(theme::muted("More changes").size(13.0)).id_salt("mom_more_changes").show(ui, |ui| {
+            if !in_thread { egui::CollapsingHeader::new(theme::muted("More changes").size(13.0)).id_salt("mom_more_changes").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for change in [Change::Story, Change::Wording, Change::Solution, Change::AddPart] { chip(ui, change, current); }
                 });
-            });
+            }); }
+            let hint = if in_thread { "What should D.A.D. change?".to_owned() } else {
+                format!("Or type a change, then press Rewrite It ({}). For example: “Keep the graph and add a second part.”",
+                    ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter)))
+            };
             let input = ui.add(egui::TextEdit::multiline(&mut current.follow_up_draft)
-                .desired_width(f32::INFINITY).desired_rows(2)
-                .hint_text(format!("Or type a change, then press Rewrite It ({}). For example: “Keep the graph and add a second part.”",
-                    ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter)))));
+                .desired_width(f32::INFINITY).desired_rows(2).hint_text(hint));
             input.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, !working, "Question follow-up"));
             if !working && std::mem::take(&mut st.focus_question_feedback) {
                 input.scroll_to_me(Some(egui::Align::Center));
@@ -5994,6 +6502,13 @@ fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &c
             }
             rewrite |= input.has_focus() && (!current.follow_up_draft.trim().is_empty() || has_screenshot)
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+            if in_thread {
+                let can_send = !current.follow_up_draft.trim().is_empty() || has_screenshot;
+                ui.horizontal_wrapped(|ui| {
+                    rewrite |= pageshell::primary_on(ui, "Send revision", can_send).clicked() && can_send;
+                    for change in [Change::Easier, Change::Harder, Change::Numbers] { chip(ui, change, current); }
+                });
+            }
             if rewrite {
                 let typed = std::mem::take(&mut current.follow_up_draft);
                 let message = if typed.trim().is_empty() {
@@ -6023,29 +6538,41 @@ fn question_follow_ups(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &c
                 send = Some((request, message, screenshot));
             }
         });
-        if !current.follow_ups.is_empty() {
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().id_salt("mom_follow_ups").max_height(165.0)
-                .stick_to_bottom(true).show(ui, |ui| {
-                    for message in &current.follow_ups {
-                        ui.label(theme::strong("You"));
-                        ui.add(egui::Label::new(message).wrap());
-                        ui.label(theme::muted("D.A.D. revised the question and the checker passed.").size(13.0));
-                        ui.add_space(6.0);
-                    }
-                });
-        }
+        if !in_thread { follow_up_history(ui, current); }
         if revising {
-            ui.horizontal(|ui| { ui.spinner(); ui.label("Revising and checking your question…"); });
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label("Revising and checking your question…");
+                if in_thread { stop = ui.button("Stop revision").clicked(); }
+            });
         } else if current.follow_up_failed {
             ui.add(egui::Label::new("Your change is back in the box: edit it or send it again.").wrap());
         }
 
     });
+    if stop {
+        current.follow_up_draft = std::mem::take(&mut current.follow_up_pending);
+        stop_job(st);
+        return;
+    }
     if let Some((request, message, image)) = send {
         let cfg = if image.is_some() { worksheet_ai(cfg) } else { cfg.clone() };
         write_question(st, ctx, &cfg, request, Some(message), None, image);
     }
+}
+
+fn follow_up_history(ui: &mut Ui, current: &Current) {
+    if current.follow_ups.is_empty() { return; }
+    ui.add_space(8.0);
+    egui::ScrollArea::vertical().id_salt("mom_follow_ups").max_height(165.0)
+        .stick_to_bottom(true).show(ui, |ui| {
+            for message in &current.follow_ups {
+                ui.label(theme::strong("You"));
+                ui.add(egui::Label::new(message).wrap());
+                ui.label(theme::muted("D.A.D. revised the question and the checker passed.").size(13.0));
+                ui.add_space(6.0);
+            }
+        });
 }
 
 fn show_worksheet_source(ui: &mut Ui, current: &Current) {
@@ -6074,18 +6601,22 @@ fn current_original(st: &State) -> Option<&worksheet::OriginalPage> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn browser_layout(ui: &mut Ui, layout: crate::mom::desktop_browser::Layout, mut draw: impl FnMut(&mut Ui, bool)) {
+fn browser_layout(ui: &mut Ui, layout: crate::mom::desktop_browser::Layout, student: bool, mut draw: impl FnMut(&mut Ui, bool)) {
     use crate::mom::desktop_browser::Layout;
     let bounds = ui.available_rect_before_wrap();
     match layout {
         Layout::Full => draw(ui, true),
         Layout::Floating => {
             draw(ui, false);
-            let size = egui::vec2((bounds.width() * 0.65).clamp(320.0, 620.0), (bounds.height() * 0.72).clamp(240.0, 500.0))
+            let height = if student { (bounds.height() * 0.52).clamp(230.0, 410.0) } else { (bounds.height() * 0.72).clamp(240.0, 500.0) };
+            let width = if student { (bounds.width() * 0.43).clamp(300.0, 560.0) } else { (bounds.width() * 0.65).clamp(320.0, 620.0) };
+            let size = egui::vec2(width, height)
                 .min((bounds.size() - egui::vec2(24.0, 65.0)).max(egui::vec2(1.0, 1.0)));
-            egui::Window::new("Embedded browser")
+            let position = if student { egui::pos2(bounds.right() - size.x - 18.0, bounds.top() + 54.0) }
+                else { bounds.right_bottom() - size - egui::vec2(18.0, 54.0) };
+            egui::Window::new(if student { "Student preview" } else { "Embedded browser" })
                 .id(egui::Id::new("dad_floating_browser"))
-                .default_pos(bounds.right_bottom() - size - egui::vec2(18.0, 54.0))
+                .default_pos(position)
                 .constrain_to(bounds)
                 .fixed_size(size)
                 .collapsible(false)
@@ -6132,7 +6663,7 @@ fn browser_layout_keeps_both_panes_visible_in_split_view() {
         };
         let mut panes = [None; 2];
         let mut output = egui::Context::default().run_ui(input, |ui| {
-            browser_layout(ui, Layout::Split, |pane, browser| panes[usize::from(browser)] = Some(pane.max_rect()));
+            browser_layout(ui, Layout::Split, false, |pane, browser| panes[usize::from(browser)] = Some(pane.max_rect()));
         });
         output.textures_delta.clear();
         let [Some(workspace), Some(browser)] = panes else { panic!("both panes must be drawn") };
@@ -6488,7 +7019,7 @@ fn ebook_login_prompt(ctx: &egui::Context, st: &mut State) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn switch_student_draft(st: &mut State, ctx: &egui::Context, draft: Saved) {
-    let layout = if st.browser.surface() == Some(crate::mom::desktop_browser::Surface::Student) { st.browser.layout() } else { crate::mom::desktop_browser::Layout::Full };
+    let layout = st.student_layout;
     open_worksheet_draft(st, draft);
     st.student_url = None;
     st.student_text = None;
@@ -6500,8 +7031,9 @@ fn switch_student_draft(st: &mut State, ctx: &egui::Context, draft: Saved) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_browser::Surface) {
-    use crate::mom::desktop_browser::Surface;
+    use crate::mom::desktop_browser::{Layout, Surface};
     let student = surface == Surface::Student;
+    let floating_student = student && st.browser.layout() == Layout::Floating;
     let working = busy(st);
     if student && st.student_load_pending && !working && st.error.is_none() && st.preview_html.is_some() {
         open_sandbox(st, ui.ctx(), st.student_text_mode);
@@ -6526,13 +7058,14 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::T));
     ui.horizontal_wrapped(|ui| {
         let adding = !student && working && st.job.lock().map(|j| j.what == "MyOpenMath").unwrap_or(false);
-        let label = if student { "Back to review" } else if adding { "Stop adding" } else { "Back to transfer" };
+        let label = if student { "Close" } else if adding { "Stop adding" } else { "Back to transfer" };
         let r = pageshell::outline(ui, label);
         back = if adding { r.on_hover_text(STOP_ADDING_HOVER) } else { r }.clicked();
         // A real stop: the add pauses just before Save and checks this through the pause.
         if back && adding { crate::mom::poster::STOP_BEFORE_SAVE.store(true, std::sync::atomic::Ordering::SeqCst); }
-        ui.label(theme::serif(surface.title()).size(22.0));
+        if !floating_student { ui.label(theme::serif(surface.title()).size(22.0)); }
         browser_layout_buttons(ui, &mut st.browser);
+        if student { st.student_layout = st.browser.layout(); }
         if adding && crate::mom::desktop_browser::manual_sign_in()
             && pageshell::primary(ui, "Continue transfer").clicked()
         {
@@ -6554,7 +7087,7 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
             }
         }
     });
-    if student && let Some((position, drafts)) = worksheet_preview_drafts(st)
+    if student && !floating_student && let Some((position, drafts)) = worksheet_preview_drafts(st)
         && drafts.len() > 1
     {
         let selected = ui.horizontal_wrapped(|ui| {
@@ -6570,8 +7103,8 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
     }
     // Frame readiness changes this button's state. Give it its own row so a narrow
     // toolbar can't reflow and resize the browser when its first frame arrives.
-    if student && reviewed { ui.label(theme::strong("Approved")); }
-    let approved = student && !reviewed && st.current.as_ref().is_some_and(|current| current.passed == Some(true))
+    if student && !floating_student && reviewed { ui.label(theme::strong("Approved")); }
+    let approved = student && !floating_student && !reviewed && st.current.as_ref().is_some_and(|current| current.passed == Some(true))
         && pageshell::primary_on(ui, "Approve and continue", can_approve)
             .on_hover_text("Confirm that you checked the question in the student preview").clicked()
         && can_approve;
@@ -6592,6 +7125,7 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
             });
             if let Some(c) = st.current.as_mut() { c.preview_confirmed = true; }
             approve(st);
+            st.step = Step::Try;
             if let Some(next) = next {
                 switch_student_draft(st, ui.ctx(), next);
                 return;
@@ -6612,10 +7146,10 @@ fn browser_workspace(ui: &mut Ui, st: &mut State, surface: crate::mom::desktop_b
         ui.ctx().request_repaint();
         return;
     }
-    if let Some(c) = &st.current {
+    if !floating_student && let Some(c) = &st.current {
         ui.add(egui::Label::new(theme::text(&c.q.name)).wrap());
     }
-    if student {
+    if student && !floating_student {
         let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
         let guidance = if st.current.as_ref().is_some_and(|current| current.passed == Some(true)) {
             format!("Check the answer and any student help before approving. Esc to return. {shortcut} approves.")
@@ -6762,11 +7296,14 @@ fn open_sandbox(st: &mut State, ctx: &egui::Context, text_mode: bool) {
         st.student_text = None;
         st.student_url = None;
         st.log.clear();
-        // Kept when the preview is reopened; a first preview fills the workspace.
-        let layout = if st.browser.surface() == Some(Surface::Student) { st.browser.layout() } else { crate::mom::desktop_browser::Layout::Full };
+        let layout = st.student_layout;
         st.browser.close();
         st.browser.open(Surface::Student);
         st.browser.set_layout(layout);
+        if let Err(error) = st.browser.prepare_student(ctx) {
+            st.error = Some(error);
+            return;
+        }
         let (note, lib_note) = (st.note.take(), st.lib_note.take());
         let job = start(st, "Opening student preview");
         (st.note, st.lib_note) = (note, lib_note);
@@ -6883,6 +7420,11 @@ fn copy_step(ui: &mut Ui, ctx: &egui::Context, st: &mut State) {
         if cfg!(target_arch = "wasm32") {
             pageshell::heading(ui, "Transfer to MyOpenMath");
             ui.add_space(6.0);
+            #[cfg(target_arch = "wasm32")]
+            if option_env!("DAD_MOM_PILOT") == Some("1") {
+                myopenmath_pilot(ui, st);
+                ui.add_space(8.0);
+            }
             bookmark_transfer(ui, st);
             ui.add_space(8.0);
             egui::CollapsingHeader::new("Copy fields individually").id_salt("mom_copy_fields").show(ui, |ui| {
@@ -6945,6 +7487,27 @@ fn bookmark_transfer(ui: &mut Ui, st: &mut State) {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn myopenmath_pilot(ui: &mut Ui, st: &mut State) {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = window, js_name = openDadMomPilot)]
+        fn open_pilot(question: &str, name: &str, token: &str);
+    }
+
+    if pageshell::primary(ui, "Add to MyOpenMath").clicked() {
+        let Some(token) = crate::ai::account_token() else {
+            st.note = Some("Sign in to D.A.D. in Account, then return here to transfer.".into());
+            return;
+        };
+        if let Some(current) = &st.current {
+            open_pilot(&current.q.emit(), &current.q.name, &token);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn myopenmath_web_actions(ui: &mut Ui) {
     use wasm_bindgen::prelude::*;
 
@@ -7002,6 +7565,13 @@ fn open_saved(st: &mut State, saved: Saved) {
     st.add_elsewhere = false;
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if let Some(current) = &st.current && let Some(id) = &current.saved_id {
+            if current.follow_up_draft.trim().is_empty() {
+                st.review_replies.remove(id);
+            } else {
+                st.review_replies.insert(id.clone(), current.follow_up_draft.clone());
+            }
+        }
         st.poster.clear_result();
         if st.browser.surface() == Some(crate::mom::desktop_browser::Surface::Student) { st.browser.close(); }
     }
@@ -7022,6 +7592,10 @@ fn open_saved(st: &mut State, saved: Saved) {
         ..Default::default()
     });
     st.request = saved.request;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(current) = &mut st.current && let Some(id) = &current.saved_id {
+        current.follow_up_draft = st.review_replies.remove(id).unwrap_or_default();
+    }
     st.preview_html = None;
     st.error = None;
     st.note = None;
@@ -7938,18 +8512,6 @@ mod autoadd {
             self.courses.iter().map(|course| (course.id, course.name.clone())).collect()
         }
 
-        /// Lets the class be chosen when the test is added, as before one was picked.
-        pub(super) fn clear_class(&mut self) {
-            self.load();
-            if self.prefs.course.is_none() { return; }
-            self.prefs.course = None;
-            self.prefs.assessment = None;
-            self.assessments.clear();
-            self.assessments_error = None;
-            self.result = None;
-            let _ = crate::store::save_json(PREFS, &self.prefs);
-        }
-
         /// Chooses a class the way the transfer card's own list does.
         pub(super) fn use_class(&mut self, id: u64) {
             self.load();
@@ -7975,6 +8537,11 @@ mod autoadd {
 
         /// "Course · Assessment" by name, when D.A.D has read that course's assessments.
         /// The place last published to, by name (remembered across restarts).
+        pub(super) fn place_in_class(&self, class: Option<u64>) -> Option<String> {
+            self.prefs.place.as_ref().filter(|(id, _, _)| class.is_none_or(|class| *id == class))
+                .map(|(_, _, name)| name.clone())
+        }
+
         pub(super) fn last_place(&self) -> Option<String> {
             self.prefs.place.as_ref().map(|(_, _, name)| name.clone())
         }
@@ -8122,6 +8689,7 @@ mod autoadd {
     pub(super) fn start_add_batch(st: &mut State, ctx: &egui::Context, items: Vec<(String, MomQuestion)>) {
         st.poster.load();
         let Some((cid, aid, _)) = st.poster.prefs.place.clone() else { return };
+        if draft_test(st) && st.test_draft.class.as_ref().is_some_and(|(class, _)| *class != cid) { return; }
         if items.iter().any(|(id, _)| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric())) { return; }
         st.log.clear();
         st.poster.result = None;
@@ -8650,7 +9218,7 @@ pub(crate) fn settings_workspace(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
         });
         if let Some(layout) = layout {
             let mut draw = Some(draw);
-            browser_layout(ui, layout, |ui, browser| {
+            browser_layout(ui, layout, false, |ui, browser| {
                 if browser { settings_browser(ui); }
                 else if let Some(draw) = draw.take() { draw(ui); }
             });
@@ -8730,22 +9298,112 @@ mod compose_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_preset_fills_gaps_and_prompt_details_take_precedence() {
+        use super::{compose_count, test_ask, test_course_book, State};
+        use crate::mom::{testrequest::{Kind, INTRO_STATS}, testtypes::{TestType, TestTypes}};
+
+        let preset = TestType { name: "Friday".into(), kind: Some(Kind::Practice),
+            book: Some(INTRO_STATS.into()), count: 8, saved: 5, ..Default::default() };
+        let mut presets = TestTypes::default();
+        presets.put(preset.clone()).unwrap();
+        presets.set_default(Some("Friday"));
+        let mut st = State::default();
+        st.test_types = Some(presets);
+        st.test_default = Some(preset.clone());
+
+        st.form.topic_text = "Chapter 5".into();
+        let (ask, matched) = test_ask(&st.form.topic_text, test_course_book(&st), st.test_types.as_ref().unwrap()).unwrap();
+        assert_eq!((ask.kind, ask.book, ask.chapter), (Some(Kind::Practice), Some(INTRO_STATS), Some(5)));
+        assert_eq!(matched, Some(&preset));
+        assert_eq!(compose_count(&st), 8);
+
+        st.form.topic_text = "Make a group test for IM1 chapter 7 with 6 questions".into();
+        let (ask, matched) = test_ask(&st.form.topic_text, test_course_book(&st), st.test_types.as_ref().unwrap()).unwrap();
+        assert_eq!((ask.kind, ask.book, ask.chapter), (Some(Kind::Group), Some("Integrated Math 1"), Some(7)));
+        assert!(matched.is_none());
+        assert_eq!(compose_count(&st), 6);
+        assert_eq!(st.test_types.unwrap().selected_default(), Some(&preset));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_generic_test_uses_a_test_preset_with_a_homework_default() {
+        use super::test_ask;
+        use crate::mom::{testrequest::{Kind, INTRO_STATS}, testtypes::{TestType, TestTypes}};
+
+        let homework = TestType { name: "Stats Homework".into(), kind: Some(Kind::Homework), book: Some(INTRO_STATS.into()),
+            count: 10, ..Default::default() };
+        let test = TestType { name: "Stats Individual Test".into(), kind: Some(Kind::Individual), ..homework.clone() };
+        let mut presets = TestTypes::default();
+        presets.save_edit(None, homework.clone()).unwrap();
+        presets.save_edit(None, test.clone()).unwrap();
+        presets.set_default(Some(&homework.name));
+
+        let (ask, matched) = test_ask("Chapter 5 test", Some(INTRO_STATS), &presets).unwrap();
+        assert_eq!(ask.kind, Some(Kind::Individual));
+        assert_eq!(matched, Some(&test));
+        let (ask, matched) = test_ask("Chapter 5", Some(INTRO_STATS), &presets).unwrap();
+        assert_eq!(ask.kind, Some(Kind::Homework));
+        assert_eq!(matched, Some(&homework));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resetting_draft_overrides_keeps_the_prompt_and_saved_default() {
+        use super::{compose_count, prepare_test, reset_test_overrides, test_overridden, test_saved_now, State};
+        use crate::mom::{testrequest::{Kind, INTRO_STATS}, testtypes::{TestType, TestTypes}};
+
+        let preset = TestType { name: "Friday".into(), kind: Some(Kind::Practice), book: Some(INTRO_STATS.into()),
+            count: 10, saved: 2, points_each: Some(3.0), ..Default::default() };
+        let mut presets = TestTypes::default();
+        presets.save_edit(None, preset.clone()).unwrap();
+        presets.set_default(Some(&preset.name));
+        let mut st = State { test_types: Some(presets.clone()), ..Default::default() };
+        st.form.topic_text = "Chapter 5 practice test with 6 questions".into();
+        {
+            let mut pool = st.test_pool.lock().unwrap();
+            pool.key = format!("{INTRO_STATS}|5|0");
+            pool.ready = true;
+            pool.lessons = vec!["5.1".into()];
+            pool.lesson_sets = vec![pool.lessons.clone(), pool.lessons.clone()];
+        }
+        let ctx = egui::Context::default();
+        prepare_test(&mut st, &ctx);
+        assert!(!test_overridden(&st));
+        st.test_off.push("5.1".into());
+        st.compose_count = Some(4);
+        st.test_reuse = Some(1);
+        st.test_draft.points_each = Some(1.0);
+        assert!(test_overridden(&st));
+
+        reset_test_overrides(&mut st, &ctx);
+        assert!(!test_overridden(&st));
+        assert_eq!(st.form.topic_text, "Chapter 5 practice test with 6 questions");
+        assert_eq!(st.test_pick.chapter, Some(5));
+        assert_eq!(compose_count(&st), 6);
+        assert_eq!(test_saved_now(&st, 6), 2);
+        assert_eq!(st.test_draft, preset);
+        assert_eq!(st.test_types, Some(presets));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn the_sentence_moves_only_the_lists_whose_words_changed() {
         use super::TestPick;
         use crate::mom::testrequest::Kind;
         let mut pick = TestPick::default();
-        pick.read_sentence("group test for integrated math 1 chapter 5");
+        pick.read_sentence("group test for integrated math 1 chapter 5", None);
         assert_eq!((pick.kind, pick.book, pick.chapter), (Some(Kind::Group), Some("Integrated Math 1"), Some(5)));
         // The teacher moves the chapter by hand, then types an unrelated word: the hand pick stays.
         pick.chapter = Some(6);
-        pick.read_sentence("group test for integrated math 1 chapter 5 please");
+        pick.read_sentence("group test for integrated math 1 chapter 5 please", None);
         assert_eq!(pick.chapter, Some(6));
         // Changing the chapter's own words moves it; taking the book's words out lets the book go.
-        pick.read_sentence("group test chapter 7 please");
+        pick.read_sentence("group test chapter 7 please", None);
         assert_eq!((pick.chapter, pick.book, pick.kind), (Some(7), None, Some(Kind::Group)));
         // A list the sentence never named is left to the teacher.
         pick.book = Some("Applied Finite Math");
-        pick.read_sentence("group test chapter 7 thanks");
+        pick.read_sentence("group test chapter 7 thanks", None);
         assert_eq!(pick.book, Some("Applied Finite Math"));
     }
 
@@ -8774,6 +9432,29 @@ mod compose_tests {
         assert_eq!(route("5 questions on slope", 5, false), ComposeAction::Plan);
         assert_eq!(route("one question on slope", 1, false), ComposeAction::Write);
         assert_eq!(route("section 3.1.1", 1, false), ComposeAction::Write);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_chapter_alone_drafts_an_individual_test_for_the_first_saved_course() {
+        use super::{compose_action, compose_count, test_course_book, ComposeAction, State};
+        use crate::mom::{desktop_browser::EbookSpace, ebook::SavedBook, testrequest::Kind};
+        let mut st = State::default();
+        st.form.topic_text = "Chapter 4".into();
+        assert_eq!(compose_action(&st, 1), ComposeAction::Write);
+        st.ebook_books = Some((EbookSpace::Default, vec![SavedBook {
+            name: "Introduction to Statistics".into(),
+            link: "https://oerbookshelf.app/introduction-to-stats/".into(),
+        }]));
+        let course = test_course_book(&st);
+        assert_eq!(compose_count(&st), 10);
+        assert_eq!(compose_action(&st, 10), ComposeAction::Test);
+        st.test_pick.read_sentence(&st.form.topic_text, course);
+        assert_eq!((st.test_pick.kind, st.test_pick.book, st.test_pick.chapter), (Some(Kind::Individual), course, Some(4)));
+        st.form.topic_text = "Chapter 4.2".into();
+        assert_eq!(compose_action(&st, 1), ComposeAction::Write);
+        st.test_pick.read_sentence("group test for IM1 chapter 5", course);
+        assert_eq!((st.test_pick.kind, st.test_pick.book), (Some(Kind::Group), Some("Integrated Math 1")));
     }
 
     #[test]
