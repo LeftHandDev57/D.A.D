@@ -606,7 +606,7 @@ Scores: L0 7.2 / 7.0, L1 8.3 / 8.4, L2 8.6 / 8.5 (Opus / DeepSeek). Reports and 
 Now settled (keep):
 - Figures opens on math: "Math and computing" is the first tab and leads the All view.
 - Home, Grade, Banks, Exams and the bank importer have no breadcrumbs. Home's counts are one subtitle line with zeros left out, its three tiles are equal, and its filled tile comes first in both states.
-- Help & community has three buttons: Contact us, Known issues, Buy me a coffee. Report stays in the dock.
+- Help & community has three buttons: Contact us, Known issues, Support. Support opens a small panel with the Ko-fi QR code and a "Support on Ko-fi" link (ko-fi.com/shuff57). Report stays in the dock.
 - Shared fills the page width, with a "What sharing does" panel and a full-width legal strip.
 - The bank importer lists Canvas, Blackboard, Moodle, Kahoot, Quizlet and "Other quiz exports", and its button is "Convert with AI". Grade hides its checking keys until an exam exists.
 
