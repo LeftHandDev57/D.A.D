@@ -2080,11 +2080,10 @@ impl crate::App {
         });
     }
 
-    /// Coffee, the issue list, the report form and the contact page. The report opens a prefilled
+    /// Support (Ko-fi, `support`), the issue list, the report form and the contact page. The report opens a prefilled
     /// GitHub issue and Contact opens /contact/ in the browser; nothing is sent from the app itself.
-    fn draw_community(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn draw_community(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use crate::kit;
-        const COFFEE: &str = "https://www.buymeacoffee.com/shuff57";
         const ISSUES: &str = "https://github.com/shuff57/verSHion/issues";
         kit::card().inner_margin(Margin::same(18)).show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(0.0));
@@ -2094,7 +2093,7 @@ impl crate::App {
                 "Something wrong? Press Report in the dock, on any page, or contact us.",
             ));
             ui.add_space(10.0);
-            // What a teacher comes here for first (a question), the coffee last; the desktop
+            // What a teacher comes here for first (a question), Support last; the desktop
             // download only where it is news, in the browser. Reporting a problem is the dock's
             // Report item, on every page: a second button here opened the same dialog.
             ui.horizontal_wrapped(|ui| {
@@ -2108,11 +2107,11 @@ impl crate::App {
                 if cfg!(target_arch = "wasm32") && crate::pageshell::outline(ui, &format!("{}  Desktop app", egui_phosphor::regular::DOWNLOAD_SIMPLE)).clicked() {
                     crate::platform::open_url(DESKTOP_RELEASES);
                 }
-                if crate::pageshell::outline(ui, &format!("{}  Buy me a coffee", egui_phosphor::regular::COFFEE)).clicked() {
-                    crate::platform::open_url(COFFEE);
-                }
+                crate::support::button(ui);
             });
         });
+        // The Ko-fi panel Support opens, over the page.
+        crate::support::show(ctx);
         ui.add_space(12.0);
     }
 

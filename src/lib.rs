@@ -68,6 +68,7 @@ pub mod richtext;
 pub mod screens;
 pub mod share;
 pub mod store;
+pub mod support;
 pub mod theme;
 pub mod time;
 pub mod tidy;
