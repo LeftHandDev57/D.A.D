@@ -3310,7 +3310,7 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
                         if crate::kit::secondary(ui, "Stay Here", 32.0).clicked() { st.confirm_discard_plan = false; }
                     });
                 } else if crate::kit::quiet_link_h(ui, "Change test settings", 28.0).on_hover_text("Go back to the book, chapter, sections, mix and class. Your settings stay.").clicked() { st.confirm_discard_plan = true; }
-                ui.add(egui::Label::new(theme::muted("This is a draft. Untick or edit any line, then press Write These Questions at the bottom. D.A.D writes the new questions, you try each one, and then one button adds the test to MyOpenMath. Nothing goes there before that.").size(13.0)).wrap());
+                ui.add(egui::Label::new(theme::muted("This is a draft. Untick or edit any line, then press Write These Questions. D.A.D writes the new questions, you try each one, and then one button adds the test to MyOpenMath. Nothing goes there before that.").size(13.0)).wrap());
             } else {
                 ui.add(egui::Label::new(theme::muted("Untick any you don't want, or edit a line. Nothing is written yet.").size(13.0)).wrap());
             }
@@ -3318,6 +3318,11 @@ fn batch_view(ui: &mut Ui, ctx: &egui::Context, st: &mut State, cfg: &crate::ai:
             for note in &notes { ui.add(egui::Label::new(theme::muted(note).size(12.5)).wrap()); }
             #[cfg(not(target_arch = "wasm32"))]
             if draft_test { test_fill_row(ui, st); }
+            // The main button also sits up here, so a long checklist never hides it.
+            if draft_test {
+                ui.add_space(4.0);
+                write_selected |= pageshell::primary_on(ui, &format!("Write These Questions ({selected})"), selected > 0 && !working).clicked();
+            }
         } else if writing {
             let done = run_done.min(writing_total);
             pageshell::heading(ui, &if writing_total == 1 { "Writing 1 question".to_string() } else { format!("Writing {writing_total} questions") });
