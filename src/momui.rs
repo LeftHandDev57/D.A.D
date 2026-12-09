@@ -1851,7 +1851,7 @@ fn take(st: &mut State, outcome: Outcome) {
                     } else if available == 0 {
                         "You have no saved questions for this chapter yet, so every question is new.".to_owned()
                     } else {
-                        format!("None of your {available} saved questions matched closely enough, so every question is new. Press “Use a saved one” on a line to try one.")
+                        format!("No saved questions are in this draft yet, though you have {available} for this chapter. Press “Put in my saved ones” to add them, or “Use a saved one” on a line to pick one.")
                     });
                 } else if reused < reuse_target {
                     notes.push(format!("Found {reused} suitable saved questions of the {reuse_target} requested. The remaining slots are proposed as new questions."));
