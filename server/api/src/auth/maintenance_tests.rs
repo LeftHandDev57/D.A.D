@@ -140,3 +140,20 @@ fn demote_admin_never_removes_the_last_active_admin_and_ends_sessions() {
     assert_eq!(count(&c, "SELECT COUNT(*) FROM auth_audit WHERE action = 'demote_admin' AND prev_trust = 'admin' AND new_trust = 'teacher'"), 1);
     assert_eq!(demote_admin(&mut c, "b@x.org", "teacher", NOW).unwrap().unwrap().trust, "admin", "now b is the last one");
 }
+
+#[test]
+fn make_admin_accepts_an_account_that_signs_in_with_leftanddev_and_has_no_password_but_not_a_bare_one() {
+    let (mut c, _d) = open();
+    user(&c, "lhd", "lhd@x.org", "teacher", true, false, 1);
+    c.execute("INSERT INTO rauthy_identities (subject, user_id) VALUES ('sub', 'lhd')", []).unwrap();
+    user(&c, "bare", "bare@x.org", "teacher", true, false, 1);
+    user(&c, "unconfirmed", "unc@x.org", "teacher", false, false, 1);
+    c.execute("INSERT INTO rauthy_identities (subject, user_id) VALUES ('sub2', 'unconfirmed')", []).unwrap();
+    for e in ["bare@x.org", "unc@x.org"] {
+        make_admin(&mut c, e, "admin", &["teacher"], NOW).unwrap();
+    }
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM users WHERE trust = 'admin'"), 0, "no password and no confirmed LeftHandDev link: not eligible");
+    let o = make_admin(&mut c, "lhd@x.org", "admin", &["teacher"], NOW).unwrap().unwrap();
+    assert_eq!((o.trust.as_str(), o.suspended), ("admin", false));
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM auth_audit WHERE action = 'make_admin' AND target_id = 'lhd' AND actor_kind = 'bootstrap'"), 1);
+}

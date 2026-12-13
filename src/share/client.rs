@@ -139,6 +139,8 @@ pub struct Client {
     warming: std::sync::atomic::AtomicBool,
     /// The ad / link tag the page was opened with (`?src=`, web build only), sent with a sign-up and nowhere else.
     signup_source: Option<String>,
+    /// How people may sign in, as the server last said (`GET /auth/methods`); `None` until it answered.
+    methods: Mutex<Option<super::api::Methods>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -155,6 +157,12 @@ impl std::fmt::Debug for Client {
             .field("generation", &i.generation)
             .finish()
     }
+}
+
+/// What proves a deletion: the password, or a sudo token from a fresh LeftHandDev sign-in.
+enum DeleteProof<'a> {
+    Password(&'a Secret),
+    Sudo(&'a Secret),
 }
 
 /// What a confirmation or reset told us.
@@ -257,6 +265,7 @@ impl Client {
             clock,
             inner: Mutex::new(Inner::default()),
             warming: std::sync::atomic::AtomicBool::new(false),
+            methods: Mutex::new(None),
             signup_source: None,
         };
         if mode == Mode::Native {
@@ -1021,6 +1030,42 @@ impl Client {
         self.take_tokens(&resp, Some(email), epoch, None)
     }
 
+    /// `GET /auth/methods`: how people may sign in right now. No session needed.
+    pub async fn methods(&self) -> Result<super::api::Methods, ApiError> {
+        let resp = self.call(Method::Get, "/auth/methods", None).await?;
+        super::api::Methods::parse(&resp.json()).ok_or_else(|| ApiError::BadReply("sign-in methods".into()))
+    }
+
+    /// Remembers what the server said about sign-in (the admin screen reads it to choose how to confirm).
+    pub fn set_methods(&self, m: super::api::Methods) {
+        *self.methods.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
+    }
+
+    /// Passwords are offered: true until the server said otherwise.
+    pub fn password_login(&self) -> bool {
+        self.methods.lock().unwrap_or_else(|p| p.into_inner()).is_none_or(|m| m.password)
+    }
+
+    /// `POST /auth/rauthy/link`: the signed-in person joins the LeftHandDev identity they just signed in with (a fresh
+    /// sign-in, [`super::rauthy::Prompt::Fresh`]) to this account. The password goes along: it is asked again.
+    pub async fn link_rauthy(&self, code: &str, verifier: &str, nonce: &str, password: &Secret) -> Result<(), ApiError> {
+        let account = self.account();
+        let body = json_body(json!({ "code": code, "verifier": verifier, "nonce": nonce, "password": password.expose() }));
+        self.authed_as(account.as_deref(), Method::Post, "/auth/rauthy/link", Some(body)).await?;
+        Ok(())
+    }
+
+    /// `POST /auth/rauthy/reauth`: a fresh LeftHandDev sign-in becomes the five-minute sudo token (`X-Sudo-Token`).
+    pub async fn reauth_rauthy(&self, code: &str, verifier: &str, nonce: &str) -> Result<Secret, ApiError> {
+        let account = self.account();
+        let body = json_body(json!({ "code": code, "verifier": verifier, "nonce": nonce }));
+        let resp = self.authed_as(account.as_deref(), Method::Post, "/auth/rauthy/reauth", Some(body)).await?;
+        match resp.json().get("sudo_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+            Some(t) => Ok(Secret::new(t.to_string())),
+            None => Err(ApiError::BadReply("no sudo token".into())),
+        }
+    }
+
     pub async fn sign_in_with_rauthy(&self, code: &str, verifier: &str, nonce: &str) -> Result<(), ApiError> {
         let epoch = self.lock().epoch;
         let response = self.call(Method::Post, "/auth/rauthy/complete",
@@ -1242,9 +1287,32 @@ impl Client {
     /// (critic 75 minor 2) Only the account signed in when it was asked is deleted, and only its session and device
     /// token here end: another account signed in while the request was on its way keeps its own.
     pub async fn delete_account(&self, password: &Secret) -> Result<(), ApiError> {
+        self.delete_with(DeleteProof::Password(password)).await
+    }
+
+    /// The same, proved by a sudo token (from [`Client::reauth_rauthy`]) instead of a password: the way an account
+    /// with no password deletes itself, and the only way once the server has passwords switched off.
+    pub async fn delete_account_confirmed(&self, sudo: &Secret) -> Result<(), ApiError> {
+        self.delete_with(DeleteProof::Sudo(sudo)).await
+    }
+
+    async fn delete_with(&self, proof: DeleteProof<'_>) -> Result<(), ApiError> {
         let account = self.account();
-        let body = json_body(json!({ "password": password.expose() }));
-        self.authed_as(account.as_deref(), Method::Delete, "/account", Some(body)).await?;
+        let body = match &proof {
+            DeleteProof::Password(p) => json_body(json!({ "password": p.expose() })),
+            DeleteProof::Sudo(_) => json_body(json!({})),
+        };
+        let build = || {
+            let mut r = self.request(Method::Delete, "/account", Some(body.clone()));
+            if let DeleteProof::Sudo(t) = &proof {
+                r.headers.push(("X-Sudo-Token".into(), (*t).clone()));
+            }
+            r
+        };
+        let resp = self.authed_raw_as(account.as_deref(), &build).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiError::from_response(&resp));
+        }
         let ok = match self.drop_session_if(&|i| i.account == account, true) {
             Some(ok) => ok,
             // It signed out here meanwhile (its saved sign-in went then): its device token is all that is left.

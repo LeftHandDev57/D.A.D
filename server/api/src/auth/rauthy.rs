@@ -1,15 +1,32 @@
 //! Exchange a D.A.D. PKCE authorization code at the configured Rauthy issuer.
 //! The browser never supplies email, account IDs, or Rauthy access tokens to this endpoint.
+//!
+//! Three routes use the exchange: `complete` (sign in), `link` (a signed-in person with a password joins their
+//! LeftHandDev identity to the account they already have) and `reauth` (a fresh LeftHandDev sign-in stands in for the
+//! password where a sudo token is needed). The network part sits behind `RauthyExchange`, so tests drive the real
+//! token checks (signature, issuer, audience, nonce, freshness) with a signed token and no network.
 use super::{
+    audit::{AuditFields, audit},
+    config::Action,
     crypto::{random_token, sha256, uuid_v4},
+    guard,
     http::{ClientInfo, HttpError},
-    session::{Ctx, token_response, user_agent},
+    password::verify_password,
+    device::issue_sudo,
+    session::{Ctx, Principal, read_password, require_origin_for_cookie, require_principal, token_response, user_agent},
 };
 use axum::{http::HeaderMap, response::Response};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 const ISSUER: &str = "https://login.lefthanddev.com/auth/v1";
+
+/// A LeftHandDev sign-in this recent counts as "the person is here now" (link and re-authentication).
+pub const MAX_AUTH_AGE_MS: i64 = 120_000;
+/// How far ahead of our clock the issuer's `auth_time` may be (clock skew between the two servers).
+pub const AUTH_TIME_SKEW_MS: i64 = 30_000;
 
 #[derive(Deserialize)]
 struct Tokens {
@@ -17,11 +34,133 @@ struct Tokens {
 }
 
 #[derive(Deserialize)]
-struct Identity {
-    sub: String,
-    email: String,
-    email_verified: bool,
-    nonce: String,
+pub struct Identity {
+    pub sub: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub nonce: String,
+    /// When the person last signed in at LeftHandDev (seconds). Rauthy 0.37.2 always emits it, but a missing claim is
+    /// never taken as fresh (`require_fresh`).
+    #[serde(default)]
+    pub auth_time: Option<i64>,
+}
+
+/// Fails closed: a missing `auth_time` is not fresh. Fresh means signed in at most `MAX_AUTH_AGE_MS` ago and not more
+/// than `AUTH_TIME_SKEW_MS` in our future.
+pub fn require_fresh(auth_time: Option<i64>, now_ms: i64) -> Result<(), HttpError> {
+    let stale = || HttpError::new(403, "fresh_sign_in_required");
+    let at_ms = auth_time.ok_or_else(stale)?.checked_mul(1000).ok_or_else(stale)?;
+    if at_ms < now_ms - MAX_AUTH_AGE_MS || at_ms > now_ms + AUTH_TIME_SKEW_MS {
+        return Err(stale());
+    }
+    Ok(())
+}
+
+pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// What the issuer returned for a code: the id_token and the keys to check it with. Unchecked.
+pub struct RawTokens {
+    pub id_token: String,
+    pub keys: jsonwebtoken::jwk::JwkSet,
+}
+
+/// The network half of the exchange. The real one talks to Rauthy; tests supply a signed token.
+pub trait RauthyExchange: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        client_id: &'a str,
+        redirect: &'a str,
+        code: &'a str,
+        verifier: &'a str,
+    ) -> BoxFut<'a, Result<RawTokens, HttpError>>;
+}
+
+pub struct HttpExchange;
+
+impl RauthyExchange for HttpExchange {
+    fn fetch<'a>(
+        &'a self,
+        client_id: &'a str,
+        redirect: &'a str,
+        code: &'a str,
+        verifier: &'a str,
+    ) -> BoxFut<'a, Result<RawTokens, HttpError>> {
+        Box::pin(async move {
+            let unavailable = || HttpError::new(502, "rauthy_unavailable");
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|_| unavailable())?;
+            let reply = http
+                .post(format!("{ISSUER}/oidc/token"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(
+                    serde_urlencoded::to_string([
+                        ("grant_type", "authorization_code"),
+                        ("client_id", client_id),
+                        ("redirect_uri", redirect),
+                        ("code", code),
+                        ("code_verifier", verifier),
+                    ])
+                    .map_err(|_| unavailable())?,
+                )
+                .send()
+                .await
+                .map_err(|_| unavailable())?;
+            if !reply.status().is_success() {
+                return Err(HttpError::new(401, "invalid_rauthy_code"));
+            }
+            let tokens: Tokens = reply.json().await.map_err(|_| unavailable())?;
+            let keys: jsonwebtoken::jwk::JwkSet = http
+                .get(format!("{ISSUER}/oidc/certs"))
+                .send()
+                .await
+                .map_err(|_| unavailable())?
+                .error_for_status()
+                .map_err(|_| unavailable())?
+                .json()
+                .await
+                .map_err(|_| unavailable())?;
+            Ok(RawTokens { id_token: tokens.id_token, keys })
+        })
+    }
+}
+
+struct Proof<'a> {
+    code: &'a str,
+    verifier: &'a str,
+    nonce: &'a str,
+}
+
+fn read_proof(body: &Map<String, Value>) -> Result<Proof<'_>, HttpError> {
+    let bad = || HttpError::new(400, "invalid_rauthy_code");
+    let code = body.get("code").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && s.len() <= 2048).ok_or_else(bad)?;
+    let verifier = body
+        .get("verifier")
+        .and_then(|v| v.as_str())
+        .filter(|s| (43..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b)))
+        .ok_or_else(bad)?;
+    let nonce = body.get("nonce").and_then(|v| v.as_str()).filter(|s| s.len() == 43).ok_or_else(bad)?;
+    Ok(Proof { code, verifier, nonce })
+}
+
+/// The OAuth client and redirect this caller's sign-in used.
+fn client_config(client: &ClientInfo) -> Result<(&'static str, &'static str), HttpError> {
+    match client.mode {
+        super::http::ClientMode::Web if client.origin.as_deref() == Some("http://127.0.0.1:8781") => {
+            Ok(("dad-web-dev", "http://127.0.0.1:8781/account/rauthy/index.html"))
+        }
+        super::http::ClientMode::Native => Ok(("dad-desktop-dev", "http://127.0.0.1:8796/auth/callback")),
+        _ => Err(HttpError::new(403, "origin_required")),
+    }
+}
+
+/// Redeems the code and checks the id_token (signature, issuer, audience, expiry, nonce).
+async fn exchange_identity(state: &super::router::AuthState, client: &ClientInfo, proof: &Proof<'_>) -> Result<Identity, HttpError> {
+    let (client_id, redirect) = client_config(client)?;
+    let raw = state.exchange.fetch(client_id, redirect, proof.code, proof.verifier).await?;
+    verified_identity(&raw.id_token, &raw.keys, client_id, proof.nonce)
 }
 
 pub async fn complete(
@@ -30,78 +169,15 @@ pub async fn complete(
     client: &ClientInfo,
     body: &[u8],
 ) -> Result<Response, HttpError> {
-    super::session::require_origin_for_cookie(client)?;
-    if std::env::var("DAD_RAUTHY_DEV").as_deref() != Ok("1") {
+    require_origin_for_cookie(client)?;
+    // One source of truth with `/auth/methods` and the password switch: `AuthConfig.lefthanddev`, read at start-up.
+    if !state.cfg.lefthanddev {
         return Err(HttpError::new(404, "not_found"));
     }
-    let (client_id, redirect) = match client.mode {
-        super::http::ClientMode::Web
-            if client.origin.as_deref() == Some("http://127.0.0.1:8781") =>
-        {
-            ("dad-web-dev", "http://127.0.0.1:8781/account/rauthy/index.html")
-        }
-        super::http::ClientMode::Native => {
-            ("dad-desktop-dev", "http://127.0.0.1:8796/auth/callback")
-        }
-        _ => return Err(HttpError::new(403, "origin_required")),
-    };
+    client_config(client)?;
     let body = super::http::parse_json(headers, body, super::http::MAX_BODY_BYTES)?;
-    let code = body
-        .get("code")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && s.len() <= 2048)
-        .ok_or(HttpError::new(400, "invalid_rauthy_code"))?;
-    let verifier = body
-        .get("verifier")
-        .and_then(|v| v.as_str())
-        .filter(|s| {
-            (43..=128).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-        })
-        .ok_or(HttpError::new(400, "invalid_rauthy_code"))?;
-    let nonce = body
-        .get("nonce")
-        .and_then(|v| v.as_str())
-        .filter(|s| s.len() == 43)
-        .ok_or(HttpError::new(400, "invalid_rauthy_code"))?;
-    let unavailable = || HttpError::new(502, "rauthy_unavailable");
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| unavailable())?;
-    let reply = http
-        .post(format!("{ISSUER}/oidc/token"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(
-            serde_urlencoded::to_string([
-                ("grant_type", "authorization_code"),
-                ("client_id", client_id),
-                ("redirect_uri", redirect),
-                ("code", code),
-                ("code_verifier", verifier),
-            ])
-            .map_err(|_| unavailable())?,
-        )
-        .send()
-        .await
-        .map_err(|_| unavailable())?;
-    if !reply.status().is_success() {
-        return Err(HttpError::new(401, "invalid_rauthy_code"));
-    }
-    let tokens: Tokens = reply.json().await.map_err(|_| unavailable())?;
-    let keys: jsonwebtoken::jwk::JwkSet = http
-        .get(format!("{ISSUER}/oidc/certs"))
-        .send()
-        .await
-        .map_err(|_| unavailable())?
-        .error_for_status()
-        .map_err(|_| unavailable())?
-        .json()
-        .await
-        .map_err(|_| unavailable())?;
-    let identity = verified_identity(&tokens.id_token, &keys, client_id, nonce)?;
+    let proof = read_proof(&body)?;
+    let identity = exchange_identity(state, client, &proof).await?;
     let ctx = Ctx {
         db: &state.db,
         cfg: &state.cfg,
@@ -141,6 +217,224 @@ fn verified_identity(
         return Err(invalid());
     }
     Ok(claims)
+}
+
+// ---- link ------------------------------------------------------------------------------------
+
+fn dberr(e: rusqlite::Error) -> HttpError {
+    tracing::error!("auth: database error: {e}");
+    HttpError::new(500, "server_error")
+}
+
+fn unavailable() -> HttpError {
+    HttpError::new(403, "rauthy_account_unavailable")
+}
+
+/// What the password check leaves for the commit: the account and the exact hash the person proved.
+struct LinkPre {
+    user_id: String,
+    pw_hash: String,
+}
+
+/// Before the exchange (blocking, never inside the async runtime: it hashes). The signed-in person must be an
+/// ordinary active account that can still be linked, and must re-enter their password. The attempt is charged to the
+/// same per-account limiter as re-authentication and never refunded: linking happens once.
+fn link_precheck(c: &Ctx, h: &HeaderMap, password: &str) -> Result<LinkPre, HttpError> {
+    let p = require_principal(c, h)?;
+    let ip = guard::client_ip(h)?;
+    let conn = || c.db.lock().unwrap_or_else(|e| e.into_inner());
+    guard::limit(&conn(), c.keys, Action::Reauth, &ip, Some(&format!("user:{}", p.user_id)), c.now)?;
+    let row: Option<(Option<String>, String, Option<i64>, bool)> = conn()
+        .query_row(
+            "SELECT pw_hash, trust, email_verified_at, EXISTS (SELECT 1 FROM rauthy_identities WHERE user_id = users.id)
+             FROM users WHERE id = ?1 AND deleted_at IS NULL AND suspended_at IS NULL",
+            [&p.user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(dberr)?;
+    let Some((Some(pw_hash), trust, Some(_), linked)) = row else { return Err(HttpError::new(403, "not_eligible")) };
+    // Never an administrator (their link is made by hand), and only the levels an applicant or teacher can have.
+    if !matches!(trust.as_str(), "pending" | "teacher") {
+        return Err(HttpError::new(403, "not_eligible"));
+    }
+    if linked {
+        return Err(HttpError::new(409, "already_linked"));
+    }
+    if !verify_password(&pw_hash, password) {
+        return Err(HttpError::new(401, "invalid_credentials"));
+    }
+    Ok(LinkPre { user_id: p.user_id, pw_hash })
+}
+
+/// After the exchange: every condition is decided again inside one transaction, so nothing that changed since the
+/// password check (a reset, a suspension, a promotion, a second link) can slip through.
+fn link_commit(c: &Ctx, pre: &LinkPre, identity: &Identity) -> Result<(), HttpError> {
+    if !identity.email_verified || identity.sub.is_empty() || identity.sub.len() > 256 {
+        return Err(HttpError::new(403, "rauthy_email_unverified"));
+    }
+    require_fresh(identity.auth_time, c.now)?;
+    let email = identity.email.trim().to_ascii_lowercase();
+    let mut conn = c.db.lock().unwrap_or_else(|e| e.into_inner());
+    let tx = conn.transaction().map_err(dberr)?;
+    let eligible: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM users WHERE id = ?1 AND pw_hash = ?2 AND email_verified_at IS NOT NULL AND trust IN ('pending','teacher')
+               AND deleted_at IS NULL AND suspended_at IS NULL",
+            params![pre.user_id, pre.pw_hash],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(dberr)?;
+    if eligible.is_none() {
+        return Err(HttpError::new(403, "not_eligible"));
+    }
+    let has_link: bool = tx
+        .query_row("SELECT EXISTS (SELECT 1 FROM rauthy_identities WHERE user_id = ?1)", [&pre.user_id], |r| r.get(0))
+        .map_err(dberr)?;
+    if has_link {
+        return Err(HttpError::new(409, "already_linked"));
+    }
+    // The subject is someone else's, or the LeftHandDev address belongs to a different D.A.D account: refused
+    // the same way, so neither answer says whose it is.
+    let subject_taken: bool = tx
+        .query_row("SELECT EXISTS (SELECT 1 FROM rauthy_identities WHERE subject = ?1)", [&identity.sub], |r| r.get(0))
+        .map_err(dberr)?;
+    let email_taken: bool = tx
+        .query_row("SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1 AND id <> ?2)", params![email, pre.user_id], |r| r.get(0))
+        .map_err(dberr)?;
+    if subject_taken || email_taken {
+        return Err(unavailable());
+    }
+    match tx.execute(
+        "INSERT INTO rauthy_identities (subject, user_id, linked_at, how) VALUES (?1, ?2, ?3, 'password')",
+        params![identity.sub, pre.user_id, c.now],
+    ) {
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => return Err(unavailable()),
+        Err(e) => return Err(dberr(e)),
+    }
+    let fields = AuditFields { action: "rauthy_link", target_id: Some(&pre.user_id), detail: Some(json!({ "how": "password" })), ..Default::default() };
+    audit(&tx, Some(&pre.user_id), "user", &fields, c.now, None, false, &uuid_v4()).map_err(dberr)?;
+    tx.commit().map_err(dberr)?;
+    tracing::info!(user = pre.user_id.as_str(), "auth: LeftHandDev identity linked");
+    Ok(())
+}
+
+/// `POST /auth/rauthy/link`: a signed-in person (Bearer) joins the LeftHandDev identity they just signed in with to
+/// their existing password account. For people whose LeftHandDev address is not their account address, so the
+/// sign-in by matching address cannot find them. Needs the password again, a LeftHandDev sign-in from the last two
+/// minutes, and passwords still being on (it is a password route).
+pub async fn link(state: &Arc<super::router::AuthState>, headers: &HeaderMap, client: &ClientInfo, body: &[u8]) -> Result<Response, HttpError> {
+    require_origin_for_cookie(client)?;
+    if !state.cfg.lefthanddev {
+        return Err(HttpError::new(404, "not_found"));
+    }
+    client_config(client)?;
+    let body = super::http::parse_json(headers, body, super::http::MAX_BODY_BYTES)?;
+    let proof = read_proof(&body)?;
+    let password = read_password(&body, "password")?;
+    let (st, h) = (state.clone(), headers.clone());
+    let pre = tokio::task::spawn_blocking(move || {
+        let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
+        link_precheck(&c, &h, &password)
+    })
+    .await
+    .map_err(|_| HttpError::new(500, "server_error"))??;
+    let identity = exchange_identity(state, client, &proof).await?;
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
+        link_commit(&c, &pre, &identity)
+    })
+    .await
+    .map_err(|_| HttpError::new(500, "server_error"))??;
+    Ok(super::http::json(200, &json!({ "ok": true, "linked": true }), &[]))
+}
+
+// ---- re-authentication -----------------------------------------------------------------------
+
+struct ReauthPre {
+    principal: Principal,
+    subject: String,
+    refund: guard::Refund,
+}
+
+/// Before the exchange: a signed-in person whose account is linked. The attempt is charged to the same limiter as the
+/// password re-entry and given back only on success (an active administrator re-authenticates every few minutes).
+fn reauth_precheck(c: &Ctx, h: &HeaderMap) -> Result<ReauthPre, HttpError> {
+    let principal = require_principal(c, h)?;
+    let ip = guard::client_ip(h)?;
+    let conn = || c.db.lock().unwrap_or_else(|e| e.into_inner());
+    let refund = guard::limit(&conn(), c.keys, Action::Reauth, &ip, Some(&format!("user:{}", principal.user_id)), c.now)?;
+    let subject: Option<String> = conn()
+        .query_row(
+            "SELECT i.subject FROM rauthy_identities i JOIN users u ON u.id = i.user_id
+             WHERE u.id = ?1 AND u.deleted_at IS NULL AND u.suspended_at IS NULL",
+            [&principal.user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(dberr)?;
+    let subject = subject.ok_or_else(|| HttpError::new(403, "not_linked"))?;
+    Ok(ReauthPre { principal, subject, refund })
+}
+
+/// After the exchange: the token must be for THIS account's linked subject and from a sign-in made just now; the
+/// session and the link are read again, so a logout or a re-link during the exchange cannot be used.
+fn reauth_finish(c: &Ctx, h: &HeaderMap, pre: &ReauthPre, identity: &Identity) -> Result<Response, HttpError> {
+    if identity.sub != pre.subject {
+        return Err(HttpError::new(403, "wrong_identity"));
+    }
+    require_fresh(identity.auth_time, c.now)?;
+    let still = require_principal(c, h)?;
+    if still != pre.principal {
+        return Err(HttpError::new(401, "unauthorized"));
+    }
+    let conn = c.db.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch: Option<i64> = conn
+        .query_row(
+            "SELECT u.device_epoch FROM users u JOIN rauthy_identities i ON i.user_id = u.id
+             WHERE u.id = ?1 AND i.subject = ?2 AND u.deleted_at IS NULL AND u.suspended_at IS NULL",
+            params![pre.principal.user_id, pre.subject],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(dberr)?;
+    let epoch = epoch.ok_or_else(|| HttpError::new(403, "not_linked"))?;
+    pre.refund.refund(&conn);
+    let (token, expires_in) = issue_sudo(c.keys, &pre.principal, epoch, c.now);
+    tracing::info!(user = pre.principal.user_id.as_str(), "auth: reauthenticated with LeftHandDev");
+    Ok(super::http::json(200, &json!({ "sudo_token": token, "expires_in": expires_in }), &[]))
+}
+
+/// `POST /auth/rauthy/reauth`: the sudo step for people who sign in with LeftHandDev. The app sends them through
+/// LeftHandDev with `prompt=login&max_age=0` and posts the code here. The id_token must be for the subject linked to
+/// this account and its `auth_time` at most 120 s old; then the usual 5-minute sudo token is issued (X-Sudo-Token),
+/// bound to this session and device epoch. Not a password route: it works with passwords off, and needs no known device.
+pub async fn reauth(state: &Arc<super::router::AuthState>, headers: &HeaderMap, client: &ClientInfo, body: &[u8]) -> Result<Response, HttpError> {
+    require_origin_for_cookie(client)?;
+    if !state.cfg.lefthanddev {
+        return Err(HttpError::new(404, "not_found"));
+    }
+    client_config(client)?;
+    let body = super::http::parse_json(headers, body, super::http::MAX_BODY_BYTES)?;
+    let proof = read_proof(&body)?;
+    let (st, h) = (state.clone(), headers.clone());
+    let pre = tokio::task::spawn_blocking(move || {
+        let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
+        reauth_precheck(&c, &h)
+    })
+    .await
+    .map_err(|_| HttpError::new(500, "server_error"))??;
+    let identity = exchange_identity(state, client, &proof).await?;
+    let (st, h) = (state.clone(), headers.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
+        reauth_finish(&c, &h, &pre, &identity)
+    })
+    .await
+    .map_err(|_| HttpError::new(500, "server_error"))?
 }
 
 fn issue(
@@ -194,6 +488,8 @@ fn issue(
             )
             .optional()
             .map_err(db_error)?;
+        // How the link came about, kept with it: 'email' (the verified address matched an account) or 'signup'.
+        let how = if existing.is_some() { "email" } else { "signup" };
         let account = match existing {
             Some(account) => account,
             None => {
@@ -232,8 +528,8 @@ fn issue(
             }
         };
         tx.execute(
-            "INSERT INTO rauthy_identities (subject,user_id) VALUES (?1,?2)",
-            params![identity.sub, account.0],
+            "INSERT INTO rauthy_identities (subject,user_id,linked_at,how) VALUES (?1,?2,?3,?4)",
+            params![identity.sub, account.0, c.now, how],
         )
         .map_err(db_error)?;
         account
@@ -288,6 +584,7 @@ mod tests {
             email: email.into(),
             email_verified: verified,
             nonce: "fixture".into(),
+            auth_time: None,
         };
 
         assert!(
@@ -386,6 +683,7 @@ mod tests {
                 email: email.into(),
                 email_verified: verified,
                 nonce: "fixture".into(),
+            auth_time: None,
             };
             issue(&ctx, &HeaderMap::new(), &client, identity)
                 .map(|_| ())
@@ -434,6 +732,72 @@ mod tests {
         assert_eq!(f.count("SELECT COUNT(*) FROM approval_requests"), 1);
         assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities"), 1);
         assert_eq!(f.count("SELECT COUNT(*) FROM sessions"), 2);
+    }
+
+    /// Deleting an account frees its LeftHandDev subject: the same person can sign in again later and get a NEW account.
+    /// Before this, the `rauthy_identities` row outlived the account, and the subject was refused for ever (the link
+    /// points at a deleted row, which `issue` treats as unavailable).
+    #[test]
+    fn deleting_a_linked_account_frees_its_leftanddev_subject_for_a_fresh_account() {
+        use super::super::password::{Argon2Params, hash_password};
+        const FAST: Argon2Params = Argon2Params { m: 8, t: 1, p: 1 };
+        const PW: &str = "violet-harbor-tractor";
+        let phc = hash_password(PW, FAST).unwrap().phc;
+        let mut f = Fixture::new(&format!(
+            "INSERT INTO users (id,email,pw_hash,pw_params,trust,created_at,email_verified_at)
+             VALUES ('teacher-id','teacher@example.test','{phc}','{{}}','teacher',1,1);"
+        ));
+        f.cfg.argon2 = FAST;
+        // The password account is linked by its verified address.
+        assert!(f.sign_in("sub-1", "teacher@example.test", true));
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities WHERE subject='sub-1' AND user_id='teacher-id'"), 1);
+        let ctx = Ctx { db: &f.db, cfg: &f.cfg, keys: &f.keys, now: 5000 };
+        let client = ClientInfo { mode: super::super::http::ClientMode::Native, origin: None };
+        let access = {
+            let response = issue(&ctx, &HeaderMap::new(), &client, Identity { sub: "sub-1".into(), email: "teacher@example.test".into(), email_verified: true, nonce: "fixture".into(), auth_time: None }).unwrap();
+            let body = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async { axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap() });
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["access_token"].as_str().unwrap().to_string()
+        };
+        let mut headers = HeaderMap::new();
+        headers.append(axum::http::HeaderName::from_static("x-forwarded-for"), axum::http::HeaderValue::from_static("10.0.0.1"));
+        headers.append(axum::http::HeaderName::from_static("authorization"), axum::http::HeaderValue::from_str(&format!("Bearer {access}")).unwrap());
+        let body = serde_json::json!({ "password": PW });
+        let gone = super::super::account::delete_account(&ctx, &headers, &client, body.as_object().unwrap(), &|_, _, _| Ok(()), &mut super::super::mail::Outbox::new()).unwrap();
+        assert_eq!(gone.status(), 204);
+
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities"), 0, "the link goes with the account");
+        // The same LeftHandDev identity starts over: a new pending account, not 'rauthy_account_unavailable'.
+        assert!(f.sign_in("sub-1", "teacher@example.test", true), "the subject is free again");
+        assert_eq!(f.count("SELECT COUNT(*) FROM users WHERE email='teacher@example.test' AND trust='pending' AND deleted_at IS NULL"), 1);
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities WHERE subject='sub-1' AND user_id <> 'teacher-id'"), 1);
+    }
+
+    #[test]
+    fn a_sign_in_link_records_how_and_when_it_was_made() {
+        let f = Fixture::new("INSERT INTO users (id,email,trust,created_at,email_verified_at) VALUES ('t-id','t@example.test','teacher',1,1);");
+        assert!(f.sign_in("by-email", "t@example.test", true));
+        assert!(f.sign_in("by-signup", "fresh@example.test", true));
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities WHERE subject='by-email' AND how='email' AND linked_at=5000"), 1);
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities WHERE subject='by-signup' AND how='signup' AND linked_at=5000"), 1);
+    }
+
+    /// The commit decides everything again inside its own transaction: a password that changed after it was
+    /// checked (a reset), or a promotion to admin, stops the link.
+    #[test]
+    fn the_link_commit_refuses_an_account_that_changed_since_the_password_was_checked() {
+        let f = Fixture::new("INSERT INTO users (id,email,pw_hash,trust,created_at,email_verified_at) VALUES ('t-id','t@example.test','hash-1','pending',1,1);");
+        let ctx = Ctx { db: &f.db, cfg: &f.cfg, keys: &f.keys, now: 5000 };
+        let identity = || Identity { sub: "s".into(), email: "n@example.test".into(), email_verified: true, nonce: "x".into(), auth_time: Some(5) };
+        let pre = |hash: &str| LinkPre { user_id: "t-id".into(), pw_hash: hash.into() };
+        assert_eq!(link_commit(&ctx, &pre("hash-0"), &identity()).unwrap_err().code, "not_eligible", "the password was reset meanwhile");
+        f.db.lock().unwrap().execute("UPDATE users SET trust='admin'", []).unwrap();
+        assert_eq!(link_commit(&ctx, &pre("hash-1"), &identity()).unwrap_err().code, "not_eligible", "promoted meanwhile");
+        f.db.lock().unwrap().execute("UPDATE users SET trust='pending', suspended_at=1", []).unwrap();
+        assert_eq!(link_commit(&ctx, &pre("hash-1"), &identity()).unwrap_err().code, "not_eligible", "suspended meanwhile");
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities"), 0);
+        f.db.lock().unwrap().execute("UPDATE users SET suspended_at=NULL", []).unwrap();
+        assert!(link_commit(&ctx, &pre("hash-1"), &identity()).is_ok());
+        assert_eq!(f.count("SELECT COUNT(*) FROM rauthy_identities WHERE how='password' AND linked_at=5000"), 1);
     }
 
     #[test]

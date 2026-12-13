@@ -43,6 +43,8 @@ pub struct AuthState {
     pub approval_digest: bool,
     /// The growth report's visit counts (Cloudflare Web Analytics, when configured).
     pub visits: admin_growth::Visits,
+    /// The network half of the LeftHandDev code exchange (tests replace it with a signed token).
+    pub exchange: Box<dyn super::rauthy::RauthyExchange>,
 }
 
 pub fn system_now() -> i64 {
@@ -66,6 +68,7 @@ impl AuthState {
             domain_labels: Box::new(staff_domains::labels),
             approval_digest: false,
             visits: admin_growth::Visits::none(),
+            exchange: Box::new(super::rauthy::HttpExchange),
         }
     }
 }
@@ -77,8 +80,11 @@ const POST: &str = "POST";
 fn methods_for(path: &str) -> Option<&'static [&'static str]> {
     let a = PATHS.admin;
     let p = PATHS;
-    let exact: [(&str, &'static [&'static str]); 15] = [
+    let exact: [(&str, &'static [&'static str]); 18] = [
         ("/auth/rauthy/complete", &[POST]),
+        ("/auth/rauthy/reauth", &[POST]),
+        ("/auth/rauthy/link", &[POST]),
+        ("/auth/methods", &[GET]),
         (p.signup, &[POST]),
         (p.login, &[POST]),
         (p.refresh, &[POST]),
@@ -112,6 +118,22 @@ fn methods_for(path: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// The routes that take, set or check a password, or mail a code that only a password holder can use. Everything else
+/// (refresh, logout, /me, export, reapply, /admin/*, /auth/rauthy/*) keeps working when passwords are switched off.
+fn is_password_route(path: &str) -> bool {
+    let p = PATHS;
+    [p.signup, p.login, p.verify, p.resend, p.forgot, p.reset, p.enrol, p.enrolment_code, p.reauth, "/auth/rauthy/link"].contains(&path)
+}
+
+/// 403 `password_login_disabled` for a password route while passwords are off (`VERSHION_PASSWORD_LOGIN=off`, or past
+/// `VERSHION_PASSWORD_LOGIN_UNTIL`).
+fn password_gate(cfg: &AuthConfig, now: i64, path: &str) -> Result<(), HttpError> {
+    if is_password_route(path) && !cfg.passwords_allowed(now) {
+        return Err(HttpError::new(403, "password_login_disabled"));
+    }
+    Ok(())
+}
+
 fn required(h: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, HttpError> {
     parse_json(h, bytes, MAX_BODY_BYTES)
 }
@@ -123,6 +145,8 @@ fn run(s: &AuthState, method: &str, path: &str, h: &HeaderMap, query: &HashMap<S
     let p = PATHS;
     let a = p.admin;
     let hook = &*s.standing;
+    // Before anything else: no rate-limit row, no hash, no mail for a route that is switched off.
+    password_gate(&s.cfg, c.now, path)?;
     match (method, path) {
         (POST, x) if x == p.signup => signup::signup(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.login => session::login(&c, h, client, &required(h, bytes)?),
@@ -138,6 +162,7 @@ fn run(s: &AuthState, method: &str, path: &str, h: &HeaderMap, query: &HashMap<S
         (POST, x) if x == p.resend => signup::resend(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.forgot => signup::forgot(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.reset => tokens::reset(&c, h, client, &required(h, bytes)?, out),
+        (GET, "/auth/methods") => Ok(json(200, &json!({ "password": c.cfg.passwords_allowed(c.now), "lefthanddev": c.cfg.lefthanddev }), &[])),
         (GET, x) if x == p.me => account::me(&c, h),
         ("DELETE", x) if x == p.account => account::delete_account(&c, h, client, &required(h, bytes)?, &*s.on_delete, out),
         (GET, x) if x == p.export => account::export(&c, h, &*s.export_extra),
@@ -240,6 +265,22 @@ async fn handle(State(s): State<Arc<AuthState>>, req: Request<Body>) -> Response
         };
         return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
     }
+    if path == "/auth/rauthy/link" && parts.method == Method::POST {
+        // Async like `complete` (it waits on LeftHandDev), so it is gated here, before anything else.
+        let result = match password_gate(&s.cfg, (s.clock)(), &path).and_then(|_| client_info(&parts.headers, &s.cfg.allowed_origins)) {
+            Ok(client) => super::rauthy::link(&s, &parts.headers, &client, &bytes).await,
+            Err(error) => Err(error),
+        };
+        return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
+    }
+    if path == "/auth/rauthy/reauth" && parts.method == Method::POST {
+        // Not a password route: it is how people who sign in with LeftHandDev take the sudo step, so it is never gated.
+        let result = match client_info(&parts.headers, &s.cfg.allowed_origins) {
+            Ok(client) => super::rauthy::reauth(&s, &parts.headers, &client, &bytes).await,
+            Err(error) => Err(error),
+        };
+        return with_headers(result.unwrap_or_else(|e| error_response(&e)), &cors);
+    }
     let query = query_of(&parts.uri);
     let headers = parts.headers;
     let st = s.clone();
@@ -263,7 +304,7 @@ fn query_of(uri: &Uri) -> HashMap<String, String> {
 pub fn router(state: Arc<AuthState>) -> Router {
     let a = PATHS.admin;
     let mut r = Router::new();
-    let mut paths: Vec<String> = ["/auth/rauthy/complete", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
+    let mut paths: Vec<String> = ["/auth/rauthy/complete", "/auth/rauthy/link", "/auth/rauthy/reauth", "/auth/methods", PATHS.signup, PATHS.login, PATHS.refresh, PATHS.logout, PATHS.verify, PATHS.resend, PATHS.forgot, PATHS.reset, PATHS.me, PATHS.account, PATHS.export, PATHS.enrol, PATHS.enrolment_code, PATHS.reauth, PATHS.reapply]
         .iter()
         .map(|s| s.to_string())
         .collect();

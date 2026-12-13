@@ -26,6 +26,8 @@ pub enum Flow {
     Delete,
     Status,
     Reapply,
+    /// Linking a password account to a LeftHandDev identity.
+    Link,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,7 +241,17 @@ fn http_message(flow: Flow, status: u16, code: &str, field: Option<&str>, reason
     let link_word = if flow == Flow::Enrol { "code" } else { "link" };
     match code {
         "rauthy_email_unverified" => "Verify your email in Rauthy before signing in to D.A.D.".into(),
+        "rauthy_account_unavailable" if flow == Flow::Link => {
+            "That LeftHandDev account can't be linked to this one: it is already used by another D.A.D. account, or its email belongs to one.".into()
+        }
         "rauthy_account_unavailable" => "This Rauthy identity could not be linked. Use the same verified email as your active D.A.D. account.".into(),
+        "fresh_sign_in_required" => "LeftHandDev did not confirm a sign-in just now. Start again and sign in when LeftHandDev asks.".into(),
+        "wrong_identity" => "That LeftHandDev sign-in is for a different account than the one linked here. Sign in with the account you linked.".into(),
+        "not_linked" => "This account is not linked to LeftHandDev yet.".into(),
+        "already_linked" => "This account is already linked to LeftHandDev.".into(),
+        "password_login_disabled" => "Passwords are switched off. Sign in with LeftHandDev.".into(),
+        "sudo_required" => "Confirm it is you with LeftHandDev first, then try again. The confirmation lasts five minutes.".into(),
+        "not_eligible" if flow == Flow::Link => "This account can't be linked from here. Administrator accounts are linked by hand.".into(),
         "invalid_rauthy_code" => "Rauthy could not confirm this sign-in. Start again from D.A.D.".into(),
         "rauthy_unavailable" => "The Rauthy sign-in server could not be reached. Try again.".into(),
         "invalid_credentials" => match flow {
@@ -248,6 +260,7 @@ fn http_message(flow: Flow, status: u16, code: &str, field: Option<&str>, reason
             Flow::SignIn => "Sign-in failed. Check the email address and password. If you signed up recently, finish with the link in the confirmation email first; if you forgot the password, reset it.".into(),
             Flow::Enrol => "That password is not right for the account this code was sent for.".into(),
             Flow::Delete => "That password is not right. Nothing was deleted.".into(),
+            Flow::Link => "That password is not right. Nothing was linked.".into(),
             _ => "That password is not right.".into(),
         },
         "rate_limited" => match flow {
@@ -404,6 +417,22 @@ pub struct Me {
     /// The server's trust level (`pending`, `teacher`, `admin`), as sent with `GET /me`. Only `admin`
     /// opens the approval queue; a teacher's own status is [`Status::Approved`] either way.
     pub trust: String,
+    /// A LeftHandDev identity is already linked to this account (`GET /me` says so).
+    pub linked: bool,
+}
+
+/// How people may sign in right now (`GET /auth/methods`, no session needed). The server decides at run time; the app
+/// asks instead of baking it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Methods {
+    pub password: bool,
+    pub lefthanddev: bool,
+}
+
+impl Methods {
+    pub fn parse(v: &Value) -> Option<Methods> {
+        Some(Methods { password: v.get("password")?.as_bool()?, lefthanddev: v.get("lefthanddev")?.as_bool()? })
+    }
 }
 
 impl Me {
@@ -444,6 +473,7 @@ impl Me {
             school: s(v.pointer("/profile/school")),
             status,
             trust: s(v.get("trust")),
+            linked: v.get("linked").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 }

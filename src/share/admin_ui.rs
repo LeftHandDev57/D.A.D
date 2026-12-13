@@ -45,6 +45,7 @@ enum Ask {
     Send,
     Cancel,
     Confirm,
+    ConfirmLhd,
     CancelConfirm,
 }
 
@@ -311,6 +312,7 @@ pub fn body(ui: &mut Ui, m: &mut AdminModel, session: Option<SharedSession>) {
         Some(Ask::Send) => m.decide(session.clone()),
         Some(Ask::Cancel) => m.cancel_decision(),
         Some(Ask::Confirm) => m.confirm_password(session.clone()),
+        Some(Ask::ConfirmLhd) => m.confirm_with_lhd(session.clone()),
         Some(Ask::CancelConfirm) => {
             m.password.clear();
             m.confirming = false;
@@ -657,6 +659,9 @@ fn gate_reason(d: &Decision) -> &'static str {
 /// own line above the field and the same waiting button and warning line as the decision form.
 /// Returns the block's rect.
 fn password_block(ui: &mut Ui, m: &mut AdminModel, ask: &mut Option<Ask>) -> egui::Rect {
+    if m.lhd_only {
+        return lhd_block(ui, ask);
+    }
     let top = ui.cursor().top();
     ui.separator();
     ui.add_space(8.0);
@@ -700,6 +705,29 @@ fn password_block(ui: &mut Ui, m: &mut AdminModel, ask: &mut Option<Ask>) -> egu
     }
     ui.add_space(6.0);
     ui.add(egui::Label::new(theme::muted("Used once over the secure connection and never stored; good for five minutes of changes.").size(12.0)).wrap());
+    egui::Rect::from_min_max(egui::pos2(row_left, top), egui::pos2(ui.max_rect().right(), ui.cursor().top()))
+}
+
+/// The same step when the server has passwords off: LeftHandDev asks the person to sign in again. One click opens it
+/// (a pop-up needs a click), and the waiting change goes through once it is confirmed.
+fn lhd_block(ui: &mut Ui, ask: &mut Option<Ask>) -> egui::Rect {
+    let top = ui.cursor().top();
+    ui.separator();
+    ui.add_space(8.0);
+    ui.label(theme::strong("Confirm it is you with LeftHandDev to send").size(13.5));
+    ui.add_space(6.0);
+    let row_left = ui.cursor().left();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if kit::primary_button_on(ui, "Confirm with LeftHandDev", true).clicked() {
+            *ask = Some(Ask::ConfirmLhd);
+        }
+        if kit::ghost_button(ui, "Close").on_hover_text("Close this box and keep the approval open").clicked() {
+            *ask = Some(Ask::CancelConfirm);
+        }
+    });
+    ui.add_space(6.0);
+    ui.add(egui::Label::new(theme::muted("LeftHandDev asks you to sign in again; good for five minutes of changes.").size(12.0)).wrap());
     egui::Rect::from_min_max(egui::pos2(row_left, top), egui::pos2(ui.max_rect().right(), ui.cursor().top()))
 }
 

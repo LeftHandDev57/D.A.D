@@ -61,7 +61,10 @@ impl PoolAuth for AuthBridge {
 impl PoolAdminGuard for AuthBridge {
     fn admin(&self, headers: &HeaderMap, write: bool) -> Result<String, PoolError> {
         let client = client_info(headers, &self.cfg.allowed_origins).map_err(pool_err)?;
-        guard_admin(&self.ctx(), headers, &client, write).map(|a| a.user_id).map_err(pool_err)
+        let c = self.ctx();
+        // With passwords off there is no known device, so even the routes that only read (`write == false` in the route
+        // table) need the sudo token, as the owner decided.
+        guard_admin(&c, headers, &client, write || !c.cfg.passwords_allowed(c.now)).map(|a| a.user_id).map_err(pool_err)
     }
 }
 

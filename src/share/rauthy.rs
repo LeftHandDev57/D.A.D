@@ -28,24 +28,60 @@ pub struct Login {
     nonce: String,
     #[cfg(not(target_arch = "wasm32"))]
     listener: std::net::TcpListener,
+    /// Tests only: a sign-in that "already happened", so no browser opens and no port is used.
+    #[cfg(test)]
+    canned: bool,
 }
 
-pub fn begin() -> Result<Login, ApiError> {
-    let state = random()?;
-    let verifier = random()?;
-    let nonce = random()?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+/// Tests only: a [`Login`] whose [`Login::finish`] hands back fixed values (the code is `canned-code`).
+#[cfg(test)]
+pub fn canned() -> Login {
+    Login {
+        state: "state".into(),
+        verifier: "v".repeat(43),
+        nonce: "n".repeat(43),
+        #[cfg(not(target_arch = "wasm32"))]
+        listener: std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        canned: true,
+    }
+}
+
+/// What the person is asked at LeftHandDev.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prompt {
+    /// An ordinary sign-in: an existing LeftHandDev session may answer it.
+    Normal,
+    /// "Prove it is you now": LeftHandDev asks for the credentials again (`prompt=login&max_age=0`), so the id_token's
+    /// `auth_time` is fresh. The server accepts nothing older than two minutes for linking an account or for the
+    /// five-minute step before a sensitive change.
+    Fresh,
+}
+
+/// The LeftHandDev address a sign-in is sent to. Pure, so a test can read what is asked.
+fn authorize_url(state: &str, nonce: &str, challenge: &str, prompt: Prompt) -> url::Url {
     let mut url = url::Url::parse("https://login.lefthanddev.com/auth/v1/oidc/authorize").unwrap();
     url.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
         ("client_id", CLIENT.0),
         ("redirect_uri", CLIENT.1),
         ("scope", "openid profile email"),
-        ("state", &state),
-        ("nonce", &nonce),
-        ("code_challenge", &challenge),
+        ("state", state),
+        ("nonce", nonce),
+        ("code_challenge", challenge),
         ("code_challenge_method", "S256"),
     ]);
+    if prompt == Prompt::Fresh {
+        url.query_pairs_mut().extend_pairs([("prompt", "login"), ("max_age", "0")]);
+    }
+    url
+}
+
+pub fn begin(prompt: Prompt) -> Result<Login, ApiError> {
+    let state = random()?;
+    let verifier = random()?;
+    let nonce = random()?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let url = authorize_url(&state, &nonce, &challenge, prompt);
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::{JsCast, JsValue};
@@ -87,6 +123,8 @@ pub fn begin() -> Result<Login, ApiError> {
         nonce,
         #[cfg(not(target_arch = "wasm32"))]
         listener,
+        #[cfg(test)]
+        canned: false,
     })
 }
 
@@ -110,6 +148,10 @@ fn code(query: &str, state: &str) -> Option<String> {
 
 impl Login {
     pub async fn finish(self) -> Result<(String, String, String), ApiError> {
+        #[cfg(test)]
+        if self.canned {
+            return Ok(("canned-code".into(), self.verifier, self.nonce));
+        }
         #[cfg(target_arch = "wasm32")]
         let authorization_code = {
             use wasm_bindgen::{JsCast, JsValue};
@@ -192,7 +234,24 @@ impl Login {
 
 #[cfg(test)]
 mod tests {
-    use super::code;
+    use super::{Prompt, authorize_url, code};
+
+    fn pairs(prompt: Prompt) -> Vec<(String, String)> {
+        authorize_url("st", "no", "ch", prompt).query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+    }
+
+    /// Linking an account and confirming it is you ask LeftHandDev to sign the person in again, so `auth_time` is fresh;
+    /// an ordinary sign-in does not.
+    #[test]
+    fn a_fresh_sign_in_asks_leftanddev_for_the_credentials_again_and_an_ordinary_one_does_not() {
+        let fresh = pairs(Prompt::Fresh);
+        assert!(fresh.contains(&("prompt".into(), "login".into())) && fresh.contains(&("max_age".into(), "0".into())), "{fresh:?}");
+        let normal = pairs(Prompt::Normal);
+        assert!(!normal.iter().any(|(k, _)| k == "prompt" || k == "max_age"), "{normal:?}");
+        for (k, v) in [("response_type", "code"), ("state", "st"), ("nonce", "no"), ("code_challenge", "ch"), ("code_challenge_method", "S256")] {
+            assert!(fresh.contains(&(k.into(), v.into())) && normal.contains(&(k.into(), v.into())), "{k}");
+        }
+    }
 
     #[test]
     fn callback_must_match_the_original_sign_in_state() {

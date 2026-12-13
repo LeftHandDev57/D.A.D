@@ -68,7 +68,7 @@ fn outcome(conn: &Connection, email: &str) -> rusqlite::Result<Option<Outcome>> 
 }
 
 /// Promotes one account to `admin_level`, or recovers a SUSPENDED admin (when every admin is suspended, this is the way
-/// back in). Eligible: confirmed address, a password set by the mailbox owner, not deleted, and either at one of
+/// back in). Eligible: confirmed address, a password set by the mailbox owner or a LeftHandDev link (an account made by a LeftHandDev sign-in has no password), not deleted, and either at one of
 /// `from_levels` and not suspended, or an admin who is suspended. Audited with actor 'bootstrap'. Running it twice
 /// changes nothing.
 pub fn make_admin(conn: &mut Connection, email: &str, admin_level: &str, from_levels: &[&str], now: i64) -> Result<Option<Outcome>, String> {
@@ -78,7 +78,8 @@ pub fn make_admin(conn: &mut Connection, email: &str, admin_level: &str, from_le
     }
     normalize_email(&email).map_err(|_| format!("refusing email: {email:?}"))?;
     let from = serde_json::to_string(from_levels).map_err(|e| e.to_string())?;
-    let eligible = "email = ?1 AND email_verified_at IS NOT NULL AND pw_hash IS NOT NULL AND deleted_at IS NULL
+    let eligible = "email = ?1 AND email_verified_at IS NOT NULL
+        AND (pw_hash IS NOT NULL OR EXISTS (SELECT 1 FROM rauthy_identities WHERE rauthy_identities.user_id = users.id)) AND deleted_at IS NULL
         AND ((trust IN (SELECT value FROM json_each(?3)) AND suspended_at IS NULL) OR (trust = ?2 AND suspended_at IS NOT NULL))";
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     // The audit row first, while the previous level is still on the row.
