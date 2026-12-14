@@ -501,7 +501,7 @@ fn web_lefthanddev_sign_in_after_the_pages_failed_first_look_shows_the_account()
             Ok(ok(200, json!({"access_token": "at-lhd", "token_type": "Bearer", "expires_in": 900, "user": {"id": UID, "trust": "teacher"}}))),
         ));
     });
-    block_on(c.sign_in_with_rauthy("code", "verifier", "nonce")).unwrap();
+    block_on(c.sign_in_with_rauthy("code", "verifier", "nonce", "http://127.0.0.1:8796/auth/callback")).unwrap();
     // It is a sign-in here, like a password one: the page's next call, the look-up of the account, must go out and be
     // answered. (Before, it was refused as "signed out" without a request, and the page needed a reload.)
     assert!(!c.moved());
@@ -1661,8 +1661,15 @@ fn model_sign_out_everywhere_and_delete() {
 
 // ---- how people may sign in (GET /auth/methods) ---------------------------------------------
 
+/// How a server with the development clients answers `GET /auth/methods`.
+fn lhd_config() -> Value {
+    json!({ "issuer": "https://login.lefthanddev.com/auth/v1",
+            "clients": [{ "client_id": "dad-desktop-dev", "redirect": "http://127.0.0.1:8796/auth/callback" }] })
+}
+
 fn methods_say(h: &Harness, password: bool, lefthanddev: bool) {
-    h.server.with(|f| f.script.push_back(("/auth/methods".into(), Ok(ok(200, json!({ "password": password, "lefthanddev": lefthanddev }))))));
+    let rauthy = if lefthanddev { lhd_config() } else { Value::Null };
+    h.server.with(|f| f.script.push_back(("/auth/methods".into(), Ok(ok(200, json!({ "password": password, "lefthanddev": lefthanddev, "rauthy": rauthy }))))));
 }
 
 fn methods_asked(h: &Harness) -> usize {
@@ -1732,6 +1739,94 @@ fn model_built_without_leftanddev_never_asks_how_people_sign_in_and_keeps_every_
     }
 }
 
+/// The code goes back with the redirect URI the sign-in used, so the server can check it is the one it registered for
+/// this page (and refuse anything else).
+#[test]
+fn model_leftanddev_sign_in_sends_the_code_with_the_redirect_uri_it_used() {
+    PROMPTS.with(|p| p.borrow_mut().clear());
+    let mut h = harness(Mode::Native);
+    h.configure();
+    h.frame(); // the upkeep that configuring started has finished
+    h.model.lhd_begin = canned_begin;
+    methods_say(&h, true, true);
+    h.model.want_methods();
+    h.frame();
+    assert!(h.model.lefthanddev_offered(), "the server said where to sign in");
+    h.server.with(|f| {
+        f.script.push_back((
+            "/auth/rauthy/complete".into(),
+            ok_json(200, json!({"access_token": "at-lhd", "token_type": "Bearer", "expires_in": 900, "user": {"id": UID, "trust": "pending"}})),
+        ));
+    });
+    h.model.go(Page::SignIn);
+    h.model.submit_rauthy_sign_in();
+    h.frame();
+    assert_eq!(prompts(), vec![super::rauthy::Prompt::Normal]);
+    let sent = h.server.last("/auth/rauthy/complete").body.unwrap();
+    assert_eq!(
+        (sent["code"].as_str(), sent["redirect_uri"].as_str()),
+        (Some("canned-code"), Some("http://127.0.0.1:8796/auth/callback")),
+        "the redirect the sign-in came back to goes with the code"
+    );
+    assert!(sent["verifier"].is_string() && sent["nonce"].is_string());
+}
+
+/// The sign-in configuration a server publishes is read strictly: an issuer that is not https, or no usable client,
+/// is no configuration at all (so the page offers no button rather than a broken one).
+#[test]
+fn the_published_leftanddev_configuration_is_read_strictly() {
+    let parse = |v: Value| super::api::Methods::parse(&v);
+    let rauthy = |v: Value| parse(json!({ "password": true, "lefthanddev": true, "rauthy": v })).and_then(|m| m.rauthy);
+    let client = json!({ "client_id": "dad-web", "redirect": "https://dad.lefthanddev.com/account/rauthy/index.html" });
+    let full = rauthy(json!({ "issuer": "https://login.lefthanddev.com/auth/v1", "clients": [client] })).expect("the hosted configuration");
+    assert_eq!(full.issuer, "https://login.lefthanddev.com/auth/v1");
+    assert_eq!(full.clients[0].client_id, "dad-web");
+    assert_eq!(full.clients[0].redirect, "https://dad.lefthanddev.com/account/rauthy/index.html");
+    for bad in [
+        json!({ "issuer": "http://login.lefthanddev.com/auth/v1", "clients": [client.clone()] }),
+        json!({ "issuer": "https://login.lefthanddev.com/auth/v1", "clients": [] }),
+        json!({ "issuer": "https://login.lefthanddev.com/auth/v1" }),
+        json!({ "clients": [client.clone()] }),
+        json!({ "issuer": "https://login.lefthanddev.com/auth/v1", "clients": [{ "client_id": "dad-web" }] }),
+        json!({ "issuer": "https://login.lefthanddev.com/auth/v1", "clients": [{ "client_id": "", "redirect": "https://x.example/cb" }] }),
+        json!("https://login.lefthanddev.com/auth/v1"),
+    ] {
+        assert_eq!(rauthy(bad.clone()), None, "{bad}");
+    }
+    // A server from before this change says only whether it offers it.
+    let old = parse(json!({ "password": true, "lefthanddev": true })).expect("the answer is still read");
+    assert!(old.lefthanddev && old.rauthy.is_none());
+    // The order the server gave is the order kept: its own client first, then its development one.
+    let both = rauthy(json!({ "issuer": "https://login.lefthanddev.com/auth/v1", "clients": [
+        client.clone(),
+        { "client_id": "dad-web-dev", "redirect": "http://127.0.0.1:8781/account/rauthy/index.html" },
+    ] }))
+    .unwrap();
+    assert_eq!(both.clients.iter().map(|c| c.client_id.as_str()).collect::<Vec<_>>(), ["dad-web", "dad-web-dev"]);
+}
+
+/// A server that offers LeftHandDev without saying where to sign in (a copy older than this one) gets no dead button:
+/// the answer has to carry the client and its redirect URI.#[test]
+fn model_offers_leftanddev_only_when_the_server_said_where_to_sign_in() {
+    let mut h = harness(Mode::Native);
+    h.configure();
+    h.frame();
+    h.server.with(|f| f.script.push_back(("/auth/methods".into(), Ok(ok(200, json!({ "password": true, "lefthanddev": true }))))));
+    h.model.want_methods();
+    h.frame();
+    assert!(!h.model.lefthanddev_offered(), "no client, no button");
+    assert!(h.model.password_login(), "and the password form is untouched");
+    // With the client in the answer, the same page offers it.
+    let mut h = harness(Mode::Native);
+    h.configure();
+    h.frame();
+    methods_say(&h, true, true);
+    h.model.want_methods();
+    h.frame();
+    assert!(h.model.lefthanddev_offered(), "with the client, the button is back");
+    assert_eq!(h.model.rauthy().map(|r| r.issuer), Some("https://login.lefthanddev.com/auth/v1".into()));
+}
+
 #[test]
 fn model_keeps_every_password_page_while_the_server_says_passwords_are_on() {
     let mut h = harness(Mode::Native);
@@ -1787,7 +1882,7 @@ thread_local! {
 }
 
 /// A sign-in that already happened, remembering how LeftHandDev was asked.
-fn canned_begin(prompt: super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError> {
+fn canned_begin(_config: &super::api::Rauthy, prompt: super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError> {
     PROMPTS.with(|p| p.borrow_mut().push(prompt));
     Ok(super::rauthy::canned())
 }

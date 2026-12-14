@@ -77,6 +77,17 @@ impl PoolSession for Script {
     fn password_login(&self) -> bool {
         !self.passwords_off.load(std::sync::atomic::Ordering::SeqCst)
     }
+    fn rauthy(&self) -> Option<super::api::Rauthy> {
+        Some(lhd_config())
+    }
+}
+
+/// The sign-in the admin's server was configured with (as `GET /auth/methods` answers it).
+fn lhd_config() -> super::api::Rauthy {
+    super::api::Rauthy {
+        issuer: "https://login.lefthanddev.com/auth/v1".into(),
+        clients: vec![super::api::RauthyClient { client_id: "dad-desktop-dev".into(), redirect: "http://127.0.0.1:8796/auth/callback".into() }],
+    }
 }
 
 fn session(s: &Arc<Script>) -> Option<SharedSession> {
@@ -718,7 +729,7 @@ thread_local! {
     static PROMPTS: std::cell::RefCell<Vec<super::rauthy::Prompt>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn canned_begin(prompt: super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError> {
+fn canned_begin(_config: &super::api::Rauthy, prompt: super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError> {
     PROMPTS.with(|p| p.borrow_mut().push(prompt));
     Ok(super::rauthy::canned())
 }

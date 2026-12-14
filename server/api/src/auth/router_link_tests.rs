@@ -2,9 +2,12 @@
 //! re-authentication). They go through the real router with a fake of the NETWORK half only: the id_token is really
 //! signed (a throwaway Ed25519 key made for these tests) and really checked (signature, issuer, audience, nonce).
 use super::*;
-use crate::auth::rauthy::{BoxFut, RauthyExchange, RawTokens, require_fresh};
+use crate::auth::rauthy::{BoxFut, Client, RauthyExchange, RawTokens, require_fresh};
 use crate::auth::crypto::uuid_v4;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Every (client id, redirect) the fake exchange was asked to redeem a code for.
+type Sent = Arc<Mutex<Vec<(String, String)>>>;
 
 /// A throwaway Ed25519 key (PKCS#8 DER) and its public half, made once for these tests. Protects nothing.
 const TEST_KEY_DER: [u8; 48] = [
@@ -24,8 +27,13 @@ fn now_s() -> i64 {
 
 /// A signed id_token for the native client. `edit` changes the claims (or removes one with `Null`).
 fn token(sub: &str, email: &str, edit: impl FnOnce(&mut Value)) -> String {
+    token_for("dad-desktop-dev", sub, email, edit)
+}
+
+/// A signed id_token for `aud`, the client the server redeemed the code for.
+fn token_for(aud: &str, sub: &str, email: &str, edit: impl FnOnce(&mut Value)) -> String {
     let mut claims = json!({
-        "iss": "https://login.lefthanddev.com/auth/v1/", "aud": "dad-desktop-dev", "sub": sub, "email": email, "email_verified": true,
+        "iss": "https://login.lefthanddev.com/auth/v1/", "aud": aud, "sub": sub, "email": email, "email_verified": true,
         "nonce": NONCE, "auth_time": now_s() - 5, "iat": now_s(), "exp": now_s() + 300,
     });
     edit(&mut claims);
@@ -38,24 +46,40 @@ fn token(sub: &str, email: &str, edit: impl FnOnce(&mut Value)) -> String {
 struct Fake {
     token: String,
     calls: Arc<AtomicUsize>,
+    /// Every (client id, redirect) the server asked LeftHandDev to redeem a code for.
+    sent: Sent,
 }
+
+impl Fake {
+    /// The exchange and the two handles the test reads it with: how often it was called, and for which client.
+    fn exchange(token: String) -> (Box<dyn RauthyExchange>, Arc<AtomicUsize>, Sent) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let fake = Box::new(Fake { token, calls: calls.clone(), sent: sent.clone() });
+        (fake, calls, sent)
+    }
+}
+
 impl RauthyExchange for Fake {
-    fn fetch<'a>(&'a self, _client_id: &'a str, _redirect: &'a str, _code: &'a str, _verifier: &'a str) -> BoxFut<'a, Result<RawTokens, HttpError>> {
+    fn fetch<'a>(&'a self, client_id: &'a str, redirect: &'a str, _code: &'a str, _verifier: &'a str) -> BoxFut<'a, Result<RawTokens, HttpError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.sent.lock().unwrap().push((client_id.to_string(), redirect.to_string()));
         Box::pin(async move { Ok(RawTokens { id_token: self.token.clone(), keys: jwks() }) })
     }
 }
 
-/// An app whose LeftHandDev exchange hands back `token`; `calls` counts the exchanges.
+/// An app whose LeftHandDev exchange hands back `token`; `calls` counts the exchanges and `sent` records the clients.
+fn app_rauthy(token: String, tweak: impl FnOnce(&mut AuthConfig)) -> (App, Arc<AtomicUsize>, Sent) {
+    let (fake, calls, sent) = Fake::exchange(token);
+    (app_build(tweak, Some(fake)), calls, sent)
+}
+
+/// An app with `DAD_RAUTHY_DEV=1`'s development clients and a fake exchange.
 fn app_lhd(token: String, tweak: impl FnOnce(&mut AuthConfig)) -> (App, Arc<AtomicUsize>) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let a = app_build(
-        |c| {
-            c.lefthanddev = true;
-            tweak(c);
-        },
-        Some(Box::new(Fake { token, calls: calls.clone() })),
-    );
+    let (a, calls, _) = app_rauthy(token, |c| {
+        c.lefthanddev = true;
+        tweak(c);
+    });
     (a, calls)
 }
 
@@ -195,7 +219,7 @@ async fn linking_needs_a_session_leftanddev_enabled_and_passwords_on() {
     assert_eq!((s, b["error"].as_str()), (401, Some("unauthorized")));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     // LeftHandDev sign-in not enabled: the route is not there.
-    let a = app_build(|_| {}, Some(Box::new(Fake { token: token("sub-1", LHD, |_| {}), calls: Arc::new(AtomicUsize::new(0)) })));
+    let a = app_build(|_| {}, Some(Fake::exchange(token("sub-1", LHD, |_| {})).0));
     let (_, access) = signed_in(&a, OLD, "pending").await;
     assert_eq!(link_as(&a, &access, PW).await, (404, Some("not_found".into())));
     // Passwords off: the link is a password route and answers the gate first, before any count or exchange (so
@@ -207,21 +231,134 @@ async fn linking_needs_a_session_leftanddev_enabled_and_passwords_on() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-/// D.A.D only: its LeftHandDev sign-in is a development flow (`DAD_RAUTHY_DEV=1`). With the flag unset (production)
+/// D.A.D only: its LeftHandDev sign-in used to be a development flow (`DAD_RAUTHY_DEV=1`). With nothing configured
 /// every LeftHandDev route is a 404 that never reaches the exchange, and `/auth/methods` says so.
 #[tokio::test]
-async fn with_the_dev_flag_unset_every_leftanddev_route_is_a_404_that_never_asks_leftanddev() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let a = app_build(|_| {}, Some(Box::new(Fake { token: token("sub-1", LHD, |_| {}), calls: calls.clone() })));
+async fn with_nothing_configured_every_leftanddev_route_is_a_404_that_never_asks_leftanddev() {
+    let (fake, calls, sent) = Fake::exchange(token("sub-1", LHD, |_| {}));
+    let a = app_build(|_| {}, Some(fake));
     let (_, access) = signed_in(&a, OLD, "pending").await;
     let auth = format!("Bearer {access}");
     for path in ["/auth/rauthy/complete", "/auth/rauthy/link", "/auth/rauthy/reauth"] {
         let (s, _, b) = call(&a, req("POST", path, &[NATIVE, ("authorization", auth.as_str())], Some(json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE, "password": PW })))).await;
         assert_eq!((s, b["error"].as_str()), (404, Some("not_found")), "{path}");
     }
+    // A web request from an allowed origin is the same 404: the route is not there for a browser either.
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[("origin", ORIGIN)], Some(json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE })))).await;
+    assert_eq!((s, b["error"].as_str()), (404, Some("not_found")));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(sent.lock().unwrap().is_empty(), "nothing was ever asked of LeftHandDev");
     let (s, _, b) = call(&a, req("GET", "/auth/methods", &[NATIVE], None)).await;
     assert_eq!((s, b["lefthanddev"].as_bool(), b["password"].as_bool()), (200, Some(false), Some(true)));
+}
+
+/// Where the hosted app lives, and the one page its sign-in comes back to (the app's own route).
+const HOSTED: &str = "https://dad.lefthanddev.com";
+const HOSTED_REDIRECT: &str = "https://dad.lefthanddev.com/account/rauthy/index.html";
+
+fn proof() -> Value {
+    json!({ "code": "the-code", "verifier": VERIFIER, "nonce": NONCE })
+}
+
+/// The development flow is unchanged: `DAD_RAUTHY_DEV=1` still redeems for the two localhost clients and the same
+/// redirect URIs, and each is served only from its own origin.
+#[tokio::test]
+async fn the_dev_flag_still_redeems_for_the_two_localhost_clients() {
+    // The web build, with the development origin allowed and the development client as the token's audience.
+    let (a, _, sent) = app_rauthy(token_for("dad-web-dev", "sub-1", LHD, |_| {}), |c| {
+        c.lefthanddev = true;
+        c.allowed_origins = vec!["http://127.0.0.1:8781".to_string()];
+    });
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[("origin", "http://127.0.0.1:8781")], Some(proof()))).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        sent.lock().unwrap().clone(),
+        vec![("dad-web-dev".to_string(), "http://127.0.0.1:8781/account/rauthy/index.html".to_string())]
+    );
+    // Desktop.
+    let (a, _, sent) = app_rauthy(token("sub-1", LHD, |_| {}), |c| c.lefthanddev = true);
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[NATIVE], Some(proof()))).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        sent.lock().unwrap().clone(),
+        vec![("dad-desktop-dev".to_string(), "http://127.0.0.1:8796/auth/callback".to_string())]
+    );
+}
+
+/// A configured pair is all a hosted deployment needs: no build flag, and the client the server redeems for is the one
+/// in the configuration.
+#[tokio::test]
+async fn a_configured_pair_signs_in_the_hosted_web_build_and_the_desktop_build() {
+    let (a, _, sent) = app_rauthy(token_for("dad-web", "sub-1", LHD, |_| {}), |c| {
+        c.allowed_origins = vec![HOSTED.to_string()];
+        c.rauthy_web = Some(Client::new("dad-web", HOSTED_REDIRECT));
+    });
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[("origin", HOSTED)], Some(proof()))).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(sent.lock().unwrap().clone(), vec![("dad-web".to_string(), HOSTED_REDIRECT.to_string())]);
+    assert_eq!(call(&a, req("GET", "/auth/methods", &[("origin", HOSTED)], None)).await.2["lefthanddev"], json!(true), "the button's answer");
+
+    let (a, _, sent) = app_rauthy(token_for("dad-desktop", "sub-1", LHD, |_| {}), |c| {
+        c.rauthy_desktop = Some(Client::new("dad-desktop", "http://127.0.0.1:8796/auth/callback"));
+    });
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[NATIVE], Some(proof()))).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        sent.lock().unwrap().clone(),
+        vec![("dad-desktop".to_string(), "http://127.0.0.1:8796/auth/callback".to_string())]
+    );
+}
+
+/// A configured client does not open the route to another site, and a redirect that is not the configured one is
+/// refused before LeftHandDev is asked.
+#[tokio::test]
+async fn a_wrong_origin_or_a_redirect_that_is_not_the_configured_one_is_refused_before_the_exchange() {
+    let (a, calls, sent) = app_rauthy(token_for("dad-web", "sub-1", LHD, |_| {}), |c| {
+        c.allowed_origins = vec![HOSTED.to_string(), "https://other.example".to_string()];
+        c.rauthy_web = Some(Client::new("dad-web", HOSTED_REDIRECT));
+    });
+    // An allowed origin that is not the sign-in page's origin: no client, no exchange.
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[("origin", "https://other.example")], Some(proof()))).await;
+    assert_eq!((s, b["error"].as_str()), (403, Some("origin_required")));
+    // ... and an origin the server does not allow at all is refused earlier still.
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[("origin", "https://evil.example")], Some(proof()))).await;
+    assert_eq!((s, b["error"].as_str()), (403, Some("origin_not_allowed")));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // A body that names another redirect, or a value that is not a redirect at all.
+    for body in [
+        json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE, "redirect_uri": "https://evil.example/cb" }),
+        json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE, "redirect_uri": "https://dad.lefthanddev.com/auth/callback" }),
+        json!({ "code": "c", "verifier": VERIFIER, "nonce": NONCE, "redirect_uri": 1 }),
+    ] {
+        let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[("origin", HOSTED)], Some(body.clone()))).await;
+        assert_eq!((s, b["error"].as_str()), (400, Some("redirect_uri_mismatch")), "{body}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(sent.lock().unwrap().is_empty(), "nothing was ever asked of LeftHandDev");
+    // Naming the configured redirect is allowed (a newer client may send it), and the exchange still uses the
+    // configured one.
+    let mut body = proof();
+    body["redirect_uri"] = json!(HOSTED_REDIRECT);
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[("origin", HOSTED)], Some(body))).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(sent.lock().unwrap().clone(), vec![("dad-web".to_string(), HOSTED_REDIRECT.to_string())]);
+}
+
+/// The issuer is configuration too: a token from another issuer is refused, and the configured one is what is asked.
+#[tokio::test]
+async fn a_token_from_another_issuer_is_refused() {
+    let (a, _, sent) = app_rauthy(token("sub-1", LHD, |c| c["iss"] = json!("https://elsewhere.example/auth/v1/")), |c| {
+        c.lefthanddev = true;
+        c.rauthy_issuer = "https://elsewhere.example/auth/v1".to_string();
+    });
+    // The configured issuer is ours now, so this token IS accepted: the check follows the configuration.
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[NATIVE], Some(proof()))).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    // The same token against the default issuer is refused.
+    let (a, _) = app_lhd(token("sub-1", LHD, |c| c["iss"] = json!("https://elsewhere.example/auth/v1/")), |_| {});
+    let (s, _, b) = call(&a, req("POST", "/auth/rauthy/complete", &[NATIVE], Some(proof()))).await;
+    assert_eq!((s, b["error"].as_str()), (401, Some("invalid_rauthy_code")));
 }
 
 #[test]
@@ -337,7 +474,7 @@ async fn reauthentication_needs_a_session_and_leftanddev_enabled_and_wrong_tries
         stopped |= reauth_as(&a, &access).await.0 == 429;
     }
     assert!(stopped, "failed attempts are limited per account like the password re-entry");
-    let a = app_build(|_| {}, Some(Box::new(Fake { token: token("sub-1", LHD, |_| {}), calls: Arc::new(AtomicUsize::new(0)) })));
+    let a = app_build(|_| {}, Some(Fake::exchange(token("sub-1", LHD, |_| {})).0));
     let (_, access) = signed_in(&a, OLD, "pending").await;
     assert_eq!(reauth_as(&a, &access).await.0, 404, "not enabled: not there");
 }

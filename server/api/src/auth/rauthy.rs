@@ -5,12 +5,16 @@
 //! LeftHandDev identity to the account they already have) and `reauth` (a fresh LeftHandDev sign-in stands in for the
 //! password where a sudo token is needed). The network part sits behind `RauthyExchange`, so tests drive the real
 //! token checks (signature, issuer, audience, nonce, freshness) with a signed token and no network.
+//!
+//! Which client a request is redeemed for is configuration, not a build flag: `DAD_RAUTHY_CLIENT_ID` (web) and
+//! `DAD_RAUTHY_DESKTOP_CLIENT_ID` (desktop), each with its one redirect URI, enable the routes on any deployment;
+//! `DAD_RAUTHY_DEV=1` keeps today's localhost clients for development.
 use super::{
     audit::{AuditFields, audit},
-    config::Action,
+    config::{Action, AuthConfig},
     crypto::{random_token, sha256, uuid_v4},
     guard,
-    http::{ClientInfo, HttpError},
+    http::{ClientInfo, ClientMode, HttpError},
     password::verify_password,
     device::issue_sudo,
     session::{Ctx, Principal, read_password, require_origin_for_cookie, require_principal, token_response, user_agent},
@@ -21,7 +25,93 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-const ISSUER: &str = "https://login.lefthanddev.com/auth/v1";
+/// The issuer used unless `DAD_RAUTHY_ISSUER` says otherwise.
+pub const DEFAULT_ISSUER: &str = "https://login.lefthanddev.com/auth/v1";
+
+/// Today's localhost clients, kept for `DAD_RAUTHY_DEV=1`: the id Rauthy knows and its one redirect URI.
+const DEV_WEB: (&str, &str) = ("dad-web-dev", "http://127.0.0.1:8781/account/rauthy/index.html");
+const DEV_DESKTOP: (&str, &str) = ("dad-desktop-dev", "http://127.0.0.1:8796/auth/callback");
+
+/// An OAuth client id. `Debug` prints `<redacted>`, so no log line, error or panic can carry one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientId(String);
+
+impl ClientId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ClientId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// A LeftHandDev client: the id Rauthy knows it by, and the one redirect URI registered for it. The token exchange
+/// always sends one of these; a caller may name one, never choose one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Client {
+    pub id: ClientId,
+    pub redirect: String,
+}
+
+impl Client {
+    pub fn new(id: &str, redirect: &str) -> Client {
+        Client { id: ClientId(id.to_string()), redirect: redirect.to_string() }
+    }
+}
+
+/// Every pair this request's mode may use: the configured one, then (with `DAD_RAUTHY_DEV=1`) the localhost one.
+fn candidates(cfg: &AuthConfig, mode: ClientMode) -> Vec<Client> {
+    let (configured, dev) = match mode {
+        ClientMode::Web => (cfg.rauthy_web.clone(), DEV_WEB),
+        ClientMode::Native => (cfg.rauthy_desktop.clone(), DEV_DESKTOP),
+    };
+    let mut all: Vec<Client> = configured.into_iter().collect();
+    if cfg.lefthanddev {
+        all.push(Client::new(dev.0, dev.1));
+    }
+    all
+}
+
+/// The pair this request is redeemed for. A web request is served only from the origin its own redirect URI lives on,
+/// and a client that names its redirect must name one of these: anything else is refused, never guessed at.
+fn select(all: Vec<Client>, client: &ClientInfo, named: Option<&str>) -> Result<Client, HttpError> {
+    let usable: Vec<Client> = match client.mode {
+        ClientMode::Native => all,
+        ClientMode::Web => {
+            let origin = client.origin.as_deref().unwrap_or_default();
+            all.into_iter().filter(|c| origin_of(&c.redirect).as_deref() == Some(origin)).collect()
+        }
+    };
+    let mut usable = usable.into_iter();
+    let first = usable.next().ok_or_else(|| HttpError::new(403, "origin_required"))?;
+    match named {
+        None => Ok(first),
+        Some(named) => std::iter::once(first).chain(usable).find(|c| c.redirect == named).ok_or_else(|| HttpError::new(400, "redirect_uri_mismatch")),
+    }
+}
+
+/// `scheme://host[:port]` of a redirect URI, lower-cased: the origin a browser sends for the page the person lands on.
+fn origin_of(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains(['@', ' ', '\\']) {
+        return None;
+    }
+    Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
+}
+
+/// The redirect a client says its sign-in used, if it says. It can only name a configured redirect (see `select`):
+/// the string sent to Rauthy always comes from configuration.
+fn named_redirect(body: &Map<String, Value>) -> Result<Option<&str>, HttpError> {
+    match body.get("redirect_uri") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 2048 => Ok(Some(s)),
+        Some(_) => Err(HttpError::new(400, "redirect_uri_mismatch")),
+    }
+}
 
 /// A LeftHandDev sign-in this recent counts as "the person is here now" (link and re-authentication).
 pub const MAX_AUTH_AGE_MS: i64 = 120_000;
@@ -75,7 +165,16 @@ pub trait RauthyExchange: Send + Sync {
     ) -> BoxFut<'a, Result<RawTokens, HttpError>>;
 }
 
-pub struct HttpExchange;
+pub struct HttpExchange {
+    /// `DAD_RAUTHY_ISSUER`, read at start-up: the token and the keys are both fetched from it.
+    pub issuer: String,
+}
+
+impl HttpExchange {
+    pub fn new(issuer: String) -> HttpExchange {
+        HttpExchange { issuer }
+    }
+}
 
 impl RauthyExchange for HttpExchange {
     fn fetch<'a>(
@@ -93,7 +192,7 @@ impl RauthyExchange for HttpExchange {
                 .build()
                 .map_err(|_| unavailable())?;
             let reply = http
-                .post(format!("{ISSUER}/oidc/token"))
+                .post(format!("{}/oidc/token", self.issuer))
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(
                     serde_urlencoded::to_string([
@@ -113,7 +212,7 @@ impl RauthyExchange for HttpExchange {
             }
             let tokens: Tokens = reply.json().await.map_err(|_| unavailable())?;
             let keys: jsonwebtoken::jwk::JwkSet = http
-                .get(format!("{ISSUER}/oidc/certs"))
+                .get(format!("{}/oidc/certs", self.issuer))
                 .send()
                 .await
                 .map_err(|_| unavailable())?
@@ -145,22 +244,36 @@ fn read_proof(body: &Map<String, Value>) -> Result<Proof<'_>, HttpError> {
     Ok(Proof { code, verifier, nonce })
 }
 
-/// The OAuth client and redirect this caller's sign-in used.
-fn client_config(client: &ClientInfo) -> Result<(&'static str, &'static str), HttpError> {
-    match client.mode {
-        super::http::ClientMode::Web if client.origin.as_deref() == Some("http://127.0.0.1:8781") => {
-            Ok(("dad-web-dev", "http://127.0.0.1:8781/account/rauthy/index.html"))
-        }
-        super::http::ClientMode::Native => Ok(("dad-desktop-dev", "http://127.0.0.1:8796/auth/callback")),
-        _ => Err(HttpError::new(403, "origin_required")),
-    }
+/// Redeems the code and checks the id_token (signature, issuer, audience, expiry, nonce).
+async fn exchange_identity(state: &super::router::AuthState, pair: &Client, proof: &Proof<'_>) -> Result<Identity, HttpError> {
+    let (client_id, redirect) = (pair.id.as_str(), pair.redirect.as_str());
+    let raw = state.exchange.fetch(client_id, redirect, proof.code, proof.verifier).await?;
+    verified_identity(&raw.id_token, &raw.keys, &state.cfg.rauthy_issuer, client_id, proof.nonce)
 }
 
-/// Redeems the code and checks the id_token (signature, issuer, audience, expiry, nonce).
-async fn exchange_identity(state: &super::router::AuthState, client: &ClientInfo, proof: &Proof<'_>) -> Result<Identity, HttpError> {
-    let (client_id, redirect) = client_config(client)?;
-    let raw = state.exchange.fetch(client_id, redirect, proof.code, proof.verifier).await?;
-    verified_identity(&raw.id_token, &raw.keys, client_id, proof.nonce)
+/// The pair this request's mode may use, or None when this server has no client for that build.
+fn client_candidates(state: &super::router::AuthState, client: &ClientInfo) -> Result<Vec<Client>, HttpError> {
+    let pairs = if state.cfg.rauthy_enabled() { candidates(&state.cfg, client.mode) } else { Vec::new() };
+    if pairs.is_empty() {
+        return Err(HttpError::new(404, "not_found"));
+    }
+    Ok(pairs)
+}
+
+/// What `GET /auth/methods` says about LeftHandDev sign-in: the issuer and every client of this build, most specific
+/// first. A browser asks for this page on its own origin, where a `GET` carries no `Origin` header, so the mode is all
+/// the server knows here; the app uses only the client whose redirect URI lives on the page's own origin (and a
+/// completion is still refused from any other origin). The client id and redirect URI are public: they travel in the
+/// browser's authorize request either way.
+pub fn describe(cfg: &AuthConfig, mode: ClientMode) -> Option<Value> {
+    let pairs = candidates(cfg, mode);
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "issuer": cfg.rauthy_issuer,
+        "clients": pairs.iter().map(|c| json!({ "client_id": c.id.as_str(), "redirect": c.redirect })).collect::<Vec<_>>(),
+    }))
 }
 
 pub async fn complete(
@@ -170,14 +283,12 @@ pub async fn complete(
     body: &[u8],
 ) -> Result<Response, HttpError> {
     require_origin_for_cookie(client)?;
-    // One source of truth with `/auth/methods` and the password switch: `AuthConfig.lefthanddev`, read at start-up.
-    if !state.cfg.lefthanddev {
-        return Err(HttpError::new(404, "not_found"));
-    }
-    client_config(client)?;
+    // A configured client enables the route; `/auth/methods` and the password switch read the same answer.
+    let pairs = client_candidates(state, client)?;
     let body = super::http::parse_json(headers, body, super::http::MAX_BODY_BYTES)?;
+    let pair = select(pairs, client, named_redirect(&body)?)?;
     let proof = read_proof(&body)?;
-    let identity = exchange_identity(state, client, &proof).await?;
+    let identity = exchange_identity(state, &pair, &proof).await?;
     let ctx = Ctx {
         db: &state.db,
         cfg: &state.cfg,
@@ -190,6 +301,7 @@ pub async fn complete(
 fn verified_identity(
     token: &str,
     keys: &jsonwebtoken::jwk::JwkSet,
+    issuer: &str,
     client_id: &str,
     nonce: &str,
 ) -> Result<Identity, HttpError> {
@@ -207,7 +319,7 @@ fn verified_identity(
         .ok_or_else(invalid)?;
     let key = DecodingKey::from_jwk(key).map_err(|_| invalid())?;
     let mut validation = Validation::new(header.alg);
-    validation.set_issuer(&[format!("{ISSUER}/")]);
+    validation.set_issuer(&[format!("{issuer}/")]);
     validation.set_audience(&[client_id]);
     validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
     let claims = decode::<Identity>(token, &key, &validation)
@@ -327,11 +439,9 @@ fn link_commit(c: &Ctx, pre: &LinkPre, identity: &Identity) -> Result<(), HttpEr
 /// minutes, and passwords still being on (it is a password route).
 pub async fn link(state: &Arc<super::router::AuthState>, headers: &HeaderMap, client: &ClientInfo, body: &[u8]) -> Result<Response, HttpError> {
     require_origin_for_cookie(client)?;
-    if !state.cfg.lefthanddev {
-        return Err(HttpError::new(404, "not_found"));
-    }
-    client_config(client)?;
+    let pairs = client_candidates(state, client)?;
     let body = super::http::parse_json(headers, body, super::http::MAX_BODY_BYTES)?;
+    let pair = select(pairs, client, named_redirect(&body)?)?;
     let proof = read_proof(&body)?;
     let password = read_password(&body, "password")?;
     let (st, h) = (state.clone(), headers.clone());
@@ -341,7 +451,7 @@ pub async fn link(state: &Arc<super::router::AuthState>, headers: &HeaderMap, cl
     })
     .await
     .map_err(|_| HttpError::new(500, "server_error"))??;
-    let identity = exchange_identity(state, client, &proof).await?;
+    let identity = exchange_identity(state, &pair, &proof).await?;
     let st = state.clone();
     tokio::task::spawn_blocking(move || {
         let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
@@ -414,11 +524,9 @@ fn reauth_finish(c: &Ctx, h: &HeaderMap, pre: &ReauthPre, identity: &Identity) -
 /// bound to this session and device epoch. Not a password route: it works with passwords off, and needs no known device.
 pub async fn reauth(state: &Arc<super::router::AuthState>, headers: &HeaderMap, client: &ClientInfo, body: &[u8]) -> Result<Response, HttpError> {
     require_origin_for_cookie(client)?;
-    if !state.cfg.lefthanddev {
-        return Err(HttpError::new(404, "not_found"));
-    }
-    client_config(client)?;
+    let pairs = client_candidates(state, client)?;
     let body = super::http::parse_json(headers, body, super::http::MAX_BODY_BYTES)?;
+    let pair = select(pairs, client, named_redirect(&body)?)?;
     let proof = read_proof(&body)?;
     let (st, h) = (state.clone(), headers.clone());
     let pre = tokio::task::spawn_blocking(move || {
@@ -427,7 +535,7 @@ pub async fn reauth(state: &Arc<super::router::AuthState>, headers: &HeaderMap, 
     })
     .await
     .map_err(|_| HttpError::new(500, "server_error"))??;
-    let identity = exchange_identity(state, client, &proof).await?;
+    let identity = exchange_identity(state, &pair, &proof).await?;
     let (st, h) = (state.clone(), headers.clone());
     tokio::task::spawn_blocking(move || {
         let c = Ctx { db: &st.db, cfg: &st.cfg, keys: &st.keys, now: (st.clock)() };
@@ -548,6 +656,148 @@ fn issue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn configured(pairs: &[(&str, &str)]) -> AuthConfig {
+        let mut c = AuthConfig::new(&"s".repeat(32), vec![]).unwrap();
+        c.apply_sign_in_env(|k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()));
+        c
+    }
+
+    fn web(origin: &str) -> ClientInfo {
+        ClientInfo { mode: ClientMode::Web, origin: Some(origin.to_string()) }
+    }
+
+    fn native() -> ClientInfo {
+        ClientInfo { mode: ClientMode::Native, origin: None }
+    }
+
+    fn pair(cfg: &AuthConfig, client: &ClientInfo, named: Option<&str>) -> Result<(String, String), (u16, String)> {
+        select(candidates(cfg, client.mode), client, named)
+            .map(|c| (c.id.as_str().to_string(), c.redirect))
+            .map_err(|e| (e.status, e.code))
+    }
+
+    #[test]
+    fn nothing_configured_is_no_client_for_either_build() {
+        let c = configured(&[]);
+        assert!(!c.rauthy_enabled());
+        assert!(candidates(&c, ClientMode::Web).is_empty() && candidates(&c, ClientMode::Native).is_empty());
+    }
+
+    /// `DAD_RAUTHY_DEV=1` alone: the same two localhost clients and the same redirect URIs as before configuration existed.
+    #[test]
+    fn the_dev_flag_keeps_the_localhost_clients_and_their_redirects() {
+        let c = configured(&[("DAD_RAUTHY_DEV", "1")]);
+        assert!(c.rauthy_enabled());
+        assert_eq!(
+            pair(&c, &web("http://127.0.0.1:8781"), None).unwrap(),
+            ("dad-web-dev".to_string(), "http://127.0.0.1:8781/account/rauthy/index.html".to_string())
+        );
+        assert_eq!(
+            pair(&c, &native(), None).unwrap(),
+            ("dad-desktop-dev".to_string(), "http://127.0.0.1:8796/auth/callback".to_string())
+        );
+        // Served only from its own origin: any other site is refused, never handed the development client.
+        for other in ["https://dad.lefthanddev.com", "http://127.0.0.1:8782", "http://localhost:8781"] {
+            assert_eq!(pair(&c, &web(other), None), Err((403, "origin_required".into())), "{other}");
+        }
+    }
+
+    /// A configured pair needs no development flag, and a web request is served only from the redirect's own origin.
+    #[test]
+    fn a_configured_client_is_used_for_its_own_mode_and_only_from_its_own_origin() {
+        let c = configured(&[
+            ("DAD_RAUTHY_CLIENT_ID", "dad-web"),
+            ("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html"),
+            ("DAD_RAUTHY_DESKTOP_CLIENT_ID", "dad-desktop"),
+            ("DAD_RAUTHY_DESKTOP_REDIRECT", "http://127.0.0.1:8796/auth/callback"),
+        ]);
+        assert!(c.rauthy_enabled() && !c.lefthanddev, "configuration alone enables the routes");
+        assert_eq!(
+            pair(&c, &web("https://dad.lefthanddev.com"), None).unwrap(),
+            ("dad-web".to_string(), "https://dad.lefthanddev.com/account/rauthy/index.html".to_string())
+        );
+        assert_eq!(
+            pair(&c, &native(), None).unwrap(),
+            ("dad-desktop".to_string(), "http://127.0.0.1:8796/auth/callback".to_string())
+        );
+        // The development origin is not served when only a hosted client is configured.
+        assert_eq!(pair(&c, &web("http://127.0.0.1:8781"), None), Err((403, "origin_required".into())));
+        // The host is compared as a whole: a lookalike site and another port are other origins.
+        for other in ["https://dad.lefthanddev.com.evil.example", "https://dad.lefthanddev.com:8443", "http://dad.lefthanddev.com"] {
+            assert_eq!(pair(&c, &web(other), None), Err((403, "origin_required".into())), "{other}");
+        }
+    }
+
+    /// Both exist (a development box that also has the hosted clients): each origin keeps its own pair.
+    #[test]
+    fn a_configured_pair_and_the_development_pair_live_side_by_side() {
+        let c = configured(&[
+            ("DAD_RAUTHY_DEV", "1"),
+            ("DAD_RAUTHY_CLIENT_ID", "dad-web"),
+            ("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html"),
+        ]);
+        assert_eq!(pair(&c, &web("http://127.0.0.1:8781"), None).unwrap().0, "dad-web-dev");
+        assert_eq!(pair(&c, &web("https://dad.lefthanddev.com"), None).unwrap().0, "dad-web");
+        // A desktop pair configured on that box wins over the development one: a production sign-in must never be
+        // redeemed for a development client. Both desktop clients land on the app's one loopback listener, so the
+        // development desktop build cannot be told apart from the hosted one by the server (see the README).
+        let c = configured(&[
+            ("DAD_RAUTHY_DEV", "1"),
+            ("DAD_RAUTHY_DESKTOP_CLIENT_ID", "dad-desktop"),
+            ("DAD_RAUTHY_DESKTOP_REDIRECT", "http://127.0.0.1:8796/auth/callback"),
+        ]);
+        assert_eq!(pair(&c, &native(), None).unwrap().0, "dad-desktop");
+        assert_eq!(
+            pair(&c, &native(), Some("http://127.0.0.1:8796/auth/callback")).unwrap().0,
+            "dad-desktop",
+            "naming the shared redirect cannot reach the development client"
+        );
+    }
+
+    /// A client may say which redirect its sign-in used; it can only name a configured one. The string sent to Rauthy
+    /// always comes from configuration.
+    #[test]
+    fn a_named_redirect_must_be_the_configured_one() {
+        let c = configured(&[("DAD_RAUTHY_DEV", "1")]);
+        let ok = Some("http://127.0.0.1:8796/auth/callback");
+        assert_eq!(pair(&c, &native(), ok).unwrap().0, "dad-desktop-dev");
+        for named in ["https://evil.example/cb", "http://127.0.0.1:8796/auth/callback/", "http://127.0.0.1:8796/auth/callback?x=1", ""] {
+            assert_eq!(pair(&c, &native(), Some(named)), Err((400, "redirect_uri_mismatch".into())), "{named:?}");
+        }
+        // The web side is held to the same list, and its origin rule still comes first.
+        assert_eq!(pair(&c, &web("http://127.0.0.1:8781"), ok), Err((400, "redirect_uri_mismatch".into())));
+        assert_eq!(
+            pair(&c, &web("http://127.0.0.1:8781"), Some("http://127.0.0.1:8781/account/rauthy/index.html")).unwrap().0,
+            "dad-web-dev"
+        );
+        // A body value that is not a redirect string at all is refused, not coerced.
+        for body in [json!({ "redirect_uri": 5 }), json!({ "redirect_uri": [] }), json!({ "redirect_uri": "x".repeat(2049) })] {
+            assert_eq!(named_redirect(body.as_object().unwrap()).unwrap_err().code, "redirect_uri_mismatch", "{body}");
+        }
+        assert_eq!(named_redirect(json!({ "redirect_uri": null }).as_object().unwrap()).unwrap(), None);
+        assert_eq!(named_redirect(&Map::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_redirects_origin_is_its_scheme_and_authority_lowercased() {
+        assert_eq!(origin_of("https://dad.lefthanddev.com/account/rauthy/index.html").as_deref(), Some("https://dad.lefthanddev.com"));
+        assert_eq!(origin_of("HTTP://127.0.0.1:8796/auth/callback").as_deref(), Some("http://127.0.0.1:8796"));
+        assert_eq!(origin_of("https://Dad.LeftHandDev.com/x").as_deref(), Some("https://dad.lefthanddev.com"));
+        assert_eq!(origin_of("https://dad.lefthanddev.com?x=1").as_deref(), Some("https://dad.lefthanddev.com"));
+        for bad in ["dad.lefthanddev.com/cb", "https:///cb", "https://u:p@dad.lefthanddev.com/cb", "https://a b/cb", ""] {
+            assert_eq!(origin_of(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_id_is_never_in_debug_output() {
+        let c = configured(&[("DAD_RAUTHY_CLIENT_ID", "dad-web-prod"), ("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html")]);
+        let shown = format!("{:?}", c.rauthy_web);
+        assert!(!shown.contains("dad-web-prod"), "{shown}");
+        assert!(shown.contains("<redacted>") && shown.contains("https://dad.lefthanddev.com/account/rauthy/index.html"), "{shown}");
+        assert!(!format!("{:?}", ClientId("dad-desktop-prod".into())).contains("dad-desktop-prod"));
+    }
 
     #[test]
     fn verified_subject_links_once_and_preserves_the_dad_account() {

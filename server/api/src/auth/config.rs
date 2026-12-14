@@ -2,6 +2,7 @@
 //! pool Worker passes in worker/src/index.ts `auth()`): trust levels, issuer and audience, paths, lifetimes and the
 //! per-action rate-limit rules.
 use super::password::Argon2Params;
+use super::rauthy::{Client, DEFAULT_ISSUER};
 use crate::ratelimit::Rule;
 
 pub const MIN: i64 = 60;
@@ -175,8 +176,16 @@ pub struct AuthConfig {
     pub password_login: bool,
     /// `VERSHION_PASSWORD_LOGIN_UNTIL`: the instant (epoch milliseconds) after which passwords behave as off.
     pub password_login_until: Option<i64>,
-    /// `DAD_RAUTHY_DEV=1`: LeftHandDev sign-in is enabled (`/auth/rauthy/*`).
+    /// `DAD_RAUTHY_DEV=1`: today's localhost LeftHandDev clients are accepted. A configured client enables the routes
+    /// too; read the effective answer through `rauthy_enabled`.
     pub lefthanddev: bool,
+    /// `DAD_RAUTHY_ISSUER`: where the code is redeemed and which `iss` the id_token must carry (no trailing slash).
+    pub rauthy_issuer: String,
+    /// The web client (`DAD_RAUTHY_CLIENT_ID` + `DAD_RAUTHY_REDIRECT`) and its one redirect URI. `None`: no web
+    /// LeftHandDev sign-in on this deployment.
+    pub rauthy_web: Option<Client>,
+    /// The desktop client (`DAD_RAUTHY_DESKTOP_CLIENT_ID` + `DAD_RAUTHY_DESKTOP_REDIRECT`) and its one redirect URI.
+    pub rauthy_desktop: Option<Client>,
 }
 
 /// An exact origin: `scheme://host[:port]`, no path, no wildcard, and unchanged by URL normalisation.
@@ -186,6 +195,65 @@ fn exact_origin(o: &str) -> bool {
     }
     let Some((scheme, rest)) = o.split_once("://") else { return false };
     matches!(scheme, "http" | "https") && !rest.is_empty() && !rest.contains(['/', '?', '#', '@', ' ']) && rest == rest.to_ascii_lowercase()
+}
+
+/// A host the browser reaches on this machine: the only place a plain-http address is allowed.
+fn loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// A variable's value, trimmed, or None when it is unset or blank.
+fn nonempty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// A redirect URI the browser can come back to: absolute https (plain http only on loopback), no query, no fragment,
+/// no user name or password. It is compared as a string everywhere, so it is never rewritten.
+fn redirect_usable(uri: &str) -> bool {
+    let Ok(u) = url::Url::parse(uri) else { return false };
+    let host = u.host_str().unwrap_or("");
+    (u.scheme() == "https" || (u.scheme() == "http" && loopback(host)))
+        && !host.is_empty()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none()
+}
+
+/// An issuer without its trailing slash, so `{issuer}/oidc/token` and `{issuer}/` for `iss` both come out right.
+fn issuer_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/').to_string();
+    let u = url::Url::parse(&trimmed).ok()?;
+    let host = u.host_str()?;
+    ((u.scheme() == "https" || (u.scheme() == "http" && loopback(host)))
+        && !host.is_empty()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none())
+    .then_some(trimmed)
+}
+
+/// One configured client, from its two variables. Both or neither: a half pair would redeem codes for a client nobody
+/// registered, so it is reported and left off.
+fn client_pair(id_var: &str, redirect_var: &str, get: &impl Fn(&str) -> Option<String>) -> Option<Client> {
+    let (id, redirect) = (nonempty(get(id_var)), nonempty(get(redirect_var)));
+    match (id, redirect) {
+        (None, None) => None,
+        (Some(_), None) => {
+            tracing::error!("auth: {id_var} is set but {redirect_var} is not: LeftHandDev sign-in with that client is off");
+            None
+        }
+        (None, Some(_)) => {
+            tracing::error!("auth: {redirect_var} is set but {id_var} is not: LeftHandDev sign-in with that client is off");
+            None
+        }
+        (Some(_), Some(redirect)) if !redirect_usable(&redirect) => {
+            tracing::error!("auth: {redirect_var} must be an https URL (http only on loopback) with no query or fragment: LeftHandDev sign-in with that client is off");
+            None
+        }
+        (Some(id), Some(redirect)) => Some(Client::new(&id, &redirect)),
+    }
 }
 
 impl AuthConfig {
@@ -230,6 +298,9 @@ impl AuthConfig {
             password_login: true,
             password_login_until: None,
             lefthanddev: false,
+            rauthy_issuer: DEFAULT_ISSUER.to_string(),
+            rauthy_web: None,
+            rauthy_desktop: None,
         })
     }
 
@@ -237,8 +308,22 @@ impl AuthConfig {
     /// Passwords stay ON unless `VERSHION_PASSWORD_LOGIN` is `off`, and an `off` (or a deadline) while LeftHandDev
     /// sign-in is not enabled is ignored with an error: switching passwords off with no other way in would lock
     /// everybody out. An unreadable deadline is ignored the same way (passwords stay on, loudly).
+    ///
+    /// LeftHandDev sign-in is configuration, not a build flag: the issuer (`DAD_RAUTHY_ISSUER`) and one client with its
+    /// exact redirect URI per build (`DAD_RAUTHY_CLIENT_ID`/`DAD_RAUTHY_REDIRECT`,
+    /// `DAD_RAUTHY_DESKTOP_CLIENT_ID`/`DAD_RAUTHY_DESKTOP_REDIRECT`) are read here. `DAD_RAUTHY_DEV=1` keeps today's
+    /// localhost clients. Half a pair, or a redirect the browser could not come back to, leaves that build off and
+    /// says so: nothing is guessed at.
     pub fn apply_sign_in_env(&mut self, get: impl Fn(&str) -> Option<String>) {
         self.lefthanddev = get("DAD_RAUTHY_DEV").as_deref() == Some("1");
+        if let Some(raw) = nonempty(get("DAD_RAUTHY_ISSUER")) {
+            match issuer_url(&raw) {
+                Some(issuer) => self.rauthy_issuer = issuer,
+                None => tracing::error!("auth: DAD_RAUTHY_ISSUER must be an https address: {raw} is ignored, the default issuer is used"),
+            }
+        }
+        self.rauthy_web = client_pair("DAD_RAUTHY_CLIENT_ID", "DAD_RAUTHY_REDIRECT", &get);
+        self.rauthy_desktop = client_pair("DAD_RAUTHY_DESKTOP_CLIENT_ID", "DAD_RAUTHY_DESKTOP_REDIRECT", &get);
         let off = get("VERSHION_PASSWORD_LOGIN").is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
         let until = match get("VERSHION_PASSWORD_LOGIN_UNTIL").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             None => None,
@@ -252,12 +337,17 @@ impl AuthConfig {
         };
         self.password_login = true;
         self.password_login_until = None;
-        if (off || until.is_some()) && !self.lefthanddev {
-            tracing::error!("auth: passwords are set to switch off but LeftHandDev sign-in is not enabled (DAD_RAUTHY_DEV): passwords stay on");
+        if (off || until.is_some()) && !self.rauthy_enabled() {
+            tracing::error!("auth: passwords are set to switch off but LeftHandDev sign-in is not enabled (DAD_RAUTHY_DEV or a configured client): passwords stay on");
             return;
         }
         self.password_login = !off;
         self.password_login_until = until;
+    }
+
+    /// LeftHandDev sign-in is available: `DAD_RAUTHY_DEV=1`, or a client configured for either build.
+    pub fn rauthy_enabled(&self) -> bool {
+        self.lefthanddev || self.rauthy_web.is_some() || self.rauthy_desktop.is_some()
     }
 
     /// Whether password sign-in, sign-up, reset and the other password routes work at `now_ms`.
@@ -324,6 +414,63 @@ mod tests {
         assert!(c.passwords_allowed(now) && !c.lefthanddev);
         c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "0"), ("VERSHION_PASSWORD_LOGIN", "off"), ("VERSHION_PASSWORD_LOGIN_UNTIL", "5")]));
         assert!(c.passwords_allowed(now), "a deadline without LeftHandDev is ignored too");
+    }
+
+    /// The LeftHandDev clients are configuration: a deployment states its own client and redirect per build, and a
+    /// half pair or a redirect the browser could not come back to leaves that build off instead of guessing.
+    #[test]
+    fn the_leftanddev_clients_and_issuer_come_from_configuration() {
+        let mut c = AuthConfig::new(SECRET, vec![]).unwrap();
+        assert_eq!(c.rauthy_issuer, "https://login.lefthanddev.com/auth/v1", "the hosted issuer by default");
+        assert!(!c.rauthy_enabled() && c.rauthy_web.is_none() && c.rauthy_desktop.is_none() && !c.lefthanddev);
+
+        c.apply_sign_in_env(env(&[
+            ("DAD_RAUTHY_CLIENT_ID", " dad-web "),
+            ("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html"),
+            ("DAD_RAUTHY_DESKTOP_CLIENT_ID", "dad-desktop"),
+            ("DAD_RAUTHY_DESKTOP_REDIRECT", "http://127.0.0.1:8796/auth/callback"),
+            ("DAD_RAUTHY_ISSUER", "https://login.lefthanddev.com/auth/v1/"),
+        ]));
+        assert!(c.rauthy_enabled() && !c.lefthanddev, "two clients, no development flag");
+        let web = c.rauthy_web.clone().unwrap();
+        assert_eq!((web.id.as_str(), web.redirect.as_str()), ("dad-web", "https://dad.lefthanddev.com/account/rauthy/index.html"));
+        assert_eq!(c.rauthy_desktop.as_ref().unwrap().redirect, "http://127.0.0.1:8796/auth/callback", "the app's own loopback listener");
+        assert_eq!(c.rauthy_issuer, "https://login.lefthanddev.com/auth/v1", "no trailing slash, however it was written");
+
+        // A configured client is a way in, so passwords may be switched off next to it.
+        c.apply_sign_in_env(env(&[
+            ("VERSHION_PASSWORD_LOGIN", "off"),
+            ("DAD_RAUTHY_CLIENT_ID", "w"),
+            ("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html"),
+        ]));
+        assert!(!c.passwords_allowed(1) && !c.lefthanddev);
+
+        // Half a pair, or a redirect the browser could not come back to: that build is off, nothing is guessed.
+        for pairs in [
+            &[("DAD_RAUTHY_CLIENT_ID", "w")][..],
+            &[("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html")][..],
+            &[("DAD_RAUTHY_DESKTOP_CLIENT_ID", "d")][..],
+            &[("DAD_RAUTHY_CLIENT_ID", "   ")][..],
+            &[("DAD_RAUTHY_CLIENT_ID", "w"), ("DAD_RAUTHY_REDIRECT", "http://dad.lefthanddev.com/account/rauthy/index.html")][..],
+            &[("DAD_RAUTHY_CLIENT_ID", "w"), ("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html?x=1")][..],
+            &[("DAD_RAUTHY_CLIENT_ID", "w"), ("DAD_RAUTHY_REDIRECT", "https://dad.lefthanddev.com/account/rauthy/index.html#x")][..],
+            &[("DAD_RAUTHY_CLIENT_ID", "w"), ("DAD_RAUTHY_REDIRECT", "dad.lefthanddev.com/cb")][..],
+            &[("DAD_RAUTHY_CLIENT_ID", "w"), ("DAD_RAUTHY_REDIRECT", "https://u:p@dad.lefthanddev.com/cb")][..],
+            &[("DAD_RAUTHY_DESKTOP_CLIENT_ID", "d"), ("DAD_RAUTHY_DESKTOP_REDIRECT", "ftp://127.0.0.1/cb")][..],
+        ] {
+            c.apply_sign_in_env(env(pairs));
+            assert!(c.rauthy_web.is_none() && c.rauthy_desktop.is_none() && !c.rauthy_enabled(), "{pairs:?}");
+            assert!(c.passwords_allowed(1), "and passwords stay on when that was the only other way in");
+        }
+
+        // An issuer that is not an address falls back to the hosted one (loudly); any https address is used as written.
+        c.apply_sign_in_env(env(&[("DAD_RAUTHY_ISSUER", "login.example.org")]));
+        assert_eq!(c.rauthy_issuer, "https://login.lefthanddev.com/auth/v1");
+        c.apply_sign_in_env(env(&[("DAD_RAUTHY_ISSUER", "https://login.example.org/auth/v1")]));
+        assert_eq!(c.rauthy_issuer, "https://login.example.org/auth/v1");
+        // The development clients stay a flag of their own.
+        c.apply_sign_in_env(env(&[("DAD_RAUTHY_DEV", "1")]));
+        assert!(c.lefthanddev && c.rauthy_enabled() && c.rauthy_web.is_none());
     }
 
     #[test]
