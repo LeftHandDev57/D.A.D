@@ -1220,7 +1220,7 @@ mod alpha_note_tests {
         let m = |password, lefthanddev| Some(super::api::Methods { password, lefthanddev, rauthy: lefthanddev.then(lhd_config) });
         assert_eq!(shown(m(false, true)), (true, false, false, false, false), "passwords off: the button only");
         assert_eq!(shown(m(true, true)), (true, true, true, true, true), "on: the button joins the form");
-        assert_eq!(shown(None), (true, true, true, true, true), "unknown, in a build with LeftHandDev: the button as that build always showed it");
+        assert_eq!(shown(None), (false, true, true, true, true), "unknown: password sign-in while awaiting the server configuration");
         assert_eq!(shown(m(true, false)), (false, true, true, true, true), "on and no LeftHandDev: as before");
     }
 

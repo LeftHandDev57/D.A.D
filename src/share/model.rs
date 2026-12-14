@@ -386,10 +386,9 @@ impl AccountModel {
         self.methods.as_ref().and_then(|m| m.rauthy.clone())
     }
 
-    /// The LeftHandDev button is offered: this copy can, and the server said where to sign in. Unknown yet means yes,
-    /// as it always did; a server that offers it without saying how (an older one) means no, rather than a dead button.
+    /// Offer LeftHandDev sign-in after the server supplies its client configuration.
     pub fn lefthanddev_offered(&self) -> bool {
-        self.lhd_built && self.methods.as_ref().is_none_or(|m| m.lefthanddev && m.rauthy.is_some())
+        self.lhd_built && self.methods.as_ref().is_some_and(|m| m.lefthanddev && m.rauthy.is_some())
     }
 
     /// Asks the server how people may sign in, once per opening of the screen (the pages call this every frame). A
