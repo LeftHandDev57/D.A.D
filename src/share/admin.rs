@@ -392,8 +392,10 @@ pub struct AdminModel {
     /// The server has passwords off, so a change is confirmed with LeftHandDev, not a password (read from the session
     /// when a decision is sent).
     pub lhd_only: bool,
-    /// Opens the LeftHandDev sign-in (a browser); tests put a canned one here.
-    pub lhd_begin: fn(super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError>,
+    /// How to sign in through LeftHandDev, as the session's server said (read from the session with `lhd_only`).
+    pub lhd_rauthy: Option<super::api::Rauthy>,
+    /// Opens the LeftHandDev sign-in (a browser), with the client the server said to use; tests put a canned one here.
+    pub lhd_begin: fn(&super::api::Rauthy, super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError>,
 }
 
 impl std::fmt::Debug for AdminModel {
@@ -435,6 +437,7 @@ impl AdminModel {
             growth_notice: None,
             growth_job: None,
             lhd_only: false,
+            lhd_rauthy: None,
             lhd_begin: super::rauthy::begin,
         }
     }
@@ -662,6 +665,7 @@ impl AdminModel {
             return;
         };
         self.lhd_only = !session.password_login();
+        self.lhd_rauthy = session.rauthy();
         // Approving and refusing go straight out: the server wants an admin on a known device, not a fresh password.
         // A live sudo token still goes along. A server that does answer `sudo_required` opens the password box
         // (the session is kept for the retry that follows the confirmation).
@@ -710,7 +714,11 @@ impl AdminModel {
             self.notice = Some("You are signed out. Sign in again to confirm.".into());
             return;
         };
-        let login = match (self.lhd_begin)(super::rauthy::Prompt::Fresh) {
+        let Some(config) = self.lhd_rauthy.clone() else {
+            self.notice = Some("This server has not said how to sign in with LeftHandDev. Try again in a moment.".into());
+            return;
+        };
+        let login = match (self.lhd_begin)(&config, super::rauthy::Prompt::Fresh) {
             Ok(login) => login,
             Err(e) => {
                 self.notice = Some(problem_of(&PoolError::Api(e), self.now.unwrap_or_else(Instant::now)).message);
@@ -949,9 +957,9 @@ async fn reauth(session: &dyn PoolSession, account: Option<&str>, password: Secr
 
 /// `POST /auth/rauthy/reauth`: the code from a fresh LeftHandDev sign-in becomes a five-minute token.
 async fn reauth_lhd(session: &dyn PoolSession, account: Option<&str>, login: super::rauthy::Login, _retry: RetryPolicy) -> Result<Secret, PoolError> {
-    let (code, verifier, nonce) = login.finish().await.map_err(PoolError::Api)?;
+    let (code, verifier, nonce, redirect) = login.finish().await.map_err(PoolError::Api)?;
     let base = session.base();
-    let body = json!({ "code": code, "verifier": verifier, "nonce": nonce }).to_string();
+    let body = json!({ "code": code, "verifier": verifier, "nonce": nonce, "redirect_uri": redirect }).to_string();
     let build = || {
         let mut r = request(&base, Method::Post, "/auth/rauthy/reauth", session, account);
         r.body = Some(Secret::new(body.clone()));

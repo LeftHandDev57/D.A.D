@@ -243,6 +243,10 @@ pub const LINK_RESET: &str = "The password of the account in this link is change
 /// Said when a password form is sent (or a password page asked for) after the server switched passwords off.
 pub const PASSWORDS_OFF: &str = "Passwords are switched off. Sign in with LeftHandDev.";
 
+/// Said when the LeftHandDev button is pressed before (or without) the server saying where to sign in.
+const LHD_NOT_AVAILABLE: &str = "LeftHandDev sign-in is not available from this server yet. Try again in a moment, or \
+     sign in with your password.";
+
 const OTHER_ACCOUNT: &str = "That link was for a different account than the one signed in here. It was used for that \
      account only; your session here was not changed.";
 
@@ -300,11 +304,12 @@ pub struct AccountModel {
     /// How people may sign in, as the server last said (`GET /auth/methods`); unknown until it answers.
     pub methods: Option<Methods>,
     methods_asked: bool,
-    /// Opens the LeftHandDev sign-in (a browser); tests put a canned one here.
-    /// This copy was built with LeftHandDev sign-in (`DAD_RAUTHY_DEV=1`). Without it nothing new shows or is asked: the
-    /// copy behaves exactly as it did before LeftHandDev-only sign-in existed.
+    /// Opens the LeftHandDev sign-in (a browser), with the client the server said to use; tests put a canned one here.
+    /// This copy can do LeftHandDev sign-in; whether it is offered is the server's answer (`lefthanddev_offered`).
+    /// Without the server's answer nothing new shows or is asked beyond the one `/auth/methods` question the password
+    /// switch already needs.
     pub lhd_built: bool,
-    pub lhd_begin: fn(super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError>,
+    pub lhd_begin: fn(&super::api::Rauthy, super::rauthy::Prompt) -> Result<super::rauthy::Login, ApiError>,
 }
 
 impl Default for AccountModel {
@@ -365,7 +370,7 @@ impl AccountModel {
             repaint: None,
             methods: None,
             methods_asked: false,
-            lhd_built: super::rauthy::enabled() || cfg!(test),
+            lhd_built: true,
             lhd_begin: super::rauthy::begin,
         }
     }
@@ -373,18 +378,23 @@ impl AccountModel {
     /// Password sign-in, sign-up and reset are offered (the server has not switched them off). True while unknown: if
     /// the answer never comes, the app behaves as it always did.
     pub fn password_login(&self) -> bool {
-        self.methods.is_none_or(|m| m.password)
+        self.methods.as_ref().is_none_or(|m| m.password)
     }
 
-    /// The LeftHandDev button is offered: only in a copy built with it, and then as the server said (when it said).
+    /// How to sign in through LeftHandDev, when the server has a client for this build.
+    pub fn rauthy(&self) -> Option<super::api::Rauthy> {
+        self.methods.as_ref().and_then(|m| m.rauthy.clone())
+    }
+
+    /// Offer LeftHandDev sign-in after the server supplies its client configuration.
     pub fn lefthanddev_offered(&self) -> bool {
-        self.lhd_built && self.methods.is_none_or(|m| m.lefthanddev)
+        self.lhd_built && self.methods.as_ref().is_some_and(|m| m.lefthanddev && m.rauthy.is_some())
     }
 
     /// Asks the server how people may sign in, once per opening of the screen (the pages call this every frame). A
     /// failed or unreadable answer is not asked again and changes nothing: the pages stay as they always were.
     pub fn want_methods(&mut self) {
-        // A copy built without LeftHandDev never asks: nothing about it may differ from before this existed.
+        // A copy that cannot do LeftHandDev (a test) never asks: nothing about it may differ.
         if !self.lhd_built || self.methods_asked || self.side.is_some() {
             return;
         }
@@ -899,15 +909,15 @@ impl AccountModel {
             }
             Outcome::Upkept => {}
             Outcome::Methods(Ok(m)) => {
-                self.methods = Some(m);
                 if let Some(c) = &self.client {
-                    c.set_methods(m);
+                    c.set_methods(m.clone());
                 }
                 // A password page that was open when the answer came is not one any more.
                 if !m.password && is_password_page(self.page) {
                     self.page = Page::SignIn;
                     self.forms.wipe_secrets();
                 }
+                self.methods = Some(m);
             }
             Outcome::Methods(Err(_)) => {}
             // A balance that could not be read is left out: the page shows no balance rather than a wrong one.
@@ -1138,7 +1148,11 @@ impl AccountModel {
 
     pub fn submit_rauthy_sign_in(&mut self) {
         if !self.ready() || !self.credentials_allowed() { return; }
-        let login = match (self.lhd_begin)(super::rauthy::Prompt::Normal) {
+        let Some(config) = self.rauthy() else {
+            self.notice = Some(Notice::Error(LHD_NOT_AVAILABLE.into()));
+            return;
+        };
+        let login = match (self.lhd_begin)(&config, super::rauthy::Prompt::Normal) {
             Ok(login) => login,
             Err(error) => {
                 self.notice = Some(Notice::Error(error.message(Flow::SignIn)));
@@ -1147,8 +1161,8 @@ impl AccountModel {
         };
         self.spawn(Box::new(move |client, _| Box::pin(async move {
             let result = async {
-                let (code, verifier, nonce) = login.finish().await?;
-                client.sign_in_with_rauthy(&code, &verifier, &nonce).await?;
+                let (code, verifier, nonce, redirect) = login.finish().await?;
+                client.sign_in_with_rauthy(&code, &verifier, &nonce, &redirect).await?;
                 client.me().await
             }.await;
             Outcome::SignedIn(result)
@@ -1357,7 +1371,11 @@ impl AccountModel {
         // Passwords are switched off: no password is asked for. A fresh LeftHandDev sign-in becomes the five-minute sudo
         // token, and that is what the server wants for the deletion.
         if !self.password_login() {
-            let login = match (self.lhd_begin)(super::rauthy::Prompt::Fresh) {
+            let Some(config) = self.rauthy() else {
+                self.notice = Some(Notice::Error(LHD_NOT_AVAILABLE.into()));
+                return;
+            };
+            let login = match (self.lhd_begin)(&config, super::rauthy::Prompt::Fresh) {
                 Ok(login) => login,
                 Err(error) => {
                     self.notice = Some(Notice::Error(error.message(Flow::Delete)));
@@ -1367,8 +1385,8 @@ impl AccountModel {
             self.forms.delete_ack = false;
             self.spawn(Box::new(move |c, _| Box::pin(async move {
                 let result = async {
-                    let (code, verifier, nonce) = login.finish().await?;
-                    let sudo = c.reauth_rauthy(&code, &verifier, &nonce).await?;
+                    let (code, verifier, nonce, redirect) = login.finish().await?;
+                    let sudo = c.reauth_rauthy(&code, &verifier, &nonce, &redirect).await?;
                     c.delete_account_confirmed(&sudo).await
                 }
                 .await;
@@ -1401,7 +1419,11 @@ impl AccountModel {
             return;
         }
         let password = Secret::new(self.forms.password.clone());
-        let login = match (self.lhd_begin)(super::rauthy::Prompt::Fresh) {
+        let Some(config) = self.rauthy() else {
+            self.notice = Some(Notice::Error(LHD_NOT_AVAILABLE.into()));
+            return;
+        };
+        let login = match (self.lhd_begin)(&config, super::rauthy::Prompt::Fresh) {
             Ok(login) => login,
             Err(error) => {
                 self.notice = Some(Notice::Error(error.message(Flow::Link)));
@@ -1410,8 +1432,8 @@ impl AccountModel {
         };
         self.spawn(Box::new(move |c, _| Box::pin(async move {
             let result = async {
-                let (code, verifier, nonce) = login.finish().await?;
-                c.link_rauthy(&code, &verifier, &nonce, &password).await
+                let (code, verifier, nonce, redirect) = login.finish().await?;
+                c.link_rauthy(&code, &verifier, &nonce, &redirect, &password).await
             }
             .await;
             Outcome::Linked(result)

@@ -240,11 +240,11 @@ fn weak_password_text(reason: Option<&str>) -> String {
 fn http_message(flow: Flow, status: u16, code: &str, field: Option<&str>, reason: Option<&str>, retry: Option<u64>) -> String {
     let link_word = if flow == Flow::Enrol { "code" } else { "link" };
     match code {
-        "rauthy_email_unverified" => "Verify your email in Rauthy before signing in to D.A.D.".into(),
+        "rauthy_email_unverified" => "Verify your email in LeftHandDev before signing in to D.A.D.".into(),
         "rauthy_account_unavailable" if flow == Flow::Link => {
             "That LeftHandDev account can't be linked to this one: it is already used by another D.A.D. account, or its email belongs to one.".into()
         }
-        "rauthy_account_unavailable" => "This Rauthy identity could not be linked. Use the same verified email as your active D.A.D. account.".into(),
+        "rauthy_account_unavailable" => "This LeftHandDev identity could not be linked. Use the same verified email as your active D.A.D. account.".into(),
         "fresh_sign_in_required" => "LeftHandDev did not confirm a sign-in just now. Start again and sign in when LeftHandDev asks.".into(),
         "wrong_identity" => "That LeftHandDev sign-in is for a different account than the one linked here. Sign in with the account you linked.".into(),
         "not_linked" => "This account is not linked to LeftHandDev yet.".into(),
@@ -252,8 +252,12 @@ fn http_message(flow: Flow, status: u16, code: &str, field: Option<&str>, reason
         "password_login_disabled" => "Passwords are switched off. Sign in with LeftHandDev.".into(),
         "sudo_required" => "Confirm it is you with LeftHandDev first, then try again. The confirmation lasts five minutes.".into(),
         "not_eligible" if flow == Flow::Link => "This account can't be linked from here. Administrator accounts are linked by hand.".into(),
-        "invalid_rauthy_code" => "Rauthy could not confirm this sign-in. Start again from D.A.D.".into(),
-        "rauthy_unavailable" => "The Rauthy sign-in server could not be reached. Try again.".into(),
+        "invalid_rauthy_code" => "LeftHandDev could not confirm this sign-in. Start again from D.A.D.".into(),
+        // The app sends the redirect its sign-in used; a copy from before an address change names the old one.
+        "redirect_uri_mismatch" => "This copy of D.A.D. signs in at a different address than the server uses. \
+             Update D.A.D. and try again."
+            .into(),
+        "rauthy_unavailable" => "The LeftHandDev sign-in server could not be reached. Try again.".into(),
         "invalid_credentials" => match flow {
             // The uniform login answer: unknown address, wrong password and unfinished account
             // all land here, so the text covers all three without picking one.
@@ -423,15 +427,54 @@ pub struct Me {
 
 /// How people may sign in right now (`GET /auth/methods`, no session needed). The server decides at run time; the app
 /// asks instead of baking it in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Methods {
     pub password: bool,
     pub lefthanddev: bool,
+    /// How to sign in through LeftHandDev, when this server has a client for this build.
+    pub rauthy: Option<Rauthy>,
 }
 
 impl Methods {
     pub fn parse(v: &Value) -> Option<Methods> {
-        Some(Methods { password: v.get("password")?.as_bool()?, lefthanddev: v.get("lefthanddev")?.as_bool()? })
+        Some(Methods {
+            password: v.get("password")?.as_bool()?,
+            lefthanddev: v.get("lefthanddev")?.as_bool()?,
+            rauthy: v.get("rauthy").and_then(Rauthy::parse),
+        })
+    }
+}
+
+/// One LeftHandDev client and the exact redirect URI registered for it (from `GET /auth/methods`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RauthyClient {
+    pub client_id: String,
+    pub redirect: String,
+}
+
+/// How to sign in through LeftHandDev, as the server configured it: the issuer, and the clients of this build (the
+/// server's own client first, then its development one when it offers that too). The page chooses among them by its
+/// own origin, so one build serves any address the server was set up for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rauthy {
+    pub issuer: String,
+    pub clients: Vec<RauthyClient>,
+}
+
+impl Rauthy {
+    pub fn parse(v: &Value) -> Option<Rauthy> {
+        let issuer = v.get("issuer")?.as_str()?.to_string();
+        let clients: Vec<RauthyClient> = v
+            .get("clients")?
+            .as_array()?
+            .iter()
+            .filter_map(|c| {
+                let client_id = c.get("client_id")?.as_str()?.to_string();
+                let redirect = c.get("redirect")?.as_str()?.to_string();
+                (!client_id.is_empty() && !redirect.is_empty()).then_some(RauthyClient { client_id, redirect })
+            })
+            .collect();
+        (issuer.starts_with("https://") && !clients.is_empty()).then_some(Rauthy { issuer, clients })
     }
 }
 

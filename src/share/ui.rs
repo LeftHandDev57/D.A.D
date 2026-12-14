@@ -1152,6 +1152,17 @@ mod alpha_note_tests {
     use super::*;
     use egui_kittest::{kittest::{NodeT, Queryable}, Harness};
 
+    /// How to sign in through LeftHandDev, as a server with the development clients answers `GET /auth/methods`.
+    fn lhd_config() -> super::api::Rauthy {
+        super::api::Rauthy {
+            issuer: "https://login.lefthanddev.com/auth/v1".into(),
+            clients: vec![super::api::RauthyClient {
+                client_id: "dad-desktop-dev".into(),
+                redirect: "http://127.0.0.1:8796/auth/callback".into(),
+            }],
+        }
+    }
+
     /// The account section on `page`, with the app's fonts (the first frame only installs them).
     fn harness<'a>(page: Page, signed_in: bool) -> Harness<'a, AccountUi> {
         let mut acct = AccountUi::in_page();
@@ -1206,10 +1217,10 @@ mod alpha_note_tests {
             let has = |l: &str| h.query_by_label_contains(l).is_some();
             (has("Sign in with Rauthy"), has("Forgot your password?"), has("Create an account"), has("I have a link from an email"), h.query_all_by_label("Password").count() > 0)
         };
-        let m = |password, lefthanddev| Some(super::api::Methods { password, lefthanddev });
+        let m = |password, lefthanddev| Some(super::api::Methods { password, lefthanddev, rauthy: lefthanddev.then(lhd_config) });
         assert_eq!(shown(m(false, true)), (true, false, false, false, false), "passwords off: the button only");
         assert_eq!(shown(m(true, true)), (true, true, true, true, true), "on: the button joins the form");
-        assert_eq!(shown(None), (true, true, true, true, true), "unknown, in a build with LeftHandDev: the button as that build always showed it");
+        assert_eq!(shown(None), (false, true, true, true, true), "unknown: password sign-in while awaiting the server configuration");
         assert_eq!(shown(m(true, false)), (false, true, true, true, true), "on and no LeftHandDev: as before");
     }
 
@@ -1221,7 +1232,7 @@ mod alpha_note_tests {
             let mut h = harness(Page::SignIn, false);
             h.state_mut().model.lhd_built = false;
             h.state_mut().model.trusted = true;
-            h.state_mut().model.methods = Some(super::api::Methods { password: true, lefthanddev: true });
+            h.state_mut().model.methods = Some(super::api::Methods { password: true, lefthanddev: true, rauthy: Some(lhd_config()) });
             h.run();
             (h.query_by_label_contains("Sign in with Rauthy").is_some(), h.query_by_label_contains("Forgot your password?").is_some())
         };
@@ -1230,7 +1241,7 @@ mod alpha_note_tests {
             let mut h = harness(Page::Status, true);
             h.state_mut().model.lhd_built = built;
             h.state_mut().model.trusted = true;
-            h.state_mut().model.methods = Some(super::api::Methods { password: true, lefthanddev: true });
+            h.state_mut().model.methods = Some(super::api::Methods { password: true, lefthanddev: true, rauthy: Some(lhd_config()) });
             h.state_mut().model.me.as_mut().unwrap().trust = "pending".into();
             h.run();
             h.query_all_by_label_contains("Link LeftHandDev").count() > 0
@@ -1244,7 +1255,7 @@ mod alpha_note_tests {
         let shown = |password: bool| {
             let mut h = harness(Page::Delete, true);
             h.state_mut().model.trusted = true;
-            h.state_mut().model.methods = Some(super::api::Methods { password, lefthanddev: true });
+            h.state_mut().model.methods = Some(super::api::Methods { password, lefthanddev: true, rauthy: Some(lhd_config()) });
             h.run();
             (h.query_all_by_label("Password").count() > 0, h.query_by_label_contains("sign in with LeftHandDev once more").is_some())
         };

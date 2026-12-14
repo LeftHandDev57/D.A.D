@@ -37,10 +37,11 @@ The hosted issuer has two public D.A.D. development clients:
 | `dad-desktop-dev` | `http://127.0.0.1:8796/auth/callback` |
 
 The clients use authorization code with S256 PKCE. Set `DAD_RAUTHY_DEV=1`
-when building either D.A.D. app and when starting its Rust API. Configure
-the app's API address with `VERSHION_POOL_URL`. The API must permit the
-exact web origin `http://127.0.0.1:8781` in `ALLOWED_ORIGINS` and run
-the repository's database migrations.
+when starting the Rust API: the app needs no flag of its own and asks the API
+which client to use (`GET /auth/methods`). Configure the app's API address
+with `VERSHION_POOL_URL`. The API must permit the exact web origin
+`http://127.0.0.1:8781` in `ALLOWED_ORIGINS` and run the repository's database
+migrations.
 
 Open **Settings → D.A.D account → Sign in with Rauthy**. Enter the
 email and password on the hosted Rauthy page. For a first sign-in,
@@ -48,3 +49,44 @@ use a verified Rauthy email that matches an active teacher or pending
 D.A.D. account. Subsequent sign-ins use the saved Rauthy subject.
 This development flow leaves account creation and administrator
 sign-in on the existing D.A.D. path.
+
+## Sign-in configuration
+
+Which client a sign-in is redeemed for is server configuration, not a build
+flag. The `/auth/rauthy/*` routes are enabled when a client below is
+configured; `DAD_RAUTHY_DEV=1` keeps the two development clients in the table
+above and their localhost redirect URIs exactly as they are.
+
+| Variable | Meaning |
+| --- | --- |
+| `DAD_RAUTHY_ISSUER` | OIDC issuer, default `https://login.lefthanddev.com/auth/v1`. The code is redeemed here and the id_token's `iss` is checked against it. |
+| `DAD_RAUTHY_CLIENT_ID`, `DAD_RAUTHY_REDIRECT` | The web build's client and its one redirect URI. Both or neither. |
+| `DAD_RAUTHY_DESKTOP_CLIENT_ID`, `DAD_RAUTHY_DESKTOP_REDIRECT` | The desktop build's client and its one redirect URI. Both or neither. |
+
+A request is redeemed for the client of its own build: a browser request only
+from the origin its redirect URI lives on, a desktop request (no `Origin`) for
+the desktop client. A redirect that is not the configured one is a 400
+`redirect_uri_mismatch`; an allowed origin that is not the sign-in page's own
+is a 403 `origin_required`. Half a pair, or a redirect that is not an https URL
+(plain http only on loopback), leaves that build off and says so at start-up.
+
+A hosting client for the app at `https://dad.lefthanddev.com` carries exactly:
+
+| Build | Exact redirect URI |
+| --- | --- |
+| web | `https://dad.lefthanddev.com/account/rauthy/index.html` |
+| desktop | `http://127.0.0.1:8796/auth/callback` |
+
+`/account/rauthy/index.html` is the page the app build copies from
+`server/web/rauthy` (the `copy-dir` link in `index.html`) and the only route that
+hands the code back to the app: `callback.js` posts it to the window that opened
+it, on the same origin. The desktop redirect is answered by the loopback listener
+`src/share/rauthy.rs` opens at that URI's own port and path (8796 and
+`/auth/callback` today), so a desktop client cannot carry an https redirect:
+nothing would answer at that address.
+
+The app carries no client of its own: it reads this configuration from
+`GET /auth/methods` and uses the client whose redirect URI is on its own page's
+origin (a browser) or on a loopback address it can listen on (the desktop app).
+The completion request names that redirect URI, and the server refuses anything
+but its own, so a stale build cannot redeem a code at another address.

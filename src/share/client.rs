@@ -1043,22 +1043,28 @@ impl Client {
 
     /// Passwords are offered: true until the server said otherwise.
     pub fn password_login(&self) -> bool {
-        self.methods.lock().unwrap_or_else(|p| p.into_inner()).is_none_or(|m| m.password)
+        self.methods.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_none_or(|m| m.password)
+    }
+
+    /// How to sign in through LeftHandDev, as the server said (`GET /auth/methods`); `None` until it answered.
+    pub fn rauthy(&self) -> Option<super::api::Rauthy> {
+        self.methods.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.rauthy.clone())
     }
 
     /// `POST /auth/rauthy/link`: the signed-in person joins the LeftHandDev identity they just signed in with (a fresh
-    /// sign-in, [`super::rauthy::Prompt::Fresh`]) to this account. The password goes along: it is asked again.
-    pub async fn link_rauthy(&self, code: &str, verifier: &str, nonce: &str, password: &Secret) -> Result<(), ApiError> {
+    /// sign-in, [`super::rauthy::Prompt::Fresh`]) to this account. The password goes along: it is asked again. The
+    /// redirect URI the sign-in used goes along too, so the server can refuse anything but its own.
+    pub async fn link_rauthy(&self, code: &str, verifier: &str, nonce: &str, redirect: &str, password: &Secret) -> Result<(), ApiError> {
         let account = self.account();
-        let body = json_body(json!({ "code": code, "verifier": verifier, "nonce": nonce, "password": password.expose() }));
+        let body = json_body(json!({ "code": code, "verifier": verifier, "nonce": nonce, "redirect_uri": redirect, "password": password.expose() }));
         self.authed_as(account.as_deref(), Method::Post, "/auth/rauthy/link", Some(body)).await?;
         Ok(())
     }
 
     /// `POST /auth/rauthy/reauth`: a fresh LeftHandDev sign-in becomes the five-minute sudo token (`X-Sudo-Token`).
-    pub async fn reauth_rauthy(&self, code: &str, verifier: &str, nonce: &str) -> Result<Secret, ApiError> {
+    pub async fn reauth_rauthy(&self, code: &str, verifier: &str, nonce: &str, redirect: &str) -> Result<Secret, ApiError> {
         let account = self.account();
-        let body = json_body(json!({ "code": code, "verifier": verifier, "nonce": nonce }));
+        let body = json_body(json!({ "code": code, "verifier": verifier, "nonce": nonce, "redirect_uri": redirect }));
         let resp = self.authed_as(account.as_deref(), Method::Post, "/auth/rauthy/reauth", Some(body)).await?;
         match resp.json().get("sudo_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
             Some(t) => Ok(Secret::new(t.to_string())),
@@ -1066,10 +1072,10 @@ impl Client {
         }
     }
 
-    pub async fn sign_in_with_rauthy(&self, code: &str, verifier: &str, nonce: &str) -> Result<(), ApiError> {
+    pub async fn sign_in_with_rauthy(&self, code: &str, verifier: &str, nonce: &str, redirect: &str) -> Result<(), ApiError> {
         let epoch = self.lock().epoch;
         let response = self.call(Method::Post, "/auth/rauthy/complete",
-            Some(json_body(json!({"code": code, "verifier": verifier, "nonce": nonce})))).await?;
+            Some(json_body(json!({"code": code, "verifier": verifier, "nonce": nonce, "redirect_uri": redirect})))).await?;
         self.take_tokens(&response, None, epoch, None)
     }
 

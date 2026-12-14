@@ -55,6 +55,7 @@ impl AuthState {
     /// SMTP mail from `mail`, the system clock, and no pool hooks yet.
     pub fn new(db: Connection, cfg: AuthConfig, mail: MailEnv) -> Self {
         let keys = derive_keys(&cfg.secret);
+        let exchange = Box::new(super::rauthy::HttpExchange::new(cfg.rauthy_issuer.clone()));
         Self {
             db: Mutex::new(db),
             cfg,
@@ -68,7 +69,7 @@ impl AuthState {
             domain_labels: Box::new(staff_domains::labels),
             approval_digest: false,
             visits: admin_growth::Visits::none(),
-            exchange: Box::new(super::rauthy::HttpExchange),
+            exchange,
         }
     }
 }
@@ -162,7 +163,11 @@ fn run(s: &AuthState, method: &str, path: &str, h: &HeaderMap, query: &HashMap<S
         (POST, x) if x == p.resend => signup::resend(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.forgot => signup::forgot(&c, h, &required(h, bytes)?, out),
         (POST, x) if x == p.reset => tokens::reset(&c, h, client, &required(h, bytes)?, out),
-        (GET, "/auth/methods") => Ok(json(200, &json!({ "password": c.cfg.passwords_allowed(c.now), "lefthanddev": c.cfg.lefthanddev }), &[])),
+        (GET, "/auth/methods") => {
+            // How to sign in through LeftHandDev, or nothing when this server has no client for this build.
+            let rauthy = super::rauthy::describe(c.cfg, client.mode);
+            Ok(json(200, &json!({ "password": c.cfg.passwords_allowed(c.now), "lefthanddev": rauthy.is_some(), "rauthy": rauthy }), &[]))
+        }
         (GET, x) if x == p.me => account::me(&c, h),
         ("DELETE", x) if x == p.account => account::delete_account(&c, h, client, &required(h, bytes)?, &*s.on_delete, out),
         (GET, x) if x == p.export => account::export(&c, h, &*s.export_extra),

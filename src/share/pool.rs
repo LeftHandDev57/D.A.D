@@ -1172,6 +1172,11 @@ pub trait PoolSession {
     fn password_login(&self) -> bool {
         true
     }
+    /// How to sign in through LeftHandDev, as the server said (`GET /auth/methods`); `None` when this session never
+    /// asked, or when the server has no client for this build.
+    fn rauthy(&self) -> Option<super::api::Rauthy> {
+        None
+    }
     /// [`send`](Self::send) for `account` only (critic 73 I2): nothing goes, and the answer is `SignedOut`, once another
     /// account is signed in. A session that retries inside one call (the real [`Client`]'s refresh-and-retry) checks
     /// again before each try.
@@ -1203,6 +1208,9 @@ impl PoolSession for Client {
     }
     fn password_login(&self) -> bool {
         Client::password_login(self)
+    }
+    fn rauthy(&self) -> Option<super::api::Rauthy> {
+        Client::rauthy(self)
     }
 }
 
@@ -1236,6 +1244,9 @@ impl PoolSession for PinnedSession {
     }
     fn password_login(&self) -> bool {
         self.inner.password_login()
+    }
+    fn rauthy(&self) -> Option<super::api::Rauthy> {
+        self.inner.rauthy()
     }
 }
 

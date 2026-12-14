@@ -280,19 +280,29 @@ async fn with_passwords_off_the_routes_that_are_not_about_passwords_keep_working
 async fn auth_methods_tells_the_client_how_people_may_sign_in_and_needs_no_session() {
     let a = app();
     let (s, h, b) = call(&a, req("GET", "/auth/methods", &[], None)).await;
-    assert_eq!((s, b.clone()), (200, json!({ "password": true, "lefthanddev": false })), "the defaults");
+    assert_eq!((s, b.clone()), (200, json!({ "password": true, "lefthanddev": false, "rauthy": null })), "the defaults");
     assert!(h["cache-control"].to_str().unwrap().contains("no-store"), "never cached: the switch can flip");
     let off = app_with(|c| {
         c.password_login = false;
         c.lefthanddev = true;
     });
     let (s, _, b) = call(&off, req("GET", "/auth/methods", &[NATIVE], None)).await;
-    assert_eq!((s, b), (200, json!({ "password": false, "lefthanddev": true })), "still answered while passwords are off");
+    assert_eq!((s, b["password"].clone(), b["lefthanddev"].clone()), (200, json!(false), json!(true)), "still answered while passwords are off");
+    // The development clients are what a desktop copy is told to sign in with.
+    assert_eq!(b["rauthy"]["issuer"], json!("https://login.lefthanddev.com/auth/v1"));
+    assert_eq!(b["rauthy"]["clients"], json!([{ "client_id": "dad-desktop-dev", "redirect": "http://127.0.0.1:8796/auth/callback" }]));
     let past = app_with(|c| {
         c.lefthanddev = true;
         c.password_login_until = Some(1);
     });
     assert_eq!(call(&past, req("GET", "/auth/methods", &[], None)).await.2["password"], json!(false), "the deadline counts");
+    // A configured hosted client is published for the browser build with no build flag, and nothing for a desktop build.
+    let hosted = app_with(|c| c.rauthy_web = Some(super::super::rauthy::Client::new("dad-web", "https://dad.lefthanddev.com/account/rauthy/index.html")));
+    let (s, _, b) = call(&hosted, req("GET", "/auth/methods", &[("origin", ORIGIN)], None)).await;
+    assert_eq!((s, b["lefthanddev"].clone()), (200, json!(true)));
+    assert_eq!(b["rauthy"]["clients"], json!([{ "client_id": "dad-web", "redirect": "https://dad.lefthanddev.com/account/rauthy/index.html" }]));
+    let (_, _, b) = call(&hosted, req("GET", "/auth/methods", &[NATIVE], None)).await;
+    assert_eq!((b["lefthanddev"].clone(), b["rauthy"].clone()), (json!(false), Value::Null), "no desktop client here");
     let (s, h, _) = call(&a, req("POST", "/auth/methods", &[], Some(json!({})))).await;
     assert_eq!((s, h["allow"].to_str().unwrap()), (405, "GET"));
     let (s, h, _) = call(&a, req("OPTIONS", "/auth/methods", &[("origin", ORIGIN), ("access-control-request-method", "GET")], None)).await;
