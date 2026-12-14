@@ -330,6 +330,7 @@ mod tests {
         assert_eq!(get("client_id").as_deref(), Some("dad-web"));
         assert_eq!(get("redirect_uri").as_deref(), Some(HOSTED), "the URI the server registered, character for character");
         assert_eq!(get("code_challenge_method").as_deref(), Some("S256"));
+        assert!(get("prompt").is_none() && get("max_age").is_none(), "an ordinary sign-in does not ask for the credentials again: {pairs:?}");
         assert_eq!((get("state").as_deref(), get("nonce").as_deref(), get("code_challenge").as_deref()), (Some("st"), Some("no"), Some("ch")));
         // The page's own origin chose it: nothing else on that address, and no fallback to a client that would not come back here.
         assert_eq!(pick(&cfg, Some("https://dad.lefthanddev.com:8443")).map(|c| c.client_id.as_str()), None);
