@@ -1806,7 +1806,8 @@ fn the_published_leftanddev_configuration_is_read_strictly() {
 }
 
 /// A server that offers LeftHandDev without saying where to sign in (a copy older than this one) gets no dead button:
-/// the answer has to carry the client and its redirect URI.#[test]
+/// the answer has to carry the client and its redirect URI.
+#[test]
 fn model_offers_leftanddev_only_when_the_server_said_where_to_sign_in() {
     let mut h = harness(Mode::Native);
     h.configure();
